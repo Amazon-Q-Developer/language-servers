@@ -1,8 +1,12 @@
-import { AwsLanguageService, MutuallyExclusiveLanguageService, UriResolver } from '@aws/lsp-core/out/base'
+import {
+    AwsLanguageService,
+    MutuallyExclusiveLanguageService,
+    UriResolver,
+    fetchAllowedSchema,
+} from '@aws/lsp-core/out/base'
 import { JSONDocument, LanguageService, getLanguageService } from 'vscode-json-languageservice'
 import { CompletionList, Diagnostic, FormattingOptions, Hover, Range } from 'vscode-languageserver'
 import { Position, TextDocument, TextEdit } from 'vscode-languageserver-textdocument'
-import { SchemaUrlNotAllowedError, isAllowedSchemaUrl } from './schemaUrl'
 
 export type JsonLanguageServiceProps = {
     defaultSchemaUri?: string
@@ -68,13 +72,7 @@ export class JsonLanguageService implements AwsLanguageService {
 }
 
 async function fetchSchema(url: string, defaultSchemaUri: string | undefined): Promise<string> {
-    if (!isAllowedSchemaUrl(url, defaultSchemaUri)) {
-        throw new SchemaUrlNotAllowedError(url)
-    }
-    const response = await fetch(url, { redirect: 'error' })
-    const schema = await (await response.blob()).text()
-
-    return schema
+    return (await fetchAllowedSchema(url, defaultSchemaUri)).content
 }
 
 export function create(props: JsonLanguageServiceProps): AwsLanguageService {

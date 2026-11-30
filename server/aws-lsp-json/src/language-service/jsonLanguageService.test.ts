@@ -3,7 +3,7 @@ import sinon from 'ts-sinon'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { JsonLanguageService } from './jsonLanguageService'
 
-const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/default.json'
+const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/aws/schema/default.json'
 
 function schemaResponse(schema: object): Response {
     return new Response(JSON.stringify(schema))
@@ -34,11 +34,11 @@ describe('JsonLanguageService schema loading', () => {
         await service.doValidation(jsonDocument({ a: 1 }))
 
         assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
-        assert.deepStrictEqual(fetchStub.firstCall.args[1], { redirect: 'error' })
+        assert.strictEqual(fetchStub.firstCall.args[1].redirect, 'error')
     })
 
-    it('loads a $ref on the same origin as the default schema', async () => {
-        const refUri = 'https://schemas.example.com/part.json'
+    it('loads a $ref under the default schema folder', async () => {
+        const refUri = 'https://schemas.example.com/aws/schema/part.json'
         fetchStub.callsFake(async (url: string) =>
             url === DEFAULT_SCHEMA_URI ? schemaResponse({ $ref: refUri }) : schemaResponse({ type: 'object' })
         )
@@ -50,6 +50,8 @@ describe('JsonLanguageService schema loading', () => {
     })
 
     for (const schemaUrl of [
+        'https://schemas.example.com/other-user/schema.json',
+        'https://schemas.example.com/aws/schema/..%2f..%2fother-user/schema.json',
         'https://other.example.net/schema.json',
         'http://schemas.example.com/default.json',
         'https://schemas.example.com:8443/default.json',

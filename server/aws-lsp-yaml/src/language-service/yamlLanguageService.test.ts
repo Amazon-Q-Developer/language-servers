@@ -3,7 +3,7 @@ import sinon from 'ts-sinon'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { YamlLanguageService } from './yamlLanguageService'
 
-const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/default.json'
+const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/aws/schema/default.json'
 
 function schemaResponse(schema: object): Response {
     return new Response(JSON.stringify(schema))
@@ -40,11 +40,11 @@ describe('YamlLanguageService schema loading', () => {
         await createService().doValidation(yamlDocument('a: 1\n'))
 
         assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
-        assert.deepStrictEqual(fetchStub.firstCall.args[1], { redirect: 'error' })
+        assert.strictEqual(fetchStub.firstCall.args[1].redirect, 'error')
     })
 
-    it('loads a document $schema on the same origin as the default schema', async () => {
-        const schemaUrl = 'https://schemas.example.com/other.json'
+    it('loads a document $schema under the default schema folder', async () => {
+        const schemaUrl = 'https://schemas.example.com/aws/schema/other.json'
 
         await createService().doValidation(yamlDocument(`# yaml-language-server: $schema=${schemaUrl}\na: 1\n`))
 
@@ -52,6 +52,7 @@ describe('YamlLanguageService schema loading', () => {
     })
 
     for (const schemaUrl of [
+        'https://schemas.example.com/other-user/schema.json',
         'https://other.example.net/schema.json',
         'http://schemas.example.com/default.json',
         'http://127.0.0.1:8080/schema.json',

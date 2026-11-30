@@ -1,9 +1,14 @@
-import { AwsLanguageService, MutuallyExclusiveLanguageService, UriResolver } from '@aws/lsp-core/out/base'
+import {
+    AwsLanguageService,
+    MutuallyExclusiveLanguageService,
+    SchemaUrlNotAllowedError,
+    UriResolver,
+    fetchAllowedSchema,
+} from '@aws/lsp-core/out/base'
 import { CompletionList, Diagnostic, Hover, Position, Range, TextEdit } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { LanguageService, LanguageSettings, getLanguageService } from 'yaml-language-server'
 import { YamlFormattingOptions } from './formattingOptions'
-import { SchemaUrlNotAllowedError, isAllowedSchemaUrl } from './schemaUrl'
 
 export type YamlLanguageServiceProps = {
     displayName: string
@@ -101,16 +106,11 @@ export class YamlLanguageService implements AwsLanguageService {
     }
 
     private async fetchSchema(url: string): Promise<string> {
-        if (!isAllowedSchemaUrl(url, this.props.defaultSchemaUri)) {
-            throw new SchemaUrlNotAllowedError(url)
-        }
-        const response = await fetch(url, { redirect: 'error' })
-        if (!response.ok) {
+        const { ok, content } = await fetchAllowedSchema(url, this.props.defaultSchemaUri)
+        if (!ok) {
             this.schemaLoadFailed = true
         }
-        const schema = await (await response.blob()).text()
-
-        return schema
+        return content
     }
 
     // A failed load stays cached, so clear it the way the per-request configure() used
