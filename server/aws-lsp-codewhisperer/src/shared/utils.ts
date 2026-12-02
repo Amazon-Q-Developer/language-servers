@@ -25,8 +25,8 @@ import {
 import * as path from 'path'
 import { ServiceException } from '@smithy/smithy-client'
 // eslint-disable-next-line import/no-nodejs-modules
-import { promises as fs } from 'fs'
-import * as fg from 'fast-glob'
+import { Dirent, promises as fs } from 'fs'
+import * as ignore from 'ignore'
 import { getAuthFollowUpType } from '../language-server/chat/utils'
 import { InitializeParams } from '@aws/language-server-runtimes/server-interface'
 import { QClientCapabilities } from '../language-server/configuration/qConfigurationServer'
@@ -558,68 +558,202 @@ export function hasConnectionExpired(error: any) {
     return false
 }
 
+/** Most files that listFilesWithGitignore lists */
+const MAX_LISTED_FILES = 500_000
+/** Deepest folder, counted from the listed folder, whose files are listed */
+export const MAX_LISTED_FOLDER_DEPTH = 64
+/** Longest path, relative to the listed folder, of a file that is listed or a folder that is walked */
+export const MAX_LISTED_PATH_LENGTH = 1024
+/** Most .gitignore files that are read in one listing */
+export const MAX_IGNORE_FILES = 1000
+/** Most bytes that are read from one .gitignore file */
+export const MAX_IGNORE_FILE_BYTES = 256 * 1024
+/** Most ignore patterns that apply to one folder, from its own .gitignore and those of the folders above it */
+export const MAX_IGNORE_PATTERNS = 1000
 /**
-  Lists files in a directory respecting gitignore and npmignore rules.
-  @param directory The absolute path of root directory.
-  @returns A promise that resolves to an array of absolute file paths.
+ * Most wildcards in an ignore pattern that is applied, in the whole pattern and in one path segment. A run of
+ * "*", such as "**", counts once. Patterns with more are skipped, because matching them can take seconds for
+ * one path.
+ */
+export const MAX_PATTERN_WILDCARDS = 3
+export const MAX_SEGMENT_WILDCARDS = 2
+
+// The common patterns, which always apply. A pattern for the contents of a folder, such as "**/dist/**", is
+// changed to match the folder itself, so that the walk doesn't enter it; as before, it also matches a file of
+// that name.
+let commonIgnore: ignore.Ignore | undefined
+function getCommonIgnore(): ignore.Ignore {
+    commonIgnore ??= ignore().add(COMMON_GITIGNORE_PATTERNS.map(p => (p.endsWith('/**') ? p.slice(0, -3) : p)))
+    return commonIgnore
+}
+
+/** The runs of "*" outside escapes in a pattern, in total and at most in one path segment */
+function countWildcards(pattern: string): { total: number; inSegment: number } {
+    let total = 0
+    let current = 0
+    let inSegment = 0
+    let inRun = false
+    for (let i = 0; i < pattern.length; i++) {
+        const character = pattern[i]
+        if (character === '*') {
+            if (!inRun) {
+                total++
+                current++
+                inSegment = Math.max(inSegment, current)
+            }
+            inRun = true
+            continue
+        }
+        inRun = false
+        if (character === '\\') {
+            i++
+        } else if (character === '/') {
+            current = 0
+        }
+    }
+    return { total, inSegment }
+}
+
+/**
+ * A line of a .gitignore file in the folder at folderPath (relative to the listed folder, with / separators),
+ * as a pattern that applies from the listed folder, or undefined for a blank line or a comment. As in
+ * .gitignore, a pattern with a slash before its end is relative to its folder, and any other pattern matches
+ * at any depth below its folder.
+ */
+function patternFromListedFolder(line: string, folderPath: string): string | undefined {
+    if (line.trim() === '' || line.startsWith('#')) {
+        return undefined
+    }
+    if (folderPath === '') {
+        return line
+    }
+    const negative = line.startsWith('!')
+    let pattern = negative ? line.slice(1) : line
+    const isRelative = pattern.trimEnd().replace(/\/+$/, '').includes('/')
+    if (pattern.startsWith('/')) {
+        pattern = pattern.slice(1)
+    }
+    const folder = folderPath.replace(/[\\*?[\]]/g, '\\$&')
+    return `${negative ? '!' : ''}/${folder}/${isRelative ? '' : '**/'}${pattern}`
+}
+
+/** The start of a file, up to MAX_IGNORE_FILE_BYTES, without a line that the limit cuts off */
+async function readIgnoreFile(filePath: string): Promise<string | undefined> {
+    let handle: fs.FileHandle | undefined
+    try {
+        handle = await fs.open(filePath, 'r')
+        const { size } = await handle.stat()
+        const buffer = Buffer.alloc(Math.min(size, MAX_IGNORE_FILE_BYTES))
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+        const text = buffer.toString('utf8', 0, bytesRead)
+        return size > MAX_IGNORE_FILE_BYTES ? text.slice(0, text.lastIndexOf('\n') + 1) : text
+    } catch (err) {
+        console.log('Preindexing walk: .gitignore file could not be read', err)
+        return undefined
+    } finally {
+        await handle?.close()
+    }
+}
+
+/**
+ * Lists the files in a folder that its .gitignore files and the common ignore patterns don't exclude. The
+ * .gitignore files of every folder apply, as git applies them: a pattern applies to the folder of its file
+ * and the folders below it, a later pattern overrides an earlier one, a pattern in a deeper folder overrides
+ * one above it, and a file in an excluded folder can't be included again. .npmignore files don't apply: they
+ * say what an npm package leaves out, which is often the source folder. Links are not followed or listed.
+ * Folders deeper than MAX_LISTED_FOLDER_DEPTH and paths longer than MAX_LISTED_PATH_LENGTH are not listed,
+ * and ignore patterns past the limits above are skipped, so that a repository can't make the listing take
+ * long.
+ * @param directory The absolute path of the folder.
+ * @returns The absolute paths of the files.
  */
 export async function listFilesWithGitignore(directory: string): Promise<string[]> {
-    let ignorePatterns: string[] = [...COMMON_GITIGNORE_PATTERNS]
+    const files: string[] = []
+    const skipped = { ignoreFiles: 0, patterns: 0 }
+    let ignoreFilesRead = 0
 
-    // Process .gitignore
-    const gitignorePath = path.join(directory, '.gitignore')
-    try {
-        const gitignoreContent = await fs.readFile(gitignorePath, { encoding: 'utf8' })
-        ignorePatterns = ignorePatterns.concat(
-            gitignoreContent
-                .split('\n')
-                .map(line => line.trim())
-                .filter(line => line && !line.startsWith('#'))
+    // Lists the files in the folder at folderPath, relative to the listed folder. rules holds the patterns
+    // of the .gitignore files that apply to the folder, written to apply from the listed folder.
+    const listFolder = async (
+        folderPath: string,
+        depth: number,
+        rules: ignore.Ignore,
+        ruleCount: number
+    ): Promise<void> => {
+        let entries: Dirent[]
+        try {
+            entries = await fs.readdir(path.join(directory, folderPath), { withFileTypes: true })
+        } catch (err: any) {
+            if (err.code !== 'ENOENT') {
+                console.log('Preindexing walk: folder could not be read', err)
+            }
+            return
+        }
+
+        // The patterns of this folder's .gitignore are added after those of the folders above it, so that they
+        // override them
+        const ownPatterns: string[] = []
+        if (entries.some(entry => entry.name === '.gitignore' && entry.isFile())) {
+            let content: string | undefined
+            if (ignoreFilesRead < MAX_IGNORE_FILES) {
+                ignoreFilesRead++
+                content = await readIgnoreFile(path.join(directory, folderPath, '.gitignore'))
+            } else {
+                skipped.ignoreFiles++
+            }
+            for (const line of content?.replace(/^\uFEFF/, '').split(/\r?\n/) ?? []) {
+                const pattern = patternFromListedFolder(line, folderPath)
+                if (pattern === undefined) {
+                    continue
+                }
+                const wildcards = countWildcards(pattern)
+                if (
+                    ruleCount + ownPatterns.length >= MAX_IGNORE_PATTERNS ||
+                    wildcards.total > MAX_PATTERN_WILDCARDS ||
+                    wildcards.inSegment > MAX_SEGMENT_WILDCARDS
+                ) {
+                    skipped.patterns++
+                    continue
+                }
+                ownPatterns.push(pattern)
+            }
+        }
+        const folderRules = ownPatterns.length > 0 ? ignore().add(rules).add(ownPatterns) : rules
+        const folderRuleCount = ruleCount + ownPatterns.length
+
+        // A path that the ignore package can't check is left out
+        const isIgnored = (relativePath: string) => {
+            try {
+                return getCommonIgnore().ignores(relativePath) || folderRules.ignores(relativePath)
+            } catch {
+                return true
+            }
+        }
+        for (const entry of entries) {
+            if (files.length >= MAX_LISTED_FILES) {
+                return
+            }
+            const relativePath = folderPath ? `${folderPath}/${entry.name}` : entry.name
+            if (relativePath.length > MAX_LISTED_PATH_LENGTH) {
+                continue
+            }
+            if (entry.isDirectory()) {
+                if (depth < MAX_LISTED_FOLDER_DEPTH && !isIgnored(relativePath + '/')) {
+                    await listFolder(relativePath, depth + 1, folderRules, folderRuleCount)
+                }
+            } else if (entry.isFile() && !isIgnored(relativePath)) {
+                files.push(path.join(directory, relativePath))
+            }
+        }
+    }
+
+    await listFolder('', 0, ignore(), 0)
+    if (skipped.ignoreFiles > 0 || skipped.patterns > 0) {
+        console.log(
+            `Preindexing walk: skipped ${skipped.ignoreFiles} .gitignore files and ${skipped.patterns} ignore patterns over the limits`
         )
-    } catch (err: any) {
-        if (err.code !== 'ENOENT') {
-            console.log('Preindexing walk: gitIgnore file could not be read', err)
-        }
     }
-
-    // Process .npmignore
-    const npmignorePath = path.join(directory, '.npmignore')
-    try {
-        const npmignoreContent = await fs.readFile(npmignorePath, { encoding: 'utf8' })
-        ignorePatterns = ignorePatterns.concat(
-            npmignoreContent
-                .split('\n')
-                .map(line => line.trim())
-                .filter(line => line && !line.startsWith('#'))
-        )
-    } catch (err: any) {
-        if (err.code !== 'ENOENT') {
-            console.log('Preindexing walk: npmIgnore file could not be read', err)
-        }
-    }
-
-    const absolutePaths: string[] = []
-    let fileCount = 0
-    const MAX_FILES = 500_000
-
-    const stream = fg.stream(['**/*'], {
-        cwd: directory,
-        dot: true,
-        ignore: ignorePatterns,
-        onlyFiles: true,
-        followSymbolicLinks: false,
-        absolute: true,
-    })
-
-    for await (const entry of stream) {
-        if (fileCount >= MAX_FILES) {
-            break
-        }
-        absolutePaths.push(entry.toString())
-        fileCount++
-    }
-
-    return absolutePaths
+    return files
 }
 
 export function getFileExtensionName(filepath: string): string {
