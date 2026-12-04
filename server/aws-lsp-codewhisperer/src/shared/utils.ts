@@ -560,6 +560,19 @@ export function hasConnectionExpired(error: any) {
 
 /** Most files that listFilesWithGitignore lists */
 const MAX_LISTED_FILES = 500_000
+/**
+ * Most time, in milliseconds, that one listing spends reading ignore patterns and checking paths against them.
+ * The listing stops there, as it does at MAX_LISTED_FILES, so that a repository can't make it run for long. It
+ * is several times what listing MAX_LISTED_FILES files takes with a few hundred ordinary patterns (about 70 s
+ * on a 2.5 GHz server processor), so that it stops only a listing whose patterns are slow to match.
+ */
+const MAX_IGNORE_MATCHING_MS = 300_000
+/**
+ * How long the listing reads patterns and checks paths before it lets other work run. Reading one pattern or
+ * checking one path is not split, so other work waits about this long and the time of one check, which the
+ * limits on patterns below keep to tens of milliseconds.
+ */
+const IGNORE_MATCHING_SLICE_MS = 20
 /** Deepest folder, counted from the listed folder, whose files are listed */
 export const MAX_LISTED_FOLDER_DEPTH = 64
 /** Longest path, relative to the listed folder, of a file that is listed or a folder that is walked */
@@ -571,20 +584,202 @@ export const MAX_IGNORE_FILE_BYTES = 256 * 1024
 /** Most ignore patterns that apply to one folder, from its own .gitignore and those of the folders above it */
 export const MAX_IGNORE_PATTERNS = 1000
 /**
+ * Longest ignore pattern that is applied: the length of the longest path that is listed. The ignore package
+ * takes time that grows with the square of a pattern's length to read it, which is a minute for one line that
+ * fills a .gitignore file.
+ */
+export const MAX_IGNORE_PATTERN_LENGTH = 1024
+/**
  * Most wildcards in an ignore pattern that is applied, in the whole pattern and in one path segment. A run of
  * "*", such as "**", counts once. Patterns with more are skipped, because matching them can take seconds for
  * one path.
  */
 export const MAX_PATTERN_WILDCARDS = 3
 export const MAX_SEGMENT_WILDCARDS = 2
+/**
+ * Most ignore patterns with MAX_SEGMENT_WILDCARDS wildcards in one path segment, or MAX_PATTERN_WILDCARDS in
+ * all, that apply to one folder. Matching such a pattern takes time that grows with the square of a segment's
+ * length or the cube of the path's depth, so only this many are applied; the .gitignore files in use have a
+ * few of them. With this limit, checking one path takes tens of milliseconds at most.
+ */
+export const MAX_SLOW_IGNORE_PATTERNS = 100
+
+// Whether names match ignore patterns without regard to case: as git does by default on Windows and macOS,
+// where file systems usually don't tell names of different case apart
+const IGNORE_PATTERNS_IGNORE_CASE = process.platform === 'win32' || process.platform === 'darwin'
+
+/** A set of ignore rules with no patterns yet */
+function newIgnoreRules(): ignore.Ignore {
+    return ignore({ ignorecase: IGNORE_PATTERNS_IGNORE_CASE })
+}
 
 // The common patterns, which always apply. A pattern for the contents of a folder, such as "**/dist/**", is
 // changed to match the folder itself, so that the walk doesn't enter it; as before, it also matches a file of
 // that name.
-let commonIgnore: ignore.Ignore | undefined
-function getCommonIgnore(): ignore.Ignore {
-    commonIgnore ??= ignore().add(COMMON_GITIGNORE_PATTERNS.map(p => (p.endsWith('/**') ? p.slice(0, -3) : p)))
-    return commonIgnore
+function commonListingPatterns(): string[] {
+    return COMMON_GITIGNORE_PATTERNS.map(p => (p.endsWith('/**') ? p.slice(0, -3) : p))
+}
+
+// The ignore package can't match a literal "?": it turns "\?", and a "?" in a bracket expression, into a broken
+// expression. So each "?" in a checked path is replaced with this private-use character, and a pattern is
+// changed to match this character where it matches a literal "?" (patternForIgnore). A "?" wildcard in a
+// pattern still matches it, as it matches any one character. A name that already has this character in it is
+// checked as if it had a "?" there.
+const QUESTION_MARK = '\uE000'
+
+/** A path, relative to the listed folder, as the ignore package checks it */
+function pathForIgnore(relativePath: string): string {
+    return relativePath.replace(/\?/g, QUESTION_MARK)
+}
+
+/**
+ * A character that a pattern has after a backslash, written so that the ignore package reads it literally, in
+ * a bracket expression or outside one.
+ * - A letter, a digit or "/" loses the backslash: the package would read "\d" or "\b" as it is read in a
+ *   regular expression, and "\/" as a backslash and a slash.
+ * - Outside a bracket expression, "*" and "\" are written in one, as "[\*]" and "[\\]": the package reads "\*"
+ *   at the end of a pattern as a wildcard, and can't read "\\" before some characters, such as ")".
+ */
+function escapedForIgnore(character: string, inBracket: boolean): string {
+    if (/[A-Za-z0-9/]/.test(character)) {
+        return character
+    }
+    return !inBracket && (character === '*' || character === '\\') ? `[\\${character}]` : `\\${character}`
+}
+
+/**
+ * The inside of a bracket expression of a pattern, as the ignore package can read it. It is changed to match
+ * QUESTION_MARK where it matches "?": as one of its characters, or in a range such as " -~". A "*" gets a
+ * backslash, because the package reads one without it as a wildcard.
+ */
+function bracketContentForIgnore(content: string): string {
+    // The characters of the expression, and how each is written for the package
+    const characters: { character: string; written: string }[] = []
+    for (let i = 0; i < content.length; i++) {
+        const character = content[i]
+        if (character === '\\' && i + 1 < content.length) {
+            characters.push({ character: content[++i], written: escapedForIgnore(content[i], true) })
+        } else {
+            characters.push({ character, written: character === '*' ? '\\*' : character })
+        }
+    }
+    let out = ''
+    let matchesQuestionMark = false
+    for (let i = 0; i < characters.length; i++) {
+        const from = characters[i]
+        if (characters[i + 1]?.written !== '-' || i + 2 >= characters.length) {
+            // One character
+            if (from.character === '?') {
+                matchesQuestionMark = true
+            } else {
+                out += from.written
+            }
+            continue
+        }
+        // A range. It is written as its parts below and above "/", which a bracket expression never matches
+        // but the package would let it match, and below and above "?".
+        const to = characters[i + 2]
+        i += 2
+        let lowest = from
+        for (const left of ['/', '?']) {
+            if (lowest.character <= left && left <= to.character) {
+                if (lowest.character < left) {
+                    out += `${lowest.written}-${String.fromCharCode(left.charCodeAt(0) - 1)}`
+                }
+                if (left === '?') {
+                    matchesQuestionMark = true
+                }
+                const next = String.fromCharCode(left.charCodeAt(0) + 1)
+                lowest = { character: next, written: next }
+            }
+        }
+        if (lowest.character <= to.character) {
+            out += `${lowest.written}-${to.written}`
+        }
+    }
+    return matchesQuestionMark ? out + QUESTION_MARK : out
+}
+
+/**
+ * Whether the ignore package can read a bracket expression with this inside as git does. It can't read a
+ * negated one, such as "[!a]": it takes the "!" as one of the characters, so the pattern would match the names
+ * it is meant to leave out. It can't read one that has "]" as a character, written "[]a]" or "[a\]]": it ends
+ * the expression at the first "]" and gets one that matches nothing. And it doesn't read one with "/" in it
+ * as a bracket expression.
+ */
+function isBracketContentReadAsGit(content: string): boolean {
+    let backslashesAtEnd = 0
+    while (content[content.length - 1 - backslashesAtEnd] === '\\') {
+        backslashesAtEnd++
+    }
+    return (
+        content !== '' &&
+        content[0] !== '!' &&
+        content[0] !== '^' &&
+        !content.includes('/') &&
+        backslashesAtEnd % 2 === 0
+    )
+}
+
+/**
+ * A .gitignore pattern as the ignore package can apply it, or undefined when it can't: the pattern has a
+ * bracket expression that the package can't read as git does (isBracketContentReadAsGit), or a "[" with no
+ * "]" after it, with which git matches nothing and the package would match some names.
+ * The pattern is changed where the package would read it differently from git: "\?", and a bracket
+ * expression that matches "?", such as "[?]" or "[ -~]", match QUESTION_MARK, and a character after a backslash
+ * is written as escapedForIgnore says.
+ */
+function patternForIgnore(pattern: string): string | undefined {
+    let out = ''
+    for (let i = 0; i < pattern.length; i++) {
+        const character = pattern[i]
+        if (character === '\\' && i + 1 < pattern.length) {
+            const escaped = pattern[++i]
+            out += escaped === '?' ? QUESTION_MARK : escapedForIgnore(escaped, false)
+            continue
+        }
+        if (character !== '[') {
+            out += character
+            continue
+        }
+        // A bracket expression: up to the next "]"
+        const close = pattern.indexOf(']', i + 1)
+        const content = close === -1 ? undefined : pattern.slice(i + 1, close)
+        if (content === undefined || !isBracketContentReadAsGit(content)) {
+            return undefined
+        }
+        out += `[${bracketContentForIgnore(content)}]`
+        i = close
+    }
+    return out
+}
+
+/**
+ * The rule for one pattern, or undefined when the ignore package can't apply the pattern: it turns a pattern
+ * into a regular expression, and for some patterns the expression is not valid. A path that is checked
+ * against such a rule can't be checked at all.
+ */
+function ruleForPattern(pattern: string): ignore.Ignore | undefined {
+    const rule = newIgnoreRules().add([pattern])
+    try {
+        // test() makes the expression of the pattern; ignores() doesn't make the one of a negated pattern.
+        // The second call, with another path, lets the JavaScript engine finish compiling the expression
+        // here, pattern by pattern, and not for every pattern of the folder in the first check of a path.
+        rule.test('a')
+        rule.test('b')
+        return rule
+    } catch {
+        return undefined
+    }
+}
+
+/**
+ * A folder path, relative to the listed folder, written as the start of a pattern that matches it literally.
+ * "*", "[" and "]" are escaped with a backslash, "\" is written as "[\\]" (a trailing "\" can't be escaped with
+ * a backslash), and "?" is replaced as in pathForIgnore.
+ */
+function folderForPattern(folderPath: string): string {
+    return pathForIgnore(folderPath).replace(/[*[\]\\]/g, c => (c === '\\' ? '[\\\\]' : `\\${c}`))
 }
 
 /** The runs of "*" outside escapes in a pattern, in total and at most in one path segment */
@@ -615,26 +810,34 @@ function countWildcards(pattern: string): { total: number; inSegment: number } {
 }
 
 /**
- * A line of a .gitignore file in the folder at folderPath (relative to the listed folder, with / separators),
- * as a pattern that applies from the listed folder, or undefined for a blank line or a comment. As in
- * .gitignore, a pattern with a slash before its end is relative to its folder, and any other pattern matches
- * at any depth below its folder.
+ * A pattern line of a .gitignore file in the folder at folderPath (relative to the listed folder, with /
+ * separators), as a pattern that applies from the listed folder, or undefined when the ignore package can't
+ * apply it (see patternForIgnore). As in .gitignore, a pattern with a slash before its end is relative to its
+ * folder, and any other pattern matches at any depth below its folder.
  */
 function patternFromListedFolder(line: string, folderPath: string): string | undefined {
-    if (line.trim() === '' || line.startsWith('#')) {
-        return undefined
-    }
-    if (folderPath === '') {
-        return line
-    }
     const negative = line.startsWith('!')
     let pattern = negative ? line.slice(1) : line
-    const isRelative = pattern.trimEnd().replace(/\/+$/, '').includes('/')
-    if (pattern.startsWith('/')) {
-        pattern = pattern.slice(1)
+    // "**/" at the end of a pattern matches the folders at any depth below the one before it. The ignore
+    // package would match that one too, and leave out its files, so the pattern is written with "*/" after it.
+    if (/(^|\/)\*\*\/\s*$/.test(pattern)) {
+        pattern = `${pattern.trimEnd()}*/`
     }
-    const folder = folderPath.replace(/[\\*?[\]]/g, '\\$&')
-    return `${negative ? '!' : ''}/${folder}/${isRelative ? '' : '**/'}${pattern}`
+    let prefix = ''
+    if (folderPath === '') {
+        // "/**" matches everything, as "**" does. The package would match the names in the listed folder only.
+        if (/^\/\*\*\s*$/.test(pattern)) {
+            pattern = '**'
+        }
+    } else {
+        const isRelative = pattern.trimEnd().replace(/\/+$/, '').includes('/')
+        if (pattern.startsWith('/')) {
+            pattern = pattern.slice(1)
+        }
+        prefix = `/${folderForPattern(folderPath)}/${isRelative ? '' : '**/'}`
+    }
+    const forIgnore = patternForIgnore(pattern)
+    return forIgnore === undefined ? undefined : `${negative ? '!' : ''}${prefix}${forIgnore}`
 }
 
 /** The start of a file, up to MAX_IGNORE_FILE_BYTES, without a line that the limit cuts off */
@@ -663,22 +866,52 @@ async function readIgnoreFile(filePath: string): Promise<string | undefined> {
  * say what an npm package leaves out, which is often the source folder. Links are not followed or listed.
  * Folders deeper than MAX_LISTED_FOLDER_DEPTH and paths longer than MAX_LISTED_PATH_LENGTH are not listed,
  * and ignore patterns past the limits above are skipped, so that a repository can't make the listing take
- * long.
+ * long. A pattern that the ignore package can't apply is skipped too. The listing lets other work run after
+ * each IGNORE_MATCHING_SLICE_MS of reading patterns and checking paths, and stops after maxFiles files or
+ * matchingBudgetMs of that work.
+ * A tracked file that a .gitignore pattern matches isn't listed, although git keeps it. The listing with
+ * fast-glob before did that only with the root .gitignore, the one it read; this one does it with the
+ * .gitignore of every folder.
+ * Names match patterns without regard to case on Windows and macOS, and with it elsewhere, as git does by
+ * default. A "?" or a bracket expression in a pattern matches one character of a name, where git matches one
+ * byte, so the two differ for a name with characters outside ASCII.
  * @param directory The absolute path of the folder.
+ * @param limits The limits, which tests can lower: maxFiles (default MAX_LISTED_FILES) and matchingBudgetMs
+ * (default MAX_IGNORE_MATCHING_MS).
  * @returns The absolute paths of the files.
  */
-export async function listFilesWithGitignore(directory: string): Promise<string[]> {
+export async function listFilesWithGitignore(
+    directory: string,
+    limits: { maxFiles?: number; matchingBudgetMs?: number } = {}
+): Promise<string[]> {
+    const maxFiles = limits.maxFiles ?? MAX_LISTED_FILES
+    const matchingBudgetMs = limits.matchingBudgetMs ?? MAX_IGNORE_MATCHING_MS
     const files: string[] = []
-    const skipped = { ignoreFiles: 0, patterns: 0 }
+    const skipped = { ignoreFiles: 0, patterns: 0, unusablePatterns: 0 }
     let ignoreFilesRead = 0
+    // Created for each listing, so that its cache of checked paths goes away with the listing
+    const commonRules = newIgnoreRules().add(commonListingPatterns())
+    // The time spent reading ignore patterns and checking paths against them
+    let matchingMs = 0
+    let sliceStarted = performance.now()
+    let stopped: 'files' | 'time' | undefined
+
+    const sliceIsOver = () => performance.now() - sliceStarted > IGNORE_MATCHING_SLICE_MS
+    // Lets other work run, such as requests from the client
+    const letOtherWorkRun = async () => {
+        await new Promise(resolve => setImmediate(resolve))
+        sliceStarted = performance.now()
+    }
 
     // Lists the files in the folder at folderPath, relative to the listed folder. rules holds the patterns
-    // of the .gitignore files that apply to the folder, written to apply from the listed folder.
+    // of the .gitignore files that apply to the folder, written to apply from the listed folder; ruleCount and
+    // slowRuleCount say how many of them count toward MAX_IGNORE_PATTERNS and MAX_SLOW_IGNORE_PATTERNS.
     const listFolder = async (
         folderPath: string,
         depth: number,
         rules: ignore.Ignore,
-        ruleCount: number
+        ruleCount: number,
+        slowRuleCount: number
     ): Promise<void> => {
         let entries: Dirent[]
         try {
@@ -690,9 +923,11 @@ export async function listFilesWithGitignore(directory: string): Promise<string[
             return
         }
 
-        // The patterns of this folder's .gitignore are added after those of the folders above it, so that they
+        // The rules of this folder's .gitignore are added after those of the folders above it, so that they
         // override them
-        const ownPatterns: string[] = []
+        const ownRules: ignore.Ignore[] = []
+        let folderRuleCount = ruleCount
+        let folderSlowRuleCount = slowRuleCount
         if (entries.some(entry => entry.name === '.gitignore' && entry.isFile())) {
             let content: string | undefined
             if (ignoreFilesRead < MAX_IGNORE_FILES) {
@@ -702,36 +937,70 @@ export async function listFilesWithGitignore(directory: string): Promise<string[
                 skipped.ignoreFiles++
             }
             for (const line of content?.replace(/^\uFEFF/, '').split(/\r?\n/) ?? []) {
-                const pattern = patternFromListedFolder(line, folderPath)
-                if (pattern === undefined) {
+                // A comment, or a line that names nothing: a blank one, "!" or "/". Git applies none of them;
+                // the ignore package would read "!" as including every file again.
+                if (line.startsWith('#') || /^!?\/*\s*$/.test(line)) {
                     continue
                 }
-                const wildcards = countWildcards(pattern)
-                if (
-                    ruleCount + ownPatterns.length >= MAX_IGNORE_PATTERNS ||
-                    wildcards.total > MAX_PATTERN_WILDCARDS ||
-                    wildcards.inSegment > MAX_SEGMENT_WILDCARDS
-                ) {
+                if (sliceIsOver()) {
+                    await letOtherWorkRun()
+                }
+                if (folderRuleCount >= MAX_IGNORE_PATTERNS || line.length > MAX_IGNORE_PATTERN_LENGTH) {
                     skipped.patterns++
                     continue
                 }
-                ownPatterns.push(pattern)
+                const started = performance.now()
+                const pattern = patternFromListedFolder(line, folderPath)
+                const wildcards = countWildcards(pattern ?? '')
+                const isSlow = wildcards.inSegment >= MAX_SEGMENT_WILDCARDS || wildcards.total >= MAX_PATTERN_WILDCARDS
+                if (
+                    wildcards.total > MAX_PATTERN_WILDCARDS ||
+                    wildcards.inSegment > MAX_SEGMENT_WILDCARDS ||
+                    (isSlow && folderSlowRuleCount >= MAX_SLOW_IGNORE_PATTERNS)
+                ) {
+                    skipped.patterns++
+                } else {
+                    // A pattern that can't be applied counts toward the limit too, so that only so many are read
+                    folderRuleCount++
+                    const rule = pattern === undefined ? undefined : ruleForPattern(pattern)
+                    if (rule === undefined) {
+                        skipped.unusablePatterns++
+                    } else {
+                        ownRules.push(rule)
+                        folderSlowRuleCount += isSlow ? 1 : 0
+                    }
+                }
+                matchingMs += performance.now() - started
             }
         }
-        const folderRules = ownPatterns.length > 0 ? ignore().add(rules).add(ownPatterns) : rules
-        const folderRuleCount = ruleCount + ownPatterns.length
+        const folderRules = ownRules.length > 0 ? newIgnoreRules().add(rules).add(ownRules) : rules
 
         // A path that the ignore package can't check is left out
         const isIgnored = (relativePath: string) => {
+            const started = performance.now()
             try {
-                return getCommonIgnore().ignores(relativePath) || folderRules.ignores(relativePath)
+                const checked = pathForIgnore(relativePath)
+                return commonRules.ignores(checked) || folderRules.ignores(checked)
             } catch {
                 return true
+            } finally {
+                matchingMs += performance.now() - started
             }
         }
         for (const entry of entries) {
-            if (files.length >= MAX_LISTED_FILES) {
+            if (stopped) {
                 return
+            }
+            if (files.length >= maxFiles) {
+                stopped = 'files'
+                return
+            }
+            if (matchingMs > matchingBudgetMs) {
+                stopped = 'time'
+                return
+            }
+            if (sliceIsOver()) {
+                await letOtherWorkRun()
             }
             const relativePath = folderPath ? `${folderPath}/${entry.name}` : entry.name
             if (relativePath.length > MAX_LISTED_PATH_LENGTH) {
@@ -739,7 +1008,7 @@ export async function listFilesWithGitignore(directory: string): Promise<string[
             }
             if (entry.isDirectory()) {
                 if (depth < MAX_LISTED_FOLDER_DEPTH && !isIgnored(relativePath + '/')) {
-                    await listFolder(relativePath, depth + 1, folderRules, folderRuleCount)
+                    await listFolder(relativePath, depth + 1, folderRules, folderRuleCount, folderSlowRuleCount)
                 }
             } else if (entry.isFile() && !isIgnored(relativePath)) {
                 files.push(path.join(directory, relativePath))
@@ -747,10 +1016,19 @@ export async function listFilesWithGitignore(directory: string): Promise<string[
         }
     }
 
-    await listFolder('', 0, ignore(), 0)
-    if (skipped.ignoreFiles > 0 || skipped.patterns > 0) {
+    await listFolder('', 0, newIgnoreRules(), 0, 0)
+    if (skipped.ignoreFiles > 0 || skipped.patterns > 0 || skipped.unusablePatterns > 0) {
         console.log(
-            `Preindexing walk: skipped ${skipped.ignoreFiles} .gitignore files and ${skipped.patterns} ignore patterns over the limits`
+            `Preindexing walk: skipped ${skipped.ignoreFiles} .gitignore files and ${skipped.patterns} ignore patterns over the limits, and ${skipped.unusablePatterns} ignore patterns that can't be applied`
+        )
+    }
+    if (stopped) {
+        console.warn(
+            `Preindexing walk: stopped after ${files.length} files, ${
+                stopped === 'files'
+                    ? 'the most it lists'
+                    : `${Math.round(matchingMs)} ms of reading and matching ignore patterns`
+            }. The files after them are not listed.`
         )
     }
     return files
