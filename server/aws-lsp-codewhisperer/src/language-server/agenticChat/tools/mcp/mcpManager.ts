@@ -30,7 +30,10 @@ import {
     loadAgentConfig,
     saveAgentConfig,
     saveServerSpecificAgentConfig,
+    getAgentConfigPathForMcpConfig,
     sanitizeName,
+    describeStdioLaunchForLog,
+    describeUrlForLog,
     getGlobalAgentConfigPath,
     getWorkspaceMcpConfigPaths,
     getGlobalMcpConfigPath,
@@ -129,6 +132,8 @@ export class McpManager {
     private readonly pendingFolderPrompts = new Map<string, Promise<boolean>>()
     // Stdio servers held back until their launch folder is trusted
     private readonly serversAwaitingTrust = new Set<string>()
+    // Why each held server is waiting, so the server list can say what starts it
+    private readonly trustHolds = new Map<string, 'waiting' | 'declined'>()
     // Workspace folder each started stdio server runs in; undefined when it started with no folder open
     private readonly stdioLaunchFolders = new Map<string, string | undefined>()
     // Increases when trust, folder approvals or workspace folders change, so a start in progress checks again
@@ -212,6 +217,19 @@ export class McpManager {
     /** Trust state the client reported for the open workspace. */
     public getWorkspaceTrust(): WorkspaceTrustState {
         return this.workspaceTrust
+    }
+
+    /**
+     * Why a stdio server is held back by the workspace trust check: 'waiting' until the workspace or folder is
+     * trusted, or 'declined' after the user did not allow the folder. Undefined when it is not held.
+     */
+    public getTrustHold(serverName: string): 'waiting' | 'declined' | undefined {
+        return this.serversAwaitingTrust.has(serverName) ? this.trustHolds.get(serverName) : undefined
+    }
+
+    private releaseTrustHold(serverName: string): void {
+        this.serversAwaitingTrust.delete(serverName)
+        this.trustHolds.delete(serverName)
     }
 
     /**
@@ -359,7 +377,7 @@ export class McpManager {
                 // Read the config under the lock, so an edit made while this waited is the one that starts
                 const cfg = this.mcpServers.get(name)
                 if (!cfg || this.isServerDisabled(name)) {
-                    this.serversAwaitingTrust.delete(name)
+                    this.releaseTrustHold(name)
                     return
                 }
                 await this.initOneServerInternal(name, cfg, AuthIntent.Silent)
@@ -372,7 +390,7 @@ export class McpManager {
     /** Forget a server's launch folder and trust hold, after it is removed or disabled. */
     private forgetServerLaunch(serverName: string): void {
         this.stdioLaunchFolders.delete(serverName)
-        this.serversAwaitingTrust.delete(serverName)
+        this.releaseTrustHold(serverName)
     }
 
     /**
@@ -644,7 +662,7 @@ export class McpManager {
                 return
             }
         }
-        this.serversAwaitingTrust.delete(serverName)
+        this.releaseTrustHold(serverName)
 
         // Consent gate for workspace-scoped MCP configs (P417451767).
         // Workspace-scoped configs live in a folder the user opened and may be attacker-controlled.
@@ -811,10 +829,9 @@ export class McpManager {
                     // Use the folder checked above, so the folder that was trusted is the folder the server starts in
                     const cwd = launchFolder ?? defaultCwd
                     this.stdioLaunchFolders.set(serverName, launchFolder)
-                    const argsStr = (cfg.args ?? []).length > 0 ? ` ${(cfg.args ?? []).join(' ')}` : ''
-                    const envKeys = Object.keys(finalEnv || {})
-                    const envInfo = envKeys.length > 0 ? ` (env: ${envKeys.join(', ')})` : ''
-                    this.features.logging.info(`MCP: Executing command: ${cfg.command}${argsStr}${envInfo}`)
+                    this.features.logging.info(
+                        `MCP: Executing command: ${describeStdioLaunchForLog(cfg.command!, cfg.args, finalEnv || {})}`
+                    )
 
                     transport = new StdioClientTransport({
                         command: cfg.command!,
@@ -935,7 +952,7 @@ export class McpManager {
 
                         const headerKeys = Object.keys(headers)
                         const headerInfo = headerKeys.length > 0 ? ` (headers: ${headerKeys.join(', ')})` : ''
-                        this.features.logging.info(`MCP: Connecting to URL: ${cfg.url}${headerInfo}`)
+                        this.features.logging.info(`MCP: Connecting to URL: ${describeUrlForLog(cfg.url)}${headerInfo}`)
 
                         try {
                             // try streamable http first
@@ -1326,10 +1343,7 @@ export class McpManager {
                 })
 
                 // Move tool permissions to corresponding agent path
-                const agentPath = configPath.replace(
-                    path.sep + 'mcp.json',
-                    path.sep + 'agents' + path.sep + 'default.json'
-                )
+                const agentPath = getAgentConfigPathForMcpConfig(configPath)
 
                 const serverPrefix = `@${serverName}`
                 let serverTools = this.agentConfig.tools.filter(
@@ -1468,10 +1482,7 @@ export class McpManager {
                 }
             })
 
-            agentPath = cfg.__configPath__.replace(
-                path.sep + 'mcp.json',
-                path.sep + 'agents' + path.sep + 'default.json'
-            )
+            agentPath = getAgentConfigPathForMcpConfig(cfg.__configPath__)
         }
 
         // Remove from agent config (unless skipAgentConfigRemoval is true)
@@ -1672,6 +1683,7 @@ export class McpManager {
         this.sessionDeniedConsent.clear()
         this.resourceSources = new Map()
         this.serversAwaitingTrust.clear()
+        this.trustHolds.clear()
         this.stdioLaunchFolders.clear()
         this.agentConfig = {
             name: 'q_ide_default',
@@ -1754,10 +1766,7 @@ export class McpManager {
             if (isLegacyMcpServer) {
                 // For legacy MCP servers, save permissions to agent config file and update MCP config for enable/disable
                 const mcpConfigPath = serverConfig.__configPath__!
-                const agentPath = mcpConfigPath.replace(
-                    path.sep + 'mcp.json',
-                    path.sep + 'agents' + path.sep + 'default.json'
-                )
+                const agentPath = getAgentConfigPathForMcpConfig(mcpConfigPath)
 
                 // Update MCP config for enable/disable
                 await this.mutateConfigFile(mcpConfigPath, (json: any) => {
@@ -2191,8 +2200,9 @@ export class McpManager {
                     `Your local MCP servers start with this folder as their working directory:\n${folder}\n\n` +
                     `Commands such as npx and python -m can run programs and read settings from the working ` +
                     `directory. Only allow this if you trust the contents of this folder.\n\n` +
-                    `If you allow, Amazon Q won't ask again for this folder. You can forget allowed folders from ` +
-                    `the MCP server list.`,
+                    // Without an identity the approval can't be saved, so it lasts for this session
+                    `If you allow, Amazon Q won't ask again for this folder${identity ? '' : ' until Amazon Q restarts'}. ` +
+                    `You can forget allowed folders from the MCP server list.`,
                 actions: [allowBtn, denyBtn],
             })
         } catch (e: any) {
@@ -2258,6 +2268,11 @@ export class McpManager {
     ): Promise<void> {
         this.features.logging.info(`MCP: [${serverName}] not started in the workspace folder (${reason})`)
         this.serversAwaitingTrust.add(serverName)
+        if (reason === 'restarting') {
+            this.trustHolds.delete(serverName)
+        } else {
+            this.trustHolds.set(serverName, reason)
+        }
         await this.cleanupExistingServer(serverName)
         this.stdioLaunchFolders.delete(serverName)
         this.mcpTools = this.mcpTools.filter(t => t.serverName !== serverName)

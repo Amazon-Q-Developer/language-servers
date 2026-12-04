@@ -5,46 +5,51 @@
 # by src/scripts/copy-node-assets.ts, to produce the final bundle.
 
 set -eo pipefail
+# Node.js major line to bundle. .github/workflows/bump-bundled-node.yml opens a draft pull request
+# when Node.js publishes a newer release of this line.
+# shellcheck disable=SC2034 # read by update-node-version.sh
 NODE_VERSION="24"
-BASE_URL="https://nodejs.org/download/release/v24.9.0"
+# Exact version to bundle, pinned for reproducible builds.
+NODE_SEMVER="24.22.3"
+BASE_URL="https://nodejs.org/download/release/v$NODE_SEMVER"
 SHASUMS_FILE="SHASUMS256.txt"
 ASSETS_DIR="build/node-assets"
 
-# Remove the checksum list on exit, including failures, so it never lingers in the package folder.
-trap 'rm -f "$SHASUMS_FILE"' EXIT
+# Prints the SHA-256 of a file. macOS has shasum instead of sha256sum.
+sha256_of() {
+    if command -v sha256sum > /dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
 
-# Pick a SHA-256 tool: sha256sum on Linux/CI and Git Bash, shasum -a 256 on macOS.
-if command -v sha256sum >/dev/null 2>&1; then
-    sha256_of() { sha256sum "$1" | awk '{print $1}'; }
-elif command -v shasum >/dev/null 2>&1; then
-    sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
-else
-    echo "No SHA-256 tool found (need sha256sum or shasum)"
+# Stop before downloading anything if no SHA-256 tool is available.
+if ! command -v sha256sum > /dev/null 2>&1 && ! command -v shasum > /dev/null 2>&1; then
+    echo "Error: no SHA-256 tool found (need sha256sum or shasum)" >&2
     exit 1
 fi
 
-# Download a URL to a path, failing on HTTP errors and removing a partial file.
-# Timeouts turn a stalled transfer into a retryable error; redirects stay on HTTPS.
+# Downloads a URL to a path, failing on HTTP errors and removing a partial file.
+# Timeouts turn a stalled transfer into a retryable error, and redirects stay on HTTPS.
 download() {
     local url="$1" dest="$2"
     if ! curl -fsSL --retry 3 \
         --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
         --proto-redir '=https' \
         "$url" -o "$dest"; then
-        echo "Failed to download $url"
+        echo "Error: failed to download $url" >&2
         rm -f "$dest"
         exit 1
     fi
 }
 
-# Download SHASUMS256.txt
+# Download SHASUMS256.txt, and remove it when the script exits, including on failure.
+trap 'rm -f "$SHASUMS_FILE"' EXIT
 download "$BASE_URL/$SHASUMS_FILE" "$SHASUMS_FILE"
 
 # Extract exact Node.js version from any entry in SHASUMS256.txt
 # NODE_SEMVER=$(grep -o 'node-v[0-9]*\.[0-9]*\.[0-9]*' SHASUMS256.txt | head -1 | cut -d'v' -f2)
-
-# temporarily lock node.js version to 24.9.0 due to https://github.com/nodejs/node/issues/60176
-NODE_SEMVER="24.9.0"
 
 if [ -z "$NODE_SEMVER" ]; then
     echo "Failed to extract Node.js version from SHASUMS256.txt"
@@ -67,12 +72,12 @@ EXPECTED_FILES=(
     "node-v$NODE_SEMVER-darwin-x64.tar.gz"
 )
 
-# Process each expected file
+# Download each expected file and verify it against SHASUMS256.txt.
+# A missing entry fails the build: a release without every platform cannot be bundled.
 for actual_file in "${EXPECTED_FILES[@]}"; do
-    # Look up the expected checksum by exact file name in SHASUMS256.txt
-    expected_sum=$(awk -v f="$actual_file" '$2 == f {print $1}' "$SHASUMS_FILE")
+    expected_sum=$(awk -v name="$actual_file" '$2 == name {print $1}' "$SHASUMS_FILE")
     if [ -z "$expected_sum" ]; then
-        echo "Error: $actual_file not found in $SHASUMS_FILE"
+        echo "Error: $actual_file not found in $SHASUMS_FILE" >&2
         exit 1
     fi
 
@@ -83,12 +88,9 @@ for actual_file in "${EXPECTED_FILES[@]}"; do
     mkdir -p "$(dirname "$filepath")"
     download "$BASE_URL/$actual_file" "$filepath"
 
-    # Verify the download against its published checksum
     actual_sum=$(sha256_of "$filepath")
     if [ "$actual_sum" != "$expected_sum" ]; then
-        echo "Error: checksum mismatch for $actual_file"
-        echo "  expected: $expected_sum"
-        echo "  actual:   $actual_sum"
+        echo "Error: SHA-256 mismatch for $actual_file (expected $expected_sum, got $actual_sum)" >&2
         rm -f "$filepath"
         exit 1
     fi

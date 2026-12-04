@@ -100,6 +100,75 @@ describe('McpEventHandler error handling', () => {
         } catch {}
     })
 
+    it('logs MCP form values only for fields that do not hold tokens', async () => {
+        await eventHandler.onMcpServerClick({
+            id: 'unhandled-action',
+            title: 'docs-server',
+            optionsValues: {
+                name: 'docs-server',
+                transport: 'http',
+                command: 'npx',
+                args: [
+                    { arg_key: '-y' },
+                    { arg_key: '@docs/server' },
+                    { arg_key: '--api-key=arg-value-345' },
+                    { arg_key: '--token arg-value-567' },
+                    { arg_key: '' },
+                ],
+                url: 'https://mcp.example.com/path-key-678/mcp?token=query-value-901',
+                timeout: '60',
+                scope: 'global',
+                env_variables: [{ env_var_name: 'API_TOKEN', env_var_value: 'env-value-123' }],
+                headers: [{ key: 'Authorization', value: 'Bearer header-value-456' }],
+                additional_env_variables: [{ env_var_name: 'EXTRA_TOKEN', env_var_value: 'env-value-789' }],
+                additional_headers: [{ key: 'X-Api-Key', value: 'header-value-012' }],
+                future_field: 'future-value-234',
+            } as any,
+        })
+
+        const logged = features.logging.log
+            .getCalls()
+            .map((c: sinon.SinonSpyCall) => c.args[0])
+            .join('\n')
+        expect(logged).to.include(
+            'onMcpServerClick event with params: {"id":"unhandled-action","title":"docs-server","optionsValues":{' +
+                '"name":"docs-server","transport":"http","command":"npx",' +
+                '"args":"-y --api-key (2 values hidden)","url":"https://mcp.example.com","timeout":"60","scope":"global",' +
+                '"env_variables":["API_TOKEN"],"headers":["Authorization"],' +
+                '"additional_env_variables":["EXTRA_TOKEN"],"additional_headers":["X-Api-Key"],' +
+                '"future_field":"(hidden)"}}'
+        )
+        for (const value of [
+            'env-value-123',
+            'header-value-456',
+            'env-value-789',
+            'header-value-012',
+            'arg-value-345',
+            'arg-value-567',
+            'path-key-678',
+            'query-value-901',
+            'future-value-234',
+        ]) {
+            expect(logged).to.not.include(value)
+        }
+    })
+
+    it('logs tool permission choices', async () => {
+        const params = { id: 'unhandled-action', title: 'docs-server', optionsValues: { search: 'alwaysAllow' } }
+        await eventHandler.onMcpServerClick(params as any)
+
+        const logged = features.logging.log.getCalls().map((c: sinon.SinonSpyCall) => c.args[0])
+        expect(logged).to.include(`onMcpServerClick event with params: ${JSON.stringify(params)}`)
+    })
+
+    it('logs a click without form values unchanged', async () => {
+        const params = { id: 'unhandled-action', title: 'docs-server' }
+        await eventHandler.onMcpServerClick(params as any)
+
+        const logged = features.logging.log.getCalls().map((c: sinon.SinonSpyCall) => c.args[0])
+        expect(logged).to.include(`onMcpServerClick event with params: ${JSON.stringify(params)}`)
+    })
+
     it('displays config load errors in the header status', async () => {
         // Create mock errors
         const mockErrors = new Map<string, string>([
@@ -329,6 +398,171 @@ describe('McpEventHandler error handling', () => {
             const result = await eventHandler.onListMcpServers({})
 
             expect(result.list.map(group => group.groupName)).to.deep.equal(['Disabled'])
+        })
+
+        describe('servers held back by the workspace trust check', () => {
+            const trustHoldCases = [
+                {
+                    trust: 'restricted',
+                    hold: 'waiting',
+                    reason: 'Waiting for workspace trust. Trust this project in your IDE to start it.',
+                },
+                { trust: 'prompt', hold: 'waiting', reason: 'Waiting for you to allow this folder.' },
+                {
+                    trust: 'prompt',
+                    hold: 'declined',
+                    reason: 'Not allowed in this folder. Refresh the server list to choose again.',
+                },
+                { trust: 'trusted', hold: 'waiting', reason: 'Waiting for workspace trust.' },
+            ] as const
+
+            for (const { trust, hold, reason } of trustHoldCases) {
+                it(`lists a ${hold} server in ${trust} mode with what starts it`, async () => {
+                    await setupServers(new Map([['held', { command: 'npx', disabled: false }]]), {
+                        held: McpServerStatus.DISABLED,
+                    })
+                    sinon.stub(McpManager.instance, 'getTrustHold').returns(hold)
+                    sinon.stub(McpManager.instance, 'getWorkspaceTrust').returns(trust)
+
+                    const result = await eventHandler.onListMcpServers({})
+
+                    expect(result.list.map(group => group.groupName)).to.deep.equal(['Waiting for trust'])
+                    expect(result.list[0].children?.[0].description).to.equal(reason)
+                })
+            }
+
+            it('shows the reason as a warning when opening a held server', async () => {
+                await setupServers(
+                    new Map([['held', { command: 'npx', disabled: false }]]),
+                    { held: McpServerStatus.DISABLED },
+                    { held: 'Waiting for workspace trust' }
+                )
+                sinon.stub(McpManager.instance, 'getTrustHold').returns('waiting')
+                sinon.stub(McpManager.instance, 'getWorkspaceTrust').returns('restricted')
+
+                const result = await eventHandler.onMcpServerClick({ id: 'open-mcp-server', title: 'held' })
+
+                expect(result.header.status).to.deep.equal({
+                    title: 'Waiting for workspace trust. Trust this project in your IDE to start it.',
+                    icon: 'warning',
+                    status: 'warning',
+                })
+            })
+
+            describe('saving a server that the trust check holds back', () => {
+                const saveParams = {
+                    id: 'save-mcp',
+                    optionsValues: {
+                        name: 'held',
+                        transport: 'stdio',
+                        command: 'npx',
+                        args: [],
+                        env_variables: [],
+                        timeout: '60',
+                        scope: 'global',
+                    },
+                } as any
+
+                async function save(hold: 'waiting' | undefined, lastError: string) {
+                    await setupServers(
+                        new Map([['held', { command: 'npx', disabled: false }]]),
+                        { held: McpServerStatus.DISABLED },
+                        { held: lastError }
+                    )
+                    const mgr = McpManager.instance
+                    sinon.stub(mgr, 'getTrustHold').returns(hold)
+                    sinon.stub(mgr, 'getWorkspaceTrust').returns('restricted')
+                    sinon.stub(mgr, 'addServer').resolves()
+                    const removeFromFile = sinon.stub(mgr, 'removeServerFromConfigFile').resolves()
+                    const result = await eventHandler.onMcpServerClick(saveParams)
+                    return { result, removeFromFile }
+                }
+
+                it('keeps the saved server and shows why it is not running yet', async () => {
+                    const { result, removeFromFile } = await save('waiting', 'Waiting for workspace trust')
+
+                    sinon.assert.notCalled(removeFromFile)
+                    expect(result.header.status).to.deep.equal({
+                        title: 'Waiting for workspace trust. Trust this project in your IDE to start it.',
+                        icon: 'warning',
+                        status: 'warning',
+                    })
+                })
+
+                it('still removes a server that failed to start', async () => {
+                    const { removeFromFile } = await save(undefined, 'spawn npx ENOENT')
+
+                    sinon.assert.calledOnceWithExactly(removeFromFile, 'held')
+                })
+            })
+
+            for (const registry of [false, true]) {
+                it(`shows a held server as a warning with a normal Save when editing it${registry ? ' from a registry' : ''}`, async () => {
+                    await setupServers(
+                        new Map([['held', { command: 'npx', disabled: false }]]),
+                        { held: McpServerStatus.DISABLED },
+                        { held: 'Waiting for workspace trust' }
+                    )
+                    const mgr = McpManager.instance
+                    sinon.stub(mgr, 'getTrustHold').returns('waiting')
+                    sinon.stub(mgr, 'getWorkspaceTrust').returns('restricted')
+                    sinon.stub(mgr, 'getRegistryService').returns({ isRegistryActive: () => registry } as any)
+
+                    const result: any = await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'held' })
+
+                    expect(result.header.status.status).to.equal('warning')
+                    expect(result.filterActions.find((a: any) => a.id === 'save-mcp').status).to.equal('primary')
+                    if (registry) {
+                        // Disable and delete stay available from the details menu
+                        expect(result.header.actions.map((a: any) => a.id)).to.deep.equal(['mcp-details-menu'])
+                    }
+                })
+            }
+
+            it('keeps a server the user disabled in Disabled', async () => {
+                await setupServers(new Map([['held', { command: 'npx', disabled: true }]]), {
+                    held: McpServerStatus.DISABLED,
+                })
+                sinon.stub(McpManager.instance, 'getTrustHold').returns('waiting')
+
+                const result = await eventHandler.onListMcpServers({})
+
+                expect(result.list.map(group => group.groupName)).to.deep.equal(['Disabled'])
+            })
+
+            it('lists held servers after active ones and before denied and disabled ones', async () => {
+                const configs = new Map([
+                    ['allowed', { command: 'node', disabled: false }],
+                    ['held', { command: 'npx', disabled: false }],
+                    ['denied', { command: 'node', disabled: false }],
+                    ['disabled', { command: 'node', disabled: true }],
+                ])
+                await setupServers(
+                    configs,
+                    {
+                        allowed: McpServerStatus.ENABLED,
+                        held: McpServerStatus.DISABLED,
+                        denied: McpServerStatus.DISABLED,
+                        disabled: McpServerStatus.DISABLED,
+                    },
+                    { denied: 'consent not granted' }
+                )
+                sinon
+                    .stub(McpManager.instance, 'getTrustHold')
+                    .callsFake(name => (name === 'held' ? 'waiting' : undefined))
+                sinon.stub(McpManager.instance, 'getWorkspaceTrust').returns('restricted')
+
+                const result = await eventHandler.onListMcpServers({})
+
+                expect(
+                    result.list.map(group => [group.groupName, group.children?.map(item => item.title)])
+                ).to.deep.equal([
+                    ['Active', ['allowed']],
+                    ['Waiting for trust', ['held']],
+                    ['Denied', ['denied']],
+                    ['Disabled', ['disabled']],
+                ])
+            })
         })
 
         it('does not label other runtime-disabled states as consent denial', async () => {
