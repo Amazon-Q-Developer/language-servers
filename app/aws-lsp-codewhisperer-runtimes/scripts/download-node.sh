@@ -24,9 +24,29 @@ sha256_of() {
     fi
 }
 
+# Stop before downloading anything if no SHA-256 tool is available.
+if ! command -v sha256sum > /dev/null 2>&1 && ! command -v shasum > /dev/null 2>&1; then
+    echo "Error: no SHA-256 tool found (need sha256sum or shasum)" >&2
+    exit 1
+fi
+
+# Downloads a URL to a path, failing on HTTP errors and removing a partial file.
+# Timeouts turn a stalled transfer into a retryable error, and redirects stay on HTTPS.
+download() {
+    local url="$1" dest="$2"
+    if ! curl -fsSL --retry 3 \
+        --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+        --proto-redir '=https' \
+        "$url" -o "$dest"; then
+        echo "Error: failed to download $url" >&2
+        rm -f "$dest"
+        exit 1
+    fi
+}
+
 # Download SHASUMS256.txt, and remove it when the script exits, including on failure.
 trap 'rm -f "$SHASUMS_FILE"' EXIT
-curl -fsSL "$BASE_URL/$SHASUMS_FILE" -o "$SHASUMS_FILE"
+download "$BASE_URL/$SHASUMS_FILE" "$SHASUMS_FILE"
 
 # Extract exact Node.js version from any entry in SHASUMS256.txt
 # NODE_SEMVER=$(grep -o 'node-v[0-9]*\.[0-9]*\.[0-9]*' SHASUMS256.txt | head -1 | cut -d'v' -f2)
@@ -66,13 +86,15 @@ for actual_file in "${EXPECTED_FILES[@]}"; do
 
     echo "Updating $actual_file"
     mkdir -p "$(dirname "$filepath")"
-    curl -fsSL "$BASE_URL/$actual_file" -o "$filepath"
+    download "$BASE_URL/$actual_file" "$filepath"
 
     actual_sum=$(sha256_of "$filepath")
     if [ "$actual_sum" != "$expected_sum" ]; then
         echo "Error: SHA-256 mismatch for $actual_file (expected $expected_sum, got $actual_sum)" >&2
+        rm -f "$filepath"
         exit 1
     fi
+    echo "Verified $actual_file"
 done
 
 # Fetch and escape the license text
@@ -80,7 +102,7 @@ LICENSE_URL="https://raw.githubusercontent.com/nodejs/node/v${NODE_SEMVER}/LICEN
 LICENSE_FILE="$ASSETS_DIR/LICENSE"
 
 echo "Fetching Node.js license from $LICENSE_URL"
-curl -fsSL "$LICENSE_URL" -o "$LICENSE_FILE"
+download "$LICENSE_URL" "$LICENSE_FILE"
 
 # Verify the license file was downloaded successfully
 if [ ! -s "$LICENSE_FILE" ]; then
