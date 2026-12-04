@@ -1,9 +1,10 @@
-import { DiagnosticSeverity, Server } from '@aws/language-server-runtimes/server-interface'
+import { Server } from '@aws/language-server-runtimes/server-interface'
 import { TestFeatures } from '@aws/language-server-runtimes/testing'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { TextDocumentItem, Hover, SignatureHelp, CompletionList } from 'vscode-languageserver-types'
 import { PartiQLServerFactory } from './language-server'
 import { createPartiQLLanguageService } from './language-service'
+import { MAX_PARSED_DOCUMENT_LENGTH, parseLimitNote, validationFailedNote } from './parse-limits'
 import { CancellationTokenSource } from 'vscode-languageserver'
 
 // Here we test that the language service doValidation handler gets called at
@@ -366,7 +367,57 @@ describe('PartiQL Server validation errors and parse limits', () => {
         await settle()
 
         expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('validation failed'))
-        expect(features.lsp.publishDiagnostics.callCount).toBe(0)
+        expect(features.lsp.publishDiagnostics.callCount).toBe(1)
+        expect(features.lsp.publishDiagnostics.firstCall.args[0]).toEqual({
+            uri: 'file:///error.partiql',
+            diagnostics: [validationFailedNote()],
+            version: 1,
+        })
+    })
+
+    it('should replace the diagnostics of an earlier version with a note when validation fails', async () => {
+        const uri = 'file:///clear.partiql'
+        features.openDocument(TextDocument.create(uri, 'partiql', 1, 'SELECT FROM env'))
+        await features.doOpenTextDocument({
+            textDocument: TextDocumentItem.create(uri, 'partiql', 1, 'SELECT FROM env'),
+        })
+        await settle()
+        expect(features.lsp.publishDiagnostics.lastCall.args[0].version).toBe(1)
+        expect(features.lsp.publishDiagnostics.lastCall.args[0].diagnostics.length).toBeGreaterThan(0)
+
+        jest.spyOn(service, 'doValidation').mockImplementation(() => {
+            throw new Error('validation failed')
+        })
+        features.openDocument(TextDocument.create(uri, 'partiql', 2, 'SELECT FROM env WHERE'))
+        await features.doChangeTextDocument({ textDocument: { uri, version: 2 }, contentChanges: [] })
+        await settle()
+
+        expect(features.lsp.publishDiagnostics.lastCall.args[0]).toEqual({
+            uri,
+            diagnostics: [validationFailedNote()],
+            version: 2,
+        })
+    })
+
+    it('should publish a note and return no completions when the parser fails on a document', async () => {
+        // Within the parse limits, and nested deeper than the stack of the parser allows
+        const text = `SELECT ${'CASE WHEN a THEN '.repeat(2000)}1${' END'.repeat(2000)} FROM t`
+        const uri = 'file:///case.partiql'
+        features.openDocument(TextDocument.create(uri, 'partiql', 1, text))
+        const errorSpy = jest.spyOn(features.logging, 'error')
+
+        await features.doOpenTextDocument({ textDocument: TextDocumentItem.create(uri, 'partiql', 1, text) })
+        await settle()
+
+        expect(features.lsp.publishDiagnostics.callCount).toBe(1)
+        expect(features.lsp.publishDiagnostics.firstCall.args[0].diagnostics).toEqual([validationFailedNote()])
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Maximum call stack size exceeded'))
+
+        const result = await features.doCompletion(
+            { textDocument: { uri }, position: { line: 0, character: 3 } },
+            new CancellationTokenSource().token
+        )
+        expect(result).toEqual(expect.objectContaining({ items: [] }))
     })
 
     it('should publish a note instead of syntax errors for a deeply nested document', async () => {
@@ -379,7 +430,47 @@ describe('PartiQL Server validation errors and parse limits', () => {
 
         expect(features.lsp.publishDiagnostics.callCount).toBe(1)
         expect(features.lsp.publishDiagnostics.firstCall.args[0].diagnostics).toEqual([
-            expect.objectContaining({ severity: DiagnosticSeverity.Information }),
+            parseLimitNote('it is too deeply nested'),
         ])
+    })
+
+    it('should return no semantic tokens and no hover for a document past the parse limits', async () => {
+        const uri = 'file:///large.partiql'
+        const text = 'SELECT a, b FROM t WHERE c = 1\n'.repeat(Math.ceil((MAX_PARSED_DOCUMENT_LENGTH + 1) / 31))
+        features.openDocument(TextDocument.create(uri, 'partiql', 1, text))
+        const cancellationToken = new CancellationTokenSource().token
+
+        expect(await features.doSemanticTokens({ textDocument: { uri } }, cancellationToken)).toBeNull()
+        expect(
+            await features.doHover({ textDocument: { uri }, position: { line: 0, character: 1 } }, cancellationToken)
+        ).toBeNull()
+
+        // The same requests give an answer for a document within the limits
+        const small = 'file:///small.partiql'
+        features.openDocument(TextDocument.create(small, 'partiql', 1, 'SELECT a FROM t'))
+        expect(await features.doSemanticTokens({ textDocument: { uri: small } }, cancellationToken)).not.toBeNull()
+        expect(
+            await features.doHover(
+                { textDocument: { uri: small }, position: { line: 0, character: 1 } },
+                cancellationToken
+            )
+        ).not.toBeNull()
+    })
+
+    it('should return no completions and log the error when completion fails', async () => {
+        const document = TextDocument.create('file:///completion.partiql', 'partiql', 1, 'SELECT a FROM t WHERE ')
+        features.openDocument(document)
+        jest.spyOn(service, 'doComplete').mockImplementation(() => {
+            throw new Error('completion failed')
+        })
+        const errorSpy = jest.spyOn(features.logging, 'error')
+
+        const result = await features.doCompletion(
+            { textDocument: document, position: { line: 0, character: 22 } },
+            new CancellationTokenSource().token
+        )
+
+        expect(result).toEqual(expect.objectContaining({ items: [] }))
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('completion failed'))
     })
 })

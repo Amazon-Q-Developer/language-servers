@@ -9,6 +9,7 @@ import {
     type Server,
 } from '@aws/language-server-runtimes/server-interface'
 import { createANTLR4LanguageService, type ANTLR4LanguageService } from '../language-service/service'
+import { validationFailedNote, type ParseLimits } from '../language-service/utils/parseLimits'
 import type { Lexer, Parser, CharStream, CommonTokenStream } from 'antlr4ng'
 import { MutuallyExclusiveLanguageService } from '@aws/lsp-core/out/base'
 
@@ -31,14 +32,16 @@ export const ANTLR4ServerFactory =
 
         const onInitializedHandler = async () => {}
 
-        // Publishes the diagnostics of the document. A validation error is logged rather than thrown.
+        // Publishes the diagnostics of the document. A validation error is logged rather than thrown, and a
+        // note takes the place of the diagnostics, so that those of an earlier version of the document don't
+        // stay and the document doesn't look free of errors.
         const publishDiagnostics = async (textDocument: TextDocument, uri: string) => {
             let diagnostics
             try {
                 diagnostics = await service.doValidation(textDocument)
             } catch (error) {
                 logging.error(`Validation of [${uri}] failed: ${error}`)
-                return
+                diagnostics = [validationFailedNote()]
             }
 
             await lsp.publishDiagnostics({
@@ -83,8 +86,14 @@ export const ANTLR4ServerFactory =
                 logging.log(`textDocument [${params.textDocument.uri}] not found`)
                 return emptyCompletionList
             }
-            const completions = await service.doComplete(textDocument, params.position)
-            return completions ?? emptyCompletionList
+            // Completion parses the document, which can fail for some long documents within the parse limits
+            try {
+                const completions = await service.doComplete(textDocument, params.position)
+                return completions ?? emptyCompletionList
+            } catch (error) {
+                logging.error(`Completion in [${params.textDocument.uri}] failed: ${error}`)
+                return emptyCompletionList
+            }
         }
 
         lsp.onInitialized(onInitializedHandler)
@@ -110,7 +119,8 @@ export const ANTLR4LanguageServer = (
     antlrLexerConstructor: (charStream: CharStream) => Lexer,
     antlrParserConstructor: (tokenStream: CommonTokenStream) => Parser,
     parserRoot: string,
-    ignoredTokens?: number[]
+    ignoredTokens?: number[],
+    parseLimits?: ParseLimits
 ) =>
     ANTLR4ServerFactory(
         createANTLR4LanguageService(
@@ -118,6 +128,7 @@ export const ANTLR4LanguageServer = (
             antlrLexerConstructor,
             antlrParserConstructor,
             parserRoot,
-            ignoredTokens
+            ignoredTokens,
+            parseLimits
         )
     )

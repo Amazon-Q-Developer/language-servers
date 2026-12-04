@@ -16,6 +16,7 @@ import {
     type Server,
 } from '@aws/language-server-runtimes/server-interface'
 import { createPartiQLLanguageService, semanticTokensLegend } from './language-service'
+import { validationFailedNote } from './parse-limits'
 
 export const PartiQLServerFactory =
     (service: any): Server =>
@@ -48,14 +49,16 @@ export const PartiQLServerFactory =
 
         const onInitializedHandler = async () => {}
 
-        // Publishes the diagnostics of the document. A validation error is logged rather than thrown.
+        // Publishes the diagnostics of the document. A validation error is logged rather than thrown, and a
+        // note takes the place of the diagnostics, so that those of an earlier version of the document don't
+        // stay and the document doesn't look free of errors.
         const publishDiagnostics = async (textDocument: TextDocument, uri: string) => {
             let diagnostics
             try {
                 diagnostics = await service.doValidation(textDocument)
             } catch (error) {
                 logging.error(`Validation of [${uri}] failed: ${error}`)
-                return
+                diagnostics = [validationFailedNote()]
             }
 
             await lsp.publishDiagnostics({
@@ -138,8 +141,14 @@ export const PartiQLServerFactory =
                 logging.log(`textDocument [${params.textDocument.uri}] not found`)
                 return emptyCompletionList
             }
-            const completions = await service.doComplete(textDocument, params.position)
-            return completions ?? emptyCompletionList
+            // Completion parses the document, which can fail for some long documents within the parse limits
+            try {
+                const completions = await service.doComplete(textDocument, params.position)
+                return completions ?? emptyCompletionList
+            } catch (error) {
+                logging.error(`Completion in [${params.textDocument.uri}] failed: ${error}`)
+                return emptyCompletionList
+            }
         }
 
         lsp.onInitialized(onInitializedHandler)

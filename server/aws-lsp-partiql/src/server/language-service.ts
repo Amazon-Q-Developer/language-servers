@@ -14,14 +14,13 @@ import {
 // import partiQlServerBinary from '../partiql-parser-wasm/partiql-wasm-parser-inline'
 // import { initSync, parse_as_json } from '../partiql-parser-wasm/partiql_playground'
 // import { convertObjectToParserError } from './error-parsing/parser-errors'
-import { CommonTokenStream, Token, CharStream, ATNSimulator, Recognizer, BaseErrorListener } from 'antlr4ng'
+import { Token, ATNSimulator, Recognizer, BaseErrorListener } from 'antlr4ng'
 import { PartiQLParser } from '../antlr-generated/PartiQLParser'
-import { PartiQLTokens } from '../antlr-generated/PartiQLTokens'
-import { findNodes, encodeSemanticTokens, SemanticToken, string2TokenTypes } from './syntax-highlighting/parser-tokens'
+import { findNodesOfTypes, encodeSemanticTokens, string2TokenTypes } from './syntax-highlighting/parser-tokens'
 import { type2Hover } from './hover-info/parser-type'
 import { findSignatureInfo } from './signature-help/signature-info'
 import { getSuggestions } from './completion-hint/parser-completion'
-import { parseLimitDiagnostic, parseLimitReason } from './parse-limits'
+import { parseLimitNote, parseLimitReason, tokensWithinLimits } from './parse-limits'
 
 // This is a constant that is used to determine if the language server supports multi-line tokens.
 const MULTILINETOKENSUPPORT = true
@@ -75,18 +74,22 @@ class DiagnosticsCollector extends BaseErrorListener {
     }
 }
 
+/**
+ * The syntax errors of the document, or one note for a document past the parse limits, which is not parsed
+ * (see tokensWithinLimits)
+ */
 export function doAntlrValidation(textDocument: TextDocument): Diagnostic[] {
     const diagnosticsCollector = new DiagnosticsCollector(textDocument)
 
-    // Set up ANTLR lexer
-    const inputStream = CharStream.fromString(normalizeQuery(textDocument.getText()))
-    const lexer = new PartiQLTokens(inputStream)
-    lexer.removeErrorListeners()
-    lexer.addErrorListener(diagnosticsCollector)
+    // Set up the ANTLR lexer, which reports to the collector too. The tokens it makes for the check of the
+    // limits are the ones the parser reads.
+    const checked = tokensWithinLimits(normalizeQuery(textDocument.getText()), diagnosticsCollector)
+    if ('reason' in checked) {
+        return [parseLimitNote(checked.reason)]
+    }
 
     // Set up ANTLR parser
-    const tokenStream = new CommonTokenStream(lexer)
-    const parser = new PartiQLParser(tokenStream)
+    const parser = new PartiQLParser(checked.tokenStream)
     parser.removeErrorListeners()
     parser.addErrorListener(diagnosticsCollector)
 
@@ -103,11 +106,6 @@ class PartiQLLanguageService {
     }
 
     public doValidation(textDocument: TextDocument): Diagnostic[] {
-        const limitDiagnostic = parseLimitDiagnostic(textDocument.getText())
-        if (limitDiagnostic) {
-            return [limitDiagnostic]
-        }
-
         const diagnostics: Diagnostic[] = []
 
         diagnostics.push(...doAntlrValidation(textDocument))
@@ -134,15 +132,14 @@ class PartiQLLanguageService {
 
     public async doSemanticTokens(textDocument: TextDocument): Promise<SemanticTokens | null> {
         const text = textDocument.getText()
-        const data: SemanticToken[] = []
-        for (const nodeType of semanticTokensLegend.tokenTypes) {
-            const tokens = await findNodes(text, nodeType as SemanticTokenTypes)
-            data.push(...tokens)
+        // The tree-sitter parser takes seconds for a large document, and its WebAssembly module can abort
+        if (parseLimitReason(text) !== undefined) {
+            return null
         }
-        for (const nodeType in string2TokenTypes) {
-            const tokens = await findNodes(text, nodeType)
-            data.push(...tokens)
-        }
+        const data = await findNodesOfTypes(text, [
+            ...semanticTokensLegend.tokenTypes,
+            ...Object.keys(string2TokenTypes),
+        ])
         const encodedTokens = encodeSemanticTokens(data, MULTILINETOKENSUPPORT)
         return encodedTokens
     }
@@ -152,7 +149,11 @@ class PartiQLLanguageService {
         position: { line: number; character: number },
         supportHoverMarkdown: boolean
     ): Promise<Hover | null> {
-        return type2Hover(textDocument.getText(), position, supportHoverMarkdown)
+        const text = textDocument.getText()
+        if (parseLimitReason(text) !== undefined) {
+            return null
+        }
+        return type2Hover(text, position, supportHoverMarkdown)
     }
 
     public doSignatureHelp(
@@ -172,9 +173,10 @@ class PartiQLLanguageService {
         position: { line: number; character: number }
     ): CompletionList | null {
         const text = normalizeQuery(textDocument.getText())
-        if (parseLimitReason(text) !== undefined) {
+        const checked = tokensWithinLimits(text)
+        if ('reason' in checked) {
             return null
         }
-        return getSuggestions(text, position)
+        return getSuggestions(text, position, checked.tokenStream)
     }
 }
