@@ -40,8 +40,8 @@
         "webpack-dev-server": "^5.2.0"
     },
     "devDependencies": {
-        "@wdio/cli": "^9.12.2",
-        "@wdio/local-runner": "^9.12.1",
+        "@wdio/cli": "^10.2.0",
+        "@wdio/local-runner": "^10.2.0",
         "@wdio/mocha-framework": "^9.12.1",
         "@wdio/spec-reporter": "^9.11.0",
         "html-loader": "^5.1.0",
