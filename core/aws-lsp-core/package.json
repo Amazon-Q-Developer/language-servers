@@ -30,7 +30,7 @@
     "dependencies": {
         "@aws/language-server-runtimes": "^0.3.14",
         "@gerhobbelt/gitignore-parser": "^0.2.0-9",
-        "cross-spawn": "7.0.6",
+        "cross-spawn": "7.1.0",
         "jose": "^5.2.4",
         "request-light": "^0.8.0",
         "vscode-languageserver-textdocument": "^1.0.8",
