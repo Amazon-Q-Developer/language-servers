@@ -24,6 +24,12 @@ import {
     safeGet,
     getFileExtensionName,
     listFilesWithGitignore,
+    MAX_IGNORE_FILE_BYTES,
+    MAX_IGNORE_PATTERN_LENGTH,
+    MAX_IGNORE_PATTERNS,
+    MAX_SLOW_IGNORE_PATTERNS,
+    MAX_LISTED_FOLDER_DEPTH,
+    MAX_LISTED_PATH_LENGTH,
     getOriginFromClientInfo,
     getClientName,
     sanitizeInput,
@@ -728,8 +734,7 @@ describe('listFilesWithGitignore', () => {
             'file1.txt': 'ignored',
             'file2.js': 'not ignored',
             'node_modules/package.json': 'ignored',
-            // TODO: change it back to src/file3.txt when gitignore respects child folders
-            'file3.txt': 'ignored',
+            'src/file3.txt': 'ignored',
             'src/file4.js': 'not ignored',
         })
 
@@ -762,17 +767,22 @@ describe('listFilesWithGitignore', () => {
         assert.deepStrictEqual(files.sort(), expectedFiles)
     })
 
-    // Skipped in #2971: expects files in a folder that a .npmignore file names to be left out; they are listed
-    it.skip('should respect .npmignore patterns', async () => {
+    // A .npmignore file says what an npm package leaves out, often its source folder, not what to index
+    it('should not apply .npmignore patterns', async () => {
         await createTestFiles({
-            '.npmignore': '*.test.js\ntests/',
+            '.npmignore': '*.test.js\nsrc/',
             'file1.js': 'not ignored',
-            'file1.test.js': 'ignored',
-            'tests/test.js': 'ignored',
+            'file1.test.js': 'not ignored',
+            'src/index.js': 'not ignored',
         })
 
         const files = (await listFilesWithGitignore(tempDir)).map(file => path.normalize(file))
-        const expectedFiles = [path.join(tempDir, '.npmignore'), path.join(tempDir, 'file1.js')].sort()
+        const expectedFiles = [
+            path.join(tempDir, '.npmignore'),
+            path.join(tempDir, 'file1.js'),
+            path.join(tempDir, 'file1.test.js'),
+            path.join(tempDir, 'src/index.js'),
+        ].sort()
 
         assert.deepStrictEqual(files.sort(), expectedFiles)
     })
@@ -797,11 +807,11 @@ describe('listFilesWithGitignore', () => {
         assert.deepStrictEqual(files, [])
     })
 
-    // Skipped in #2971: expects files that nested .gitignore and .npmignore files name to be left out; they are listed
-    it.skip('should handle nested directories and multiple ignore files', async () => {
+    it('should handle nested directories and multiple ignore files', async () => {
         await createTestFiles({
             '.gitignore': '*.log',
-            'src/.npmignore': 'test/',
+            'src/.gitignore': 'test/',
+            'src/.npmignore': 'index.js',
             'src/lib/.gitignore': '*.tmp',
             'app.log': 'ignored',
             'src/index.js': 'not ignored',
@@ -813,6 +823,7 @@ describe('listFilesWithGitignore', () => {
         const files = (await listFilesWithGitignore(tempDir)).map(file => path.normalize(file))
         const expectedFiles = [
             path.join(tempDir, '.gitignore'),
+            path.join(tempDir, 'src/.gitignore'),
             path.join(tempDir, 'src/.npmignore'),
             path.join(tempDir, 'src/lib/.gitignore'),
             path.join(tempDir, 'src/index.js'),
@@ -820,6 +831,559 @@ describe('listFilesWithGitignore', () => {
         ].sort()
 
         assert.deepStrictEqual(files.sort(), expectedFiles)
+    })
+
+    // The listed files relative to tempDir, with / separators
+    async function listRelative(): Promise<string[]> {
+        return (await listFilesWithGitignore(tempDir))
+            .map(file => path.relative(tempDir, file).split(path.sep).join('/'))
+            .sort()
+    }
+
+    it('should apply a folder pattern and a bare name in every folder below the ignore file', async () => {
+        await createTestFiles({
+            '.gitignore': 'secrets/\nnotes.txt\n',
+            'secrets/a.js': '',
+            'src/secrets/b.js': '',
+            'notes.txt': '',
+            'docs/notes.txt': '',
+            'src/app.js': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'src/app.js'])
+    })
+
+    it('should apply a pattern with a slash relative to the folder of its ignore file', async () => {
+        await createTestFiles({
+            '.gitignore': '/rootonly.txt\ndocs/*.md\n',
+            'rootonly.txt': '',
+            'src/rootonly.txt': '',
+            'docs/a.md': '',
+            'docs/sub/b.md': '',
+            'src/docs/c.md': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), [
+            '.gitignore',
+            'docs/sub/b.md',
+            'src/docs/c.md',
+            'src/rootonly.txt',
+        ])
+    })
+
+    it('should include a file again with a negated pattern', async () => {
+        await createTestFiles({
+            '.gitignore': '*.txt\n!keep.txt\n',
+            'a.txt': '',
+            'keep.txt': '',
+            'sub/keep.txt': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'keep.txt', 'sub/keep.txt'])
+    })
+
+    it('should apply a nested ignore file only to its own folder and the folders below it', async () => {
+        await createTestFiles({
+            'sub/.gitignore': '*.gen\ngenerated/\n/top.txt\n',
+            'sub/a.gen': '',
+            'sub/deeper/b.gen': '',
+            'sub/generated/out.js': '',
+            'sub/top.txt': '',
+            'sub/deeper/top.txt': '',
+            'other/c.gen': '',
+            'other/generated/out.js': '',
+            'top.txt': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), [
+            'other/c.gen',
+            'other/generated/out.js',
+            'sub/.gitignore',
+            'sub/deeper/top.txt',
+            'top.txt',
+        ])
+    })
+
+    it('should let a deeper ignore file override one above it', async () => {
+        await createTestFiles({
+            '.gitignore': 'gen-files/\n*.tmp\n',
+            'pkg/.gitignore': '!gen-files/\n!keep.tmp\n',
+            'gen-files/a.js': '',
+            'pkg/gen-files/b.js': '',
+            'x.tmp': '',
+            'pkg/keep.tmp': '',
+            'pkg/other.tmp': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), [
+            '.gitignore',
+            'pkg/.gitignore',
+            'pkg/gen-files/b.js',
+            'pkg/keep.tmp',
+        ])
+    })
+
+    it('should not include a file again when its folder is excluded', async () => {
+        await createTestFiles({
+            '.gitignore': 'private/\n!private/keep.txt\n',
+            'private/keep.txt': '',
+            'private/a.txt': '',
+            'src/a.js': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'src/a.js'])
+    })
+
+    it('should read ignore files with CRLF line endings, comments and trailing spaces', async () => {
+        await createTestFiles({
+            '.gitignore': '# comment\r\n*.bak  \r\n\r\nsecret.txt\r\n',
+            'a.bak': '',
+            'secret.txt': '',
+            'b.js': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'b.js'])
+    })
+
+    it('should match folder names that contain glob characters literally', async () => {
+        await createTestFiles({
+            'x[1]/.gitignore': '*.tmp\n',
+            'x[1]/a.tmp': '',
+            'x[1]/sub/b.tmp': '',
+            'x[1]/c.js': '',
+            'x1/a.tmp': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['x1/a.tmp', 'x[1]/.gitignore', 'x[1]/c.js'])
+    })
+
+    it('should match folder names with *, ? or a backslash literally', async function () {
+        // Windows doesn't allow these characters in file names
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        await createTestFiles({
+            'q?/.gitignore': '*.tmp\n',
+            'q?/a.tmp': '',
+            'q?/sub/b.tmp': '',
+            'q?/c.js': '',
+            'qx/a.tmp': '',
+            's*/.gitignore': '*.tmp\n',
+            's*/a.tmp': '',
+            'sxx/a.tmp': '',
+            'b\\/.gitignore': '*.tmp\n',
+            'b\\/a.tmp': '',
+            'b\\/sub/c.js': '',
+            'm\\n/.gitignore': '*.tmp\n',
+            'm\\n/a.tmp': '',
+            'm\\n/c.js': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), [
+            'b\\/.gitignore',
+            'b\\/sub/c.js',
+            'm\\n/.gitignore',
+            'm\\n/c.js',
+            'q?/.gitignore',
+            'q?/c.js',
+            'qx/a.tmp',
+            's*/.gitignore',
+            'sxx/a.tmp',
+        ])
+    })
+
+    it('should match an escaped question mark in a pattern literally', async function () {
+        // Windows doesn't allow ? in file names
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        await createTestFiles({
+            '.gitignore': 'what\\?.txt\nwh[?]2.txt\nw?.log\n',
+            'what?.txt': '',
+            'whatx.txt': '',
+            'wh?2.txt': '',
+            'whx2.txt': '',
+            'w?.log': '',
+            'wx.log': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'whatx.txt', 'whx2.txt'])
+    })
+
+    it('should match an escaped question mark in a negated pattern and in a nested ignore file', async function () {
+        // Windows doesn't allow ? in file names
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        await createTestFiles({
+            '.gitignore': '*.q\n!keep\\?.q\n',
+            'keep?.q': '',
+            'keepx.q': '',
+            'a.q': '',
+            'sub/.gitignore': 'n\\?\n',
+            'sub/n?': '',
+            'sub/nx': '',
+            'sub/deep/n?': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'keep?.q', 'sub/.gitignore', 'sub/nx'])
+    })
+
+    it('should match a question mark with a bracket expression that has it or a range over it', async function () {
+        // Windows doesn't allow ? or : in file names
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        await createTestFiles({
+            '.gitignore': 'a[x?]1\nb[ -~]2\nc[?-A]3\nd[:-?]4\n',
+            'a?1': '',
+            ax1: '',
+            ay1: '',
+            'b?2': '',
+            bx2: '',
+            // The range " -~" has "/" in it, but a bracket expression doesn't match the separator of a path
+            'b/2': '',
+            'c?3': '',
+            'c@3': '',
+            cB3: '',
+            'd?4': '',
+            'd:4': '',
+            'd@4': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'ay1', 'b/2', 'cB3', 'd@4'])
+    })
+
+    it('should match a star, a backslash, a letter or a digit after a backslash literally', async function () {
+        // Windows doesn't allow * or a backslash in file names
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        await createTestFiles({
+            // "lit\*", "b[*x]", "back\\\)" and "\d1"
+            '.gitignore': 'lit\\*\nb[*x]\nback\\\\\\)\n\\d1\n',
+            'lit*': '',
+            litx: '',
+            'b*': '',
+            bx: '',
+            by: '',
+            'back\\)': '',
+            d1: '',
+            '71': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', '71', 'by', 'litx'])
+    })
+
+    it('should skip a pattern that cannot be applied, and apply the others', async () => {
+        await createTestFiles({
+            // Not applied: a bracket expression that is not closed, a negated one, and one with "]" in it
+            '.gitignore': '*.q\n![a/\n!keep.q\n*.[!c]\n[]x]y\n',
+            'x.q': '',
+            'keep.q': '',
+            'a.c': '',
+            'a.o': '',
+            xy: '',
+            'b.js': '',
+            // After a pattern that excludes everything
+            'all/.gitignore': '*\n!*/\n!*.js\n![bad/\n-[/\n',
+            'all/a.js': '',
+            'all/sub/b.js': '',
+            'all/c.txt': '',
+            // In a nested ignore file
+            'pkg/.gitignore': '[a/\n*.tmp\n',
+            'pkg/a.js': '',
+            'pkg/b.tmp': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), [
+            '.gitignore',
+            'a.c',
+            'a.o',
+            'all/a.js',
+            'all/sub/b.js',
+            'b.js',
+            'keep.q',
+            'pkg/.gitignore',
+            'pkg/a.js',
+            'xy',
+        ])
+    })
+
+    it('should not apply a line that names nothing', async () => {
+        await createTestFiles({
+            '.gitignore': '*.gen\n!\n!  \n/\n',
+            'a.gen': '',
+            'b.js': '',
+            'sub/.gitignore': '!\n/\n',
+            'sub/c.gen': '',
+            'sub/d.js': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'b.js', 'sub/.gitignore', 'sub/d.js'])
+    })
+
+    it('should apply "**/" at the end of a pattern to the folders below, and not to the files beside them', async () => {
+        await createTestFiles({
+            '.gitignore': 'x/**/\n',
+            'x/a.js': '',
+            'x/sub/b.js': '',
+            'x/sub/deep/c.js': '',
+            'd/.gitignore': '**/\n',
+            'd/e.js': '',
+            'd/sub/f.js': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'd/.gitignore', 'd/e.js', 'x/a.js'])
+    })
+
+    it('should read consecutive "**" segments as one', async () => {
+        await createTestFiles({
+            '.gitignore': '**/**/\n**/**/a.gen\n',
+            'a.gen': '',
+            'b.js': '',
+            'x/c.js': '',
+            'x/deep/d.gen': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'b.js'])
+    })
+
+    it('should apply "/**" to everything, at any depth', async () => {
+        await createTestFiles({
+            // The folder keep/ is included again, but not the files in it: "/**" matches them too
+            '.gitignore': '/**\n!/keep/\n!/shown/\n!/shown/**\n',
+            'a.js': '',
+            'keep/b.js': '',
+            'shown/c.js': '',
+            'shown/deep/d.js': '',
+            'other/e.js': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['shown/c.js', 'shown/deep/d.js'])
+    })
+
+    it('should include every file again with "!/**"', async () => {
+        await createTestFiles({
+            '.gitignore': '*.gen\n!/**\n',
+            'a.gen': '',
+            'sub/b.gen': '',
+            'sub/deep/c.gen': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'a.gen', 'sub/b.gen', 'sub/deep/c.gen'])
+    })
+
+    it('should match the case of names as git does by default on the platform', async () => {
+        await createTestFiles({
+            '.gitignore': 'Generated/\n*.TMP\n',
+            'generated/a.js': '',
+            'b.tmp': '',
+            'c.js': '',
+        })
+
+        const ignoresCase = process.platform === 'win32' || process.platform === 'darwin'
+        assert.deepStrictEqual(
+            await listRelative(),
+            ignoresCase ? ['.gitignore', 'c.js'] : ['.gitignore', 'b.tmp', 'c.js', 'generated/a.js']
+        )
+    })
+
+    it('should stop at the file limit with a warning, without reading the folders after it', async () => {
+        const structure: { [key: string]: string } = {}
+        for (const folder of ['d0', 'd1', 'd2', 'd3']) {
+            structure[`${folder}/x/a.js`] = ''
+            structure[`${folder}/x/b.js`] = ''
+        }
+        await createTestFiles(structure)
+
+        const readdir = sinon.spy(fsPromises, 'readdir')
+        const warn = sinon.stub(console, 'warn')
+        try {
+            const files = await listFilesWithGitignore(tempDir, { maxFiles: 3 })
+
+            assert.strictEqual(files.length, 3)
+            // The listed folder, two of the folders in it and the folder in each of the two
+            assert.strictEqual(readdir.callCount, 5)
+            assert.ok(warn.calledOnceWith(sinon.match(/stopped after 3 files/)))
+        } finally {
+            readdir.restore()
+            warn.restore()
+        }
+    })
+
+    it('should read only the start of a long ignore file, without the line the limit cuts', async () => {
+        const head = 'early.txt\n'
+        // One comment line that ends 4 bytes before the limit, so that the limit cuts "cut-line.txt" after "cut-"
+        const filler = '#' + 'x'.repeat(MAX_IGNORE_FILE_BYTES - head.length - 6) + '\n'
+        await createTestFiles({
+            '.gitignore': `${head}${filler}cut-line.txt\nlate.txt\n`,
+            'early.txt': '',
+            'cut-': '',
+            'cut-line.txt': '',
+            'late.txt': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'cut-', 'cut-line.txt', 'late.txt'])
+    })
+
+    it('should let other work run and stop at the matching budget with patterns at the limits', async () => {
+        // As many patterns as apply to one folder, with as many of the slow ones (two "*" in a path segment)
+        // as apply, and names of 180 characters, so that the paths fit on Windows. Checking one name takes a
+        // millisecond or more, so the 1000 names take well over the budget.
+        const slow = Array.from({ length: MAX_SLOW_IGNORE_PATTERNS }, (_, i) => `*a*b${i}`)
+        const others = Array.from({ length: MAX_IGNORE_PATTERNS - MAX_SLOW_IGNORE_PATTERNS }, (_, i) => `*a${i}x`)
+        const structure: { [key: string]: string } = { '.gitignore': [...slow, ...others].join('\n') }
+        const fileCount = 1000
+        for (let i = 0; i < fileCount; i++) {
+            structure['a'.repeat(176) + String(i).padStart(4, '0')] = ''
+        }
+        await createTestFiles(structure)
+
+        let longestGap = 0
+        let last = performance.now()
+        const timer = setInterval(() => {
+            longestGap = Math.max(longestGap, performance.now() - last)
+            last = performance.now()
+        }, 5)
+        const started = performance.now()
+        const warn = sinon.stub(console, 'warn')
+        let files: string[]
+        try {
+            files = await listFilesWithGitignore(tempDir, { matchingBudgetMs: 400 })
+        } finally {
+            clearInterval(timer)
+            warn.restore()
+        }
+        // Including the time since the last tick, which a listing that never lets the timer run leaves out
+        longestGap = Math.max(longestGap, performance.now() - last)
+        const took = performance.now() - started
+
+        assert.ok(longestGap < 300, `the listing kept other work waiting for ${Math.round(longestGap)} ms`)
+        assert.ok(took < 5000, `the listing took ${Math.round(took)} ms`)
+        assert.ok(files.length < fileCount, `the listing didn't stop at the budget: ${files.length} files`)
+        assert.ok(warn.calledOnceWith(sinon.match(/stopped after \d+ files, \d+ ms of reading and matching/)))
+    })
+
+    it('should skip an ignore pattern longer than the length limit, without taking long to read it', async () => {
+        // A line that fills most of the file, then a pattern one character over the limit, then one at the limit
+        const filler = 'a'.repeat(MAX_IGNORE_FILE_BYTES - 3 * MAX_IGNORE_PATTERN_LENGTH)
+        const overLimit = `[${'y'.repeat(MAX_IGNORE_PATTERN_LENGTH - 5)}].gen`
+        const atLimit = `[${'x'.repeat(MAX_IGNORE_PATTERN_LENGTH - 6)}].gen`
+        await createTestFiles({
+            '.gitignore': `${filler}\n${overLimit}\n${atLimit}\n`,
+            'x.gen': '',
+            'y.gen': '',
+            'z.js': '',
+        })
+
+        const started = Date.now()
+        const files = await listRelative()
+
+        assert.ok(Date.now() - started < 2000, `listing took ${Date.now() - started} ms`)
+        assert.deepStrictEqual(files, ['.gitignore', 'y.gen', 'z.js'])
+    })
+
+    it('should skip slow ignore patterns past their limit for a folder', async () => {
+        // As many patterns with two "*" in a path segment as apply, then one more, then one with three "*"
+        const slow = Array.from({ length: MAX_SLOW_IGNORE_PATTERNS }, (_, i) => `*x*slow${i}`)
+        await createTestFiles({
+            '.gitignore': [...slow, '*q*z', 'a/**/b/**/c/**', '*.gen'].join('\n'),
+            xslow0: '',
+            qz: '',
+            'a/b/c/d.js': '',
+            'e.gen': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'a/b/c/d.js', 'qz'])
+    })
+
+    it('should list quickly with patterns that make glob matching backtrack', async () => {
+        const name = 'a'.repeat(30) + '!'
+        await createTestFiles({ '.gitignore': '+(+(a))\n*a*a*a*b\n', [name]: '', 'b.js': '' })
+
+        const started = Date.now()
+        const files = await listRelative()
+
+        assert.ok(Date.now() - started < 2000, `listing took ${Date.now() - started} ms`)
+        assert.deepStrictEqual(files, ['.gitignore', name, 'b.js'])
+    })
+
+    it('should skip ignore patterns with more wildcards than the limits', async () => {
+        await createTestFiles({
+            // Three runs of * in one segment, then four wildcards in all, then a pattern within the limits
+            '.gitignore': '*a*a*b\n**/x/**/x/**/x/**/b.js\n*q*z\n',
+            xaxaxb: '',
+            'x/x/x/b.js': '',
+            qz: '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'x/x/x/b.js', 'xaxaxb'])
+    })
+
+    it('should skip ignore patterns past the limit for a folder', async () => {
+        const filler = Array.from({ length: MAX_IGNORE_PATTERNS }, (_, i) => `filler-${i}.txt`).join('\n')
+        await createTestFiles({
+            '.gitignore': `${filler}\nlate.txt\n`,
+            'sub/.gitignore': 'late-too.txt\n',
+            'filler-0.txt': '',
+            'late.txt': '',
+            'sub/late-too.txt': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'late.txt', 'sub/.gitignore', 'sub/late-too.txt'])
+    })
+
+    it('should not list folders deeper than the depth limit', async () => {
+        const deepest = Array.from({ length: MAX_LISTED_FOLDER_DEPTH }, () => 'd').join('/')
+        await createTestFiles({ [`${deepest}/kept.js`]: '', [`${deepest}/d/too-deep.js`]: '' })
+
+        assert.deepStrictEqual(await listRelative(), [`${deepest}/kept.js`])
+    })
+
+    it('should not list paths longer than the length limit', async function () {
+        // Paths over 260 characters need long path support, which a Windows machine may not have, and macOS
+        // doesn't make a path longer than 1024 characters
+        if (process.platform === 'win32' || process.platform === 'darwin') {
+            this.skip()
+        }
+        const folder = Array.from({ length: 4 }, () => 'n'.repeat(200)).join('/')
+        const longName = 'f'.repeat(MAX_LISTED_PATH_LENGTH - folder.length) + '.js'
+        await createTestFiles({ [`${folder}/short.js`]: '', [`${folder}/${longName}`]: '' })
+
+        assert.deepStrictEqual(await listRelative(), [`${folder}/short.js`])
+    })
+
+    it('should not follow or list links', async () => {
+        const outside = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'test-outside-'))
+        try {
+            await fsPromises.writeFile(path.join(outside, 'secret.txt'), '')
+            await fsPromises.mkdir(path.join(outside, 'folder'))
+            await fsPromises.writeFile(path.join(outside, 'folder', 'inner.txt'), '')
+            await createTestFiles({ 'real.js': '' })
+            await fsPromises.symlink(path.join(outside, 'secret.txt'), path.join(tempDir, 'file-link.txt'), 'file')
+            await fsPromises.symlink(path.join(outside, 'folder'), path.join(tempDir, 'folder-link'), 'dir')
+
+            assert.deepStrictEqual(await listRelative(), ['real.js'])
+        } finally {
+            await fsPromises.rm(outside, { recursive: true, force: true })
+        }
+    })
+
+    it('should apply a common folder pattern to a file of that name, such as the .git file of a worktree', async () => {
+        await createTestFiles({ '.git': 'gitdir: /elsewhere/.git/worktrees/x\n', 'a.js': '' })
+
+        assert.deepStrictEqual(await listRelative(), ['a.js'])
+    })
+
+    it('should apply the common patterns even when an ignore file includes the folder again', async () => {
+        await createTestFiles({
+            '.gitignore': '!node_modules/\n',
+            'node_modules/a.js': '',
+            'src/b.js': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'src/b.js'])
     })
 })
 
