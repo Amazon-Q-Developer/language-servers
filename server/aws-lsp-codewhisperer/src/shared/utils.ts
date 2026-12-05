@@ -817,7 +817,9 @@ function countWildcards(pattern: string): { total: number; inSegment: number } {
  */
 function patternFromListedFolder(line: string, folderPath: string): string | undefined {
     const negative = line.startsWith('!')
-    let pattern = negative ? line.slice(1) : line
+    // Consecutive "**" segments match what one does. The ignore package would read a "**" after a leading "**/"
+    // as "*", so they are written as one.
+    let pattern = (negative ? line.slice(1) : line).replace(/(^|\/)\*\*(?:\/\*\*)+(?=\/|\s*$)/g, '$1**')
     // "**/" at the end of a pattern matches the folders at any depth below the one before it. The ignore
     // package would match that one too, and leave out its files, so the pattern is written with "*/" after it.
     if (/(^|\/)\*\*\/\s*$/.test(pattern)) {

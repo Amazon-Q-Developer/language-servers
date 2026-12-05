@@ -1137,6 +1137,18 @@ describe('listFilesWithGitignore', () => {
         assert.deepStrictEqual(await listRelative(), ['.gitignore', 'd/.gitignore', 'd/e.js', 'x/a.js'])
     })
 
+    it('should read consecutive "**" segments as one', async () => {
+        await createTestFiles({
+            '.gitignore': '**/**/\n**/**/a.gen\n',
+            'a.gen': '',
+            'b.js': '',
+            'x/c.js': '',
+            'x/deep/d.gen': '',
+        })
+
+        assert.deepStrictEqual(await listRelative(), ['.gitignore', 'b.js'])
+    })
+
     it('should apply "/**" to everything, at any depth', async () => {
         await createTestFiles({
             // The folder keep/ is included again, but not the files in it: "/**" matches them too
