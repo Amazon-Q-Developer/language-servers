@@ -67,7 +67,7 @@ See the [LICENSE](LICENSE) file for our project's licensing. We will ask you to 
 Run:
 
 ```
-git clone git@github.com:aws/language-servers.git
+git clone git@github.com:Amazon-Q-Developer/language-servers.git
 
 cd language-servers
 
@@ -201,7 +201,7 @@ and be able to debug it all.
 1. Clone the [`language-servers`](https://github.com/aws/language-servers) repo:
 
     ```
-    git clone git@github.com:aws/language-servers.git
+    git clone git@github.com:Amazon-Q-Developer/language-servers.git
 
     cd language-servers
     ```
@@ -386,7 +386,7 @@ Sometimes there is a need to build and develop both Language Servers with Langua
 1. Clone the [`language-servers`](https://github.com/aws/language-servers) and the [`language-server-runtimes`](https://github.com/aws/language-server-runtimes) repos:
 
     ```bash
-    git clone git@github.com:aws/language-servers.git
+    git clone git@github.com:Amazon-Q-Developer/language-servers.git
     git clone git@github.com:aws/language-server-runtimes.git
     ```
 
