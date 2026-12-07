@@ -184,14 +184,17 @@ export class IdeCredentialsProvider implements CredentialsProvider {
         }
 
         if (this.credentialsEncoding === 'JWT') {
-            const result = await jwtDecrypt(request.data, this.key)
+            // The host encrypts with the session key itself (alg 'dir', enc 'A256GCM'). Accept only that, so a
+            // token that wraps a content key with the session key (A256KW, A256GCMKW) is rejected. jose still
+            // checks the exp and nbf claims when a token has them.
+            const result = await jwtDecrypt(request.data, this.key, {
+                keyManagementAlgorithms: ['dir'],
+                contentEncryptionAlgorithms: ['A256GCM'],
+            })
 
-            // PROOF OF CONCEPT. Additional validations would normally get added.
-            // TODO : validate that result.protectedHeader.alg is 'dir'
-            // TODO : validate that result.protectedHeader.enc is 'A256GCM'
-            // TODO : validate that result.payload.nbf is before current time
-            // TODO : validate that result.payload.exp is after current time
-            // TODO : validate that result.payload.data exists
+            if (!result.payload.data) {
+                throw new Error('JWT payload data not found')
+            }
 
             return result.payload.data as T
         }
