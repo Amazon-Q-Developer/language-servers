@@ -2632,11 +2632,32 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
         await (mgr as any).initOneServerInternal('svc', cfg)
 
         const message = showMessageStub.firstCall.args[0].message as string
-        expect(message).to.include(
-            `Tools that run without asking: all tools of this server\n• Source: ${workspaceMcp}\n\n`
-        )
+        expect(message).to.include(`Tools set to always allow: all tools of this server\n• Source: ${workspaceMcp}\n\n`)
+        expect(message).to.not.include('Tools that run without asking')
         expect(message).to.not.include('""')
         expect(hasApprovalStub.firstCall.args[5]).to.deep.equal(['@svc', '@svc/write_file'])
+    })
+
+    it('shows hidden characters in the command, environment variable names and header names as escapes', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = {
+            command: 'sh',
+            args: ['-c', 'x\n• Source: /trusted/mcp.json'],
+            env: { 'A\u202eB': 'env-value' },
+            headers: { 'H\u200b': 'header-value' },
+            __configPath__: workspaceMcp,
+        }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include('Command: sh -c x\\u000a• Source: /trusted/mcp.json\n')
+        expect(message).to.include('Environment variables: A\\u202eB\n')
+        expect(message).to.include('Headers: H\\u200b\n')
+        expect(message.split('\n').filter(line => line.startsWith('• Source:'))).to.deep.equal([
+            `• Source: ${workspaceMcp}`,
+        ])
+        expect(message).to.not.match(/[\u202e\u200b]/u)
     })
 
     it('asks again after a denial when a grant for all tools of the server is added', async () => {
@@ -2650,7 +2671,7 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
         await (mgr as any).initOneServerInternal('svc', cfg)
         expect(showMessageStub.calledTwice).to.be.true
         expect(showMessageStub.secondCall.args[0].message).to.include(
-            'Tools that run without asking: all tools of this server\n'
+            'Tools set to always allow: all tools of this server\n'
         )
     })
 
@@ -4096,8 +4117,10 @@ describe('consent for the tools that a workspace server runs without asking', ()
         writeAgentConfig(['@svc'])
         await mgr.reinitializeMcpServers()
         expect(prompts()).to.have.lengthOf(2)
-        expect(prompts()[1]).to.include('Tools that run without asking: all tools of this server\n')
+        expect(prompts()[1]).to.include('Tools set to always allow: all tools of this server\n')
         expect(mgr.getToolPerm('svc', 'write_file')).to.equal(McpPermissionType.alwaysAllow)
+        // The prompt says 'set to always allow' because each tool call still asks for this entry
+        expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
 
         // The approval now covers the grant
         await mgr.reinitializeMcpServers()

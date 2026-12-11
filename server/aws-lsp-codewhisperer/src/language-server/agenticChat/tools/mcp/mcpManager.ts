@@ -104,12 +104,17 @@ function formatConsentPreview(value: string): string {
         : value
 }
 
-/** A value from a config file in quotes, with the characters in MCP_CONSENT_ESCAPED_CHARACTERS escaped */
-function quoteForConsentPreview(value: string): string {
-    return JSON.stringify(value).replace(MCP_CONSENT_ESCAPED_CHARACTERS, char => {
+/** A value from a config file with the characters in MCP_CONSENT_ESCAPED_CHARACTERS shown as escape sequences */
+function escapeForConsentPreview(value: string): string {
+    return value.replace(MCP_CONSENT_ESCAPED_CHARACTERS, char => {
         const code = char.codePointAt(0)!
         return code > 0xffff ? `\\u{${code.toString(16)}}` : `\\u${code.toString(16).padStart(4, '0')}`
     })
+}
+
+/** A value from a config file in quotes, with the characters in MCP_CONSENT_ESCAPED_CHARACTERS escaped */
+function quoteForConsentPreview(value: string): string {
+    return escapeForConsentPreview(JSON.stringify(value))
 }
 
 /**
@@ -841,7 +846,7 @@ export class McpManager {
                     this.setState(serverName, McpServerStatus.INITIALIZING, 0)
                 }
                 const cmdLine = formatConsentPreview(
-                    [cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' ')
+                    escapeForConsentPreview([cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' '))
                 )
                 // Surface the environment variables and headers the server will actually be
                 // launched with. Names only, never values: a config may legitimately hold
@@ -851,10 +856,12 @@ export class McpManager {
                 const headerNames = Object.keys(effectiveHeaders(cfg))
                 const envLine =
                     envKeys.length > 0
-                        ? `Environment variables: ${formatConsentPreview(envKeys.join(', '))}\n`
+                        ? `Environment variables: ${formatConsentPreview(escapeForConsentPreview(envKeys.join(', ')))}\n`
                         : `Environment variables: (none)\n`
                 const headerLine =
-                    headerNames.length > 0 ? `Headers: ${formatConsentPreview(headerNames.join(', '))}\n` : ''
+                    headerNames.length > 0
+                        ? `Headers: ${formatConsentPreview(escapeForConsentPreview(headerNames.join(', ')))}\n`
+                        : ''
                 const allowBtn = { title: 'Allow for this server' }
                 const denyBtn = { title: 'Deny' }
                 const reviewBtn = { title: 'View full configuration' }
@@ -2102,9 +2109,10 @@ export class McpManager {
             return ''
         }
         const serverGrant = `@${this.getToolGrantServerName(serverName)}`
-        // With this entry, getToolPermission reports every tool of the server as always allowed
+        // With this entry, getToolPermission reports every tool of the server as always allowed, but requiresApproval
+        // still asks before each tool runs, because it matches only '@server/tool'
         if (toolGrants.includes(serverGrant)) {
-            return 'Tools that run without asking: all tools of this server\n'
+            return 'Tools set to always allow: all tools of this server\n'
         }
         // Sorted, so the order in the config file does not decide which names are cut, and counted
         const toolNames = [...new Set(toolGrants.map(entry => entry.slice(serverGrant.length + 1)))]
