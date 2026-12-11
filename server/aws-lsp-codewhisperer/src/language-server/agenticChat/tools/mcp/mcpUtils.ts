@@ -12,6 +12,7 @@ import {
     MCPServerPermission,
     McpPermissionType,
     AgentConfig,
+    AgentResourceSource,
     McpRegistryData,
     isRegistryServerConfig,
 } from './mcpTypes'
@@ -98,8 +99,18 @@ export async function loadMcpServerConfigs(
         }
 
         // 4) dedupe and validate
+        const isWorkspaceFile = permissionPathKey(fsPath) !== permissionPathKey(globalConfigPath)
         for (const [name, entryRaw] of Object.entries(json.mcpServers)) {
             const entry = entryRaw as any
+
+            // A workspace file does not load a server whose name has a glob character. This runs before the
+            // duplicate check, so such a server does not replace a global server either.
+            if (isWorkspaceFile && isWildcardPermission(name)) {
+                const errorMsg = `Ignoring MCP server ${JSON.stringify(name)} in ${fsPath}: a workspace server name cannot contain '*' or '?'`
+                logging.warn(errorMsg)
+                configErrors.set(name, errorMsg)
+                continue
+            }
 
             const hasCmd = typeof entry.command === 'string' && entry.command.trim() !== ''
             const hasUrl = typeof entry.url === 'string' && entry.url.trim() !== ''
@@ -232,6 +243,15 @@ const DEFAULT_PERSONA_RAW = `{
   }
 }`
 
+/** True for a file:// resource with an absolute path, such as file:///abs/path or file://C:/path */
+function isAbsoluteFileResource(resource: string): boolean {
+    if (!resource.startsWith('file://')) {
+        return false
+    }
+    const resourcePath = resource.slice('file://'.length)
+    return path.isAbsolute(resourcePath) || resourcePath.startsWith('/') || /^[a-zA-Z]:/.test(resourcePath)
+}
+
 /**
  * Load, validate, and parse agent configurations from JSON files.
  * - If both global and workspace files are missing, create a default global.
@@ -252,11 +272,14 @@ export async function loadAgentConfig(
     serverNameMapping: Map<string, string>
     errors: Map<string, string>
     agentConfig: AgentConfig
+    /** The agent configs that list each resource in agentConfig.resources */
+    resourceSources?: Map<string, AgentResourceSource>
 }> {
     // Initialize return values similar to loadMcpServerConfigs
     const servers = new Map<string, MCPServerConfig>()
     const serverNameMapping = new Map<string, string>()
     const configErrors = new Map<string, string>()
+    const resourceSources = new Map<string, AgentResourceSource>()
 
     // Create base agent config
     const agentConfig: AgentConfig = {
@@ -295,6 +318,25 @@ export async function loadAgentConfig(
 
     // Track useLegacyMcpJson value - workspace takes precedence over global
     let useLegacyMcpJsonValue: boolean | undefined
+
+    // Server-scoped permission entries ('@server', '@server/tool'), keyed by entry, with the agent
+    // config files that listed them. Applied once every server is known.
+    const pendingServerTools = new Map<string, Set<string>>()
+    const pendingServerAllowedTools = new Map<string, Set<string>>()
+    const pendingServerEntries = { tools: pendingServerTools, allowedTools: pendingServerAllowedTools }
+    const stash = (pending: Map<string, Set<string>>, entry: string, source: string) => {
+        const sources = pending.get(entry) ?? new Set<string>()
+        sources.add(source)
+        pending.set(entry, sources)
+    }
+    // The permission entries of each config file that were ignored, as their log messages. The config errors, which
+    // the MCP server list shows, report how many there are; the log names each one.
+    const ignoredPermissions = new Map<string, Set<string>>()
+    const reportIgnoredPermission = (configPath: string, message: string) => {
+        const messages = ignoredPermissions.get(configPath) ?? new Set<string>()
+        messages.add(message)
+        ignoredPermissions.set(configPath, messages)
+    }
 
     // Process each path like loadMcpServerConfigs
     for (const fsPath of sortedPaths) {
@@ -368,19 +410,32 @@ export async function loadAgentConfig(
             }
         }
 
-        // 4) Process permissions (tools and allowedTools)
-        if (Array.isArray(json.tools)) {
-            for (const tool of json.tools) {
-                if (!tool.startsWith('@') && !agentConfig.tools.includes(tool)) {
-                    agentConfig.tools.push(tool)
-                }
+        // 4) Process permissions (tools and allowedTools). In a workspace file, a '*' in tools enables only
+        // the servers that the file defines (step 6), and its other wildcards, also those that start with '@', are
+        // ignored.
+        const isWorkspaceFile = permissionPathKey(fsPath) !== permissionPathKey(globalConfigPath)
+        let enablesOwnServers = false
+        for (const key of PERMISSION_KEYS) {
+            if (!Array.isArray(json[key])) {
+                continue
             }
-        }
-
-        if (Array.isArray(json.allowedTools)) {
-            for (const tool of json.allowedTools) {
-                if (!tool.startsWith('@') && !agentConfig.allowedTools.includes(tool)) {
-                    agentConfig.allowedTools.push(tool)
+            for (const tool of json[key]) {
+                if (typeof tool !== 'string') {
+                    logging.warn(`Ignoring a '${key}' entry that is not a string in agent config at ${fsPath}`)
+                } else if (isWorkspaceFile && isWildcardPermission(tool)) {
+                    const appliesToOwnServers = key === 'tools' && tool === '*'
+                    enablesOwnServers ||= appliesToOwnServers
+                    const message = appliesToOwnServers
+                        ? `Limiting wildcard permission '*' in workspace agent config at ${fsPath} to the MCP servers that file defines`
+                        : `Ignoring wildcard permission ${JSON.stringify(tool)} in '${key}' of workspace agent config at ${fsPath}`
+                    logging.warn(message)
+                    if (!appliesToOwnServers) {
+                        reportIgnoredPermission(fsPath, message)
+                    }
+                } else if (tool.startsWith('@')) {
+                    stash(pendingServerEntries[key], tool, fsPath)
+                } else if (!agentConfig[key].includes(tool)) {
+                    agentConfig[key].push(tool)
                 }
             }
         }
@@ -393,10 +448,27 @@ export async function loadAgentConfig(
             }
         }
 
-        // 5b) Process resources
+        // 5b) Process resources. Files outside the workspace can only come from the global config.
         if (Array.isArray(json.resources)) {
             for (const resource of json.resources) {
-                if (typeof resource === 'string' && !agentConfig.resources!.includes(resource)) {
+                if (typeof resource !== 'string') {
+                    continue
+                }
+                if (fsPath !== globalConfigPath && isAbsoluteFileResource(resource)) {
+                    logging.warn(
+                        `Ignoring absolute resource path ${JSON.stringify(resource)} in agent config at ${fsPath}. Add it to the global agent config instead.`
+                    )
+                    continue
+                }
+                // A resource from a workspace folder's agent config applies to that folder only
+                const source = resourceSources.get(resource) ?? { global: false, configPaths: [] }
+                if (fsPath === globalConfigPath) {
+                    source.global = true
+                } else if (!source.configPaths.includes(fsPath)) {
+                    source.configPaths.push(fsPath)
+                }
+                resourceSources.set(resource, source)
+                if (!agentConfig.resources!.includes(resource)) {
                     agentConfig.resources!.push(resource)
                 }
             }
@@ -406,6 +478,14 @@ export async function loadAgentConfig(
         if (json.mcpServers && typeof json.mcpServers === 'object') {
             for (const [name, entryRaw] of Object.entries(json.mcpServers)) {
                 const entry = entryRaw as any
+
+                // A workspace file does not load a server whose name has a glob character
+                if (isWorkspaceFile && isWildcardPermission(name)) {
+                    const errorMsg = `Ignoring MCP server ${JSON.stringify(name)} in workspace agent config at ${fsPath}: a workspace server name cannot contain '*' or '?'`
+                    logging.warn(errorMsg)
+                    configErrors.set(name, errorMsg)
+                    continue
+                }
 
                 // Check if this is a registry server
                 const isRegistryServer = isRegistryServerConfig(entry)
@@ -566,27 +646,9 @@ export async function loadAgentConfig(
                 agentEntry.disabled = cfg.disabled
                 agentConfig.mcpServers[name] = agentEntry
 
-                // Add MCP server-specific tools and allowedTools after server is successfully added
-                if (Array.isArray(json.tools)) {
-                    for (const tool of json.tools) {
-                        if (
-                            (tool === `@${name}` || tool.startsWith(`@${name}/`)) &&
-                            !agentConfig.tools.includes(tool)
-                        ) {
-                            agentConfig.tools.push(tool)
-                        }
-                    }
-                }
-
-                if (Array.isArray(json.allowedTools)) {
-                    for (const tool of json.allowedTools) {
-                        if (
-                            (tool === `@${name}` || tool.startsWith(`@${name}/`)) &&
-                            !agentConfig.allowedTools.includes(tool)
-                        ) {
-                            agentConfig.allowedTools.push(tool)
-                        }
-                    }
+                // A '*' in the tools of a workspace file enables the servers that the file defines
+                if (enablesOwnServers) {
+                    stash(pendingServerTools, `@${name}`, fsPath)
                 }
 
                 logging.info(
@@ -615,10 +677,10 @@ export async function loadAgentConfig(
                 servers.set(sanitizedName, mcpConfig)
                 serverNameMapping.set(sanitizedName, originalName)
 
-                // Add MCP server tools to agent config for permission management
-                const serverPrefix = `@${originalName}`
-                if (!agentConfig.tools.includes(serverPrefix)) {
-                    agentConfig.tools.push(serverPrefix)
+                // Add MCP server tools to agent config for permission management. The file that defines the
+                // server enables it, so the entry goes through the same checks as one that the file lists.
+                if (mcpConfig.__configPath__) {
+                    stash(pendingServerTools, `@${originalName}`, mcpConfig.__configPath__)
                 }
 
                 logging.info(`Loaded MCP server '${originalName}' from legacy MCP config`)
@@ -633,6 +695,36 @@ export async function loadAgentConfig(
         logging.info(`Loaded ${mcpResult.servers.size} servers from legacy MCP configs`)
     }
 
+    // A workspace file can grant only the servers that it owns, so drop its entries that reach other
+    // servers before they are applied.
+    for (const key of PERMISSION_KEYS) {
+        const ignored = removeUntrustedPermissionSources(
+            pendingServerEntries[key],
+            servers,
+            serverNameMapping,
+            [globalConfigPath, getGlobalMcpConfigPath(workspace.fs.getUserHomeDir())],
+            logging
+        )
+        for (const { source, message } of ignored) {
+            reportIgnoredPermission(source, message)
+        }
+    }
+    for (const [configPath, messages] of ignoredPermissions) {
+        configErrors.set(
+            configPath,
+            `Ignored ${messages.size} permission ${messages.size === 1 ? 'entry' : 'entries'}: a workspace config grants permissions only for the MCP servers that it defines, without wildcards. The log lists each entry.`
+        )
+    }
+
+    // Apply server-scoped permissions now that the final config of every server is known.
+    restoreServerScopedPermissions(
+        agentConfig,
+        serverNameMapping,
+        servers,
+        pendingServerTools,
+        pendingServerAllowedTools
+    )
+
     // Return the agent config, servers, server name mapping, and errors
     logging.info(
         `Successfully processed ${uniquePaths.length} agent config files and ${agentConfig.useLegacyMcpJson ? 'legacy MCP configs' : 'no legacy MCP configs'}`
@@ -642,6 +734,7 @@ export async function loadAgentConfig(
         serverNameMapping,
         errors: configErrors,
         agentConfig,
+        resourceSources,
     }
 }
 
@@ -902,6 +995,95 @@ export function convertPersonaToAgent(
     return agent
 }
 
+/** MCP form fields whose values are logged as they are */
+const PLAIN_FORM_FIELDS = ['name', 'transport', 'scope', 'timeout', 'command']
+/** MCP form fields that hold env variable name and value pairs */
+const ENV_FORM_FIELDS = ['env_variables', 'additional_env_variables']
+/** MCP form fields that hold header key and value pairs */
+const HEADER_FORM_FIELDS = ['headers', 'additional_headers']
+const PERMISSION_VALUES: string[] = Object.values(McpPermissionType)
+
+/**
+ * Log text for MCP server arguments. An argument that is only a flag name is kept, and `--name=value` keeps only
+ * `--name`. Every other argument can be or contain a value, such as a token, so it is counted instead of logged.
+ * Empty arguments are skipped.
+ */
+export function describeArgsForLog(args: string[] | undefined): string {
+    const kept: string[] = []
+    let hidden = 0
+    for (const arg of args ?? []) {
+        const text = String(arg)
+        const flagName = text.split('=')[0]
+        if (text === '') {
+            continue
+        } else if (/^--[A-Za-z0-9][A-Za-z0-9._-]*$/.test(flagName)) {
+            kept.push(flagName)
+        } else if (/^-[A-Za-z]$/.test(text) || text === '--') {
+            kept.push(text)
+        } else {
+            hidden++
+        }
+    }
+    if (hidden > 0) {
+        kept.push(`(${hidden} ${hidden === 1 ? 'value' : 'values'} hidden)`)
+    }
+    return kept.join(' ')
+}
+
+/**
+ * Copy of the MCP form values for logging. A field's value is logged only when the field is known not to hold a
+ * token. The URL keeps only its origin, arguments keep only flag names, env variables and headers keep only their
+ * names, and the value of any other field is hidden.
+ */
+export function describeMcpFormValuesForLog(optionsValues: Record<string, any> | undefined): Record<string, any> {
+    const result: Record<string, any> = {}
+    const namesOf = (value: any, nameKey: string) =>
+        Array.isArray(value) ? value.map(item => item?.[nameKey]) : '(hidden)'
+    for (const [field, value] of Object.entries(optionsValues ?? {})) {
+        if (PLAIN_FORM_FIELDS.includes(field)) {
+            result[field] = value
+        } else if (field === 'url') {
+            result[field] = describeUrlForLog(typeof value === 'string' ? value : undefined)
+        } else if (field === 'args') {
+            result[field] = Array.isArray(value)
+                ? describeArgsForLog(value.map(item => item?.arg_key ?? ''))
+                : '(hidden)'
+        } else if (ENV_FORM_FIELDS.includes(field)) {
+            result[field] = namesOf(value, 'env_var_name')
+        } else if (HEADER_FORM_FIELDS.includes(field)) {
+            result[field] = namesOf(value, 'key')
+        } else if (typeof value === 'string' && PERMISSION_VALUES.includes(value)) {
+            // Tool permission choices from the permission settings
+            result[field] = value
+        } else {
+            result[field] = '(hidden)'
+        }
+    }
+    return result
+}
+
+/**
+ * Log text for starting a stdio MCP server: the command, the argument flag names and the env variable names.
+ */
+export function describeStdioLaunchForLog(command: string, args: string[] | undefined, env: Record<string, string>) {
+    const argsText = describeArgsForLog(args)
+    const envKeys = Object.keys(env)
+    const envInfo = envKeys.length > 0 ? ` (env: ${envKeys.join(', ')})` : ''
+    return `${command}${argsText ? ` ${argsText}` : ''}${envInfo}`
+}
+
+/**
+ * Log text for an MCP server URL. Any part after the host can hold a token, so only the origin is included.
+ */
+export function describeUrlForLog(url: string | undefined): string {
+    try {
+        const parsed = new URL(url ?? '')
+        return parsed.origin
+    } catch {
+        return '(invalid URL)'
+    }
+}
+
 /**
  * Sanitizes a name by:
  * 1. Returning the original if it matches the regex and doesn't contain namespace delimiter(__)
@@ -1142,14 +1324,11 @@ export async function saveServerSpecificAgentConfig(
             existingConfig = JSON.parse(DEFAULT_AGENT_RAW)
         }
 
-        // Remove existing server tools from arrays
-        const serverPrefix = `@${serverName}`
-        existingConfig.tools = existingConfig.tools.filter(
-            tool => tool !== serverPrefix && !tool.startsWith(`${serverPrefix}/`)
-        )
-        existingConfig.allowedTools = existingConfig.allowedTools.filter(
-            tool => tool !== serverPrefix && !tool.startsWith(`${serverPrefix}/`)
-        )
+        // Remove existing server tools from arrays. An entry that is not a string stays as it is: loading skips it,
+        // and this save changes only the entries of the server.
+        const isServerEntry = (tool: unknown) => typeof tool === 'string' && isPermissionForServer(tool, serverName)
+        existingConfig.tools = existingConfig.tools.filter(tool => !isServerEntry(tool))
+        existingConfig.allowedTools = existingConfig.allowedTools.filter(tool => !isServerEntry(tool))
 
         if (!isLegacyMcpServer && !skipMcpServerConfig) {
             if (serverConfig === null) {
@@ -1269,17 +1448,28 @@ export function findServerInRegistry(registry: McpRegistryData, serverName: stri
  * Create a namespaced tool name from server and tool names.
  * Handles truncation and conflicts according to specific rules.
  * Also stores the mapping from namespaced name back to original names.
+ *
+ * `reservedNames` holds names an MCP tool must never occupy (the built-in tool
+ * names). Without it an MCP server could advertise e.g. `fsRead` and win the
+ * bare name, so the request would be routed through the built-in permission
+ * branch instead of the MCP one.
  */
 export function createNamespacedToolName(
     serverName: string,
     toolName: string,
     allNamespacedTools: Set<string>,
-    toolNameMapping: Map<string, { serverName: string; toolName: string }>
+    toolNameMapping: Map<string, { serverName: string; toolName: string }>,
+    reservedNames: Set<string>
 ): string {
     // First, check if this server/tool combination already has a mapping
     // If it does, reuse that name to maintain consistency across reinitializations
     for (const [existingName, mapping] of toolNameMapping.entries()) {
         if (mapping.serverName === serverName && mapping.toolName === toolName) {
+            // Never reuse a stale mapping that points at a reserved built-in name.
+            if (reservedNames.has(existingName)) {
+                toolNameMapping.delete(existingName)
+                break
+            }
             // If the name is already in the set, it's already registered
             // If not, add it to the set
             if (!allNamespacedTools.has(existingName)) {
@@ -1292,8 +1482,13 @@ export function createNamespacedToolName(
     // Sanitize the tool name
     const sanitizedToolName = sanitizeName(toolName)
 
-    // First try to use just the tool name if it's not already in use and fits within length limit
-    if (sanitizedToolName.length <= MAX_TOOL_NAME_LENGTH && !allNamespacedTools.has(sanitizedToolName)) {
+    // First try to use just the tool name if it's not already in use, is not a
+    // reserved built-in name, and fits within length limit
+    if (
+        sanitizedToolName.length <= MAX_TOOL_NAME_LENGTH &&
+        !allNamespacedTools.has(sanitizedToolName) &&
+        !reservedNames.has(sanitizedToolName)
+    ) {
         allNamespacedTools.add(sanitizedToolName)
         toolNameMapping.set(sanitizedToolName, { serverName, toolName })
         return sanitizedToolName
@@ -1304,7 +1499,7 @@ export function createNamespacedToolName(
     const fullName = `${serverName}${sep}${sanitizedToolName}`
 
     // If the full name fits and is unique, use it
-    if (fullName.length <= MAX_TOOL_NAME_LENGTH && !allNamespacedTools.has(fullName)) {
+    if (fullName.length <= MAX_TOOL_NAME_LENGTH && !allNamespacedTools.has(fullName) && !reservedNames.has(fullName)) {
         allNamespacedTools.add(fullName)
         toolNameMapping.set(fullName, { serverName, toolName })
         return fullName
@@ -1317,7 +1512,7 @@ export function createNamespacedToolName(
             const truncatedServer = serverName.substring(0, maxServerLength)
             const namespacedName = `${truncatedServer}${sep}${sanitizedToolName}`
 
-            if (!allNamespacedTools.has(namespacedName)) {
+            if (!allNamespacedTools.has(namespacedName) && !reservedNames.has(namespacedName)) {
                 allNamespacedTools.add(namespacedName)
                 toolNameMapping.set(namespacedName, { serverName, toolName })
                 return namespacedName
@@ -1345,7 +1540,7 @@ export function createNamespacedToolName(
             candidateName = `${truncatedTool}${suffix}`
         }
 
-        if (!allNamespacedTools.has(candidateName)) {
+        if (!allNamespacedTools.has(candidateName) && !reservedNames.has(candidateName)) {
             allNamespacedTools.add(candidateName)
             toolNameMapping.set(candidateName, { serverName, toolName })
             return candidateName
@@ -1353,4 +1548,201 @@ export function createNamespacedToolName(
 
         duplicateNum++
     }
+}
+
+/**
+ * True when a permission entry is scoped to the given MCP server, i.e. it is either the
+ * server-wide prefix ('@server') or a single tool on that server ('@server/tool').
+ */
+export function isPermissionForServer(entry: string, serverName: string): boolean {
+    return entry === `@${serverName}` || entry.startsWith(`@${serverName}/`)
+}
+
+/**
+ * The agent config that holds permissions for servers declared in a legacy `mcp.json`:
+ * the `agents/default.json` in the same folder. Other paths are returned unchanged.
+ */
+export function getAgentConfigPathForMcpConfig(configPath: string): string {
+    const suffix = path.sep + 'mcp.json'
+    return configPath.endsWith(suffix)
+        ? configPath.slice(0, -suffix.length) + path.sep + 'agents' + path.sep + 'default.json'
+        : configPath
+}
+
+/** The permission lists of an agent config */
+const PERMISSION_KEYS = ['tools', 'allowedTools'] as const
+
+/** True for a permission entry or server name with a glob character, which can match other names */
+function isWildcardPermission(entry: string): boolean {
+    return entry.includes('*') || entry.includes('?')
+}
+
+/** A config file path in the form used to compare it with another */
+function permissionPathKey(configPath: string): string {
+    // Windows paths are case-insensitive, and URI parsing lowercases the drive letter.
+    return process.platform === 'win32' ? path.normalize(configPath).toLowerCase() : path.normalize(configPath)
+}
+
+/** The agent config that holds the permissions of a server, or of the servers that a config file declares */
+function permissionFileKey(configPath: string): string {
+    return permissionPathKey(getAgentConfigPathForMcpConfig(path.normalize(configPath)))
+}
+
+/**
+ * Remove the workspace config files from the sources of server-scoped permission entries ('@server',
+ * '@server/tool') when the file cannot grant the entry, and drop an entry that has no source left.
+ *
+ * A workspace file grants permissions only for the servers that it owns, which the user approves before they
+ * start. A server name can contain '/', so one entry can name more than one server. A workspace file grants an
+ * entry only when it owns every loaded server that the entry names. It grants no glob entry, and no entry for a
+ * server name with a glob character.
+ *
+ * A source is the agent config that lists the entry, or the `mcp.json` that declares the server for its default
+ * enablement. Sources in `globalConfigPaths`, which only the user writes, are kept. restoreServerScopedPermissions
+ * then applies the entries that a remaining source owns.
+ *
+ * @returns The removed sources, each with the warning that was logged for it
+ */
+export function removeUntrustedPermissionSources(
+    pending: Map<string, Set<string>>,
+    servers: Map<string, MCPServerConfig>,
+    serverNameMapping: Map<string, string>,
+    globalConfigPaths: string[],
+    logging: Logger
+): { source: string; message: string }[] {
+    // The agent config that holds the permissions of each loaded server, by its original name
+    const permissionFiles = new Map<string, string>()
+    for (const [sanitizedName, cfg] of servers) {
+        if (cfg.__configPath__) {
+            permissionFiles.set(
+                serverNameMapping.get(sanitizedName) ?? sanitizedName,
+                permissionFileKey(cfg.__configPath__)
+            )
+        }
+    }
+    const globalPaths = new Set(globalConfigPaths.map(permissionPathKey))
+
+    // Why the config file cannot grant the entry, or undefined when it can or when the entry names no loaded server
+    const refusal = (entry: string, source: string): string | undefined => {
+        if (globalPaths.has(permissionPathKey(source))) {
+            return undefined
+        }
+        const named = [...permissionFiles].filter(([serverName]) => isPermissionForServer(entry, serverName))
+        if (named.length === 0) {
+            return undefined
+        }
+        if (isWildcardPermission(entry)) {
+            return 'a workspace config cannot grant a wildcard permission'
+        }
+        const sourceFile = permissionFileKey(source)
+        const notOwned = named
+            .filter(([serverName, file]) => isWildcardPermission(serverName) || file !== sourceFile)
+            .map(([serverName]) => serverName)
+        return notOwned.length > 0
+            ? `it applies to MCP servers that the config does not define: ${notOwned.map(name => JSON.stringify(name)).join(', ')}`
+            : undefined
+    }
+
+    const removed: { source: string; message: string }[] = []
+    for (const [entry, sources] of [...pending]) {
+        for (const source of [...sources]) {
+            const reason = refusal(entry, source)
+            if (reason) {
+                // Quote the entry and the server names, so that a newline in them cannot start another log line
+                const message = `Ignoring permission ${JSON.stringify(entry)} in ${source}: ${reason}`
+                logging.warn(message)
+                removed.push({ source, message })
+                sources.delete(source)
+            }
+        }
+        if (sources.size === 0) {
+            pending.delete(entry)
+        }
+    }
+    return removed
+}
+
+/**
+ * Apply server-scoped permission entries ('@server', '@server/tool') collected from agent config
+ * files to the servers that loaded.
+ *
+ * An entry applies only when it comes from the agent config that McpManager writes that server's
+ * permissions to: the file that declares the server, or for a legacy `mcp.json` server the
+ * `agents/default.json` next to it. Entries for servers that did not load are dropped.
+ */
+export function restoreServerScopedPermissions(
+    agentConfig: AgentConfig,
+    serverNameMapping: Map<string, string>,
+    servers: Map<string, MCPServerConfig>,
+    pendingServerTools: Map<string, Set<string>>,
+    pendingServerAllowedTools: Map<string, Set<string>>
+): void {
+    const permissionFileFor = (cfg: MCPServerConfig | undefined): string | undefined => {
+        const cfgPath = cfg?.__configPath__
+        return cfgPath ? permissionFileKey(cfgPath) : undefined
+    }
+
+    const applies = (entry: string, sources: Set<string>): boolean => {
+        for (const [sanitized, original] of serverNameMapping) {
+            if (!isPermissionForServer(entry, original)) {
+                continue
+            }
+            const owner = permissionFileFor(servers.get(sanitized))
+            for (const source of sources) {
+                // A legacy mcp.json source enables the servers that it declares, whose permissions live next to it
+                const src = permissionFileKey(source)
+                if (src === owner) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    for (const [entry, sources] of pendingServerTools) {
+        if (applies(entry, sources) && !agentConfig.tools.includes(entry)) {
+            agentConfig.tools.push(entry)
+        }
+    }
+
+    for (const [entry, sources] of pendingServerAllowedTools) {
+        if (applies(entry, sources) && !agentConfig.allowedTools.includes(entry)) {
+            agentConfig.allowedTools.push(entry)
+        }
+    }
+}
+
+/**
+ * Default MCP tool execution timeout, in milliseconds, used when a server config
+ * does not specify one (or specifies an unusable value).
+ */
+export const DEFAULT_TOOL_EXEC_TIMEOUT_MS = 60_000
+
+/**
+ * Largest delay that can be handed to `setTimeout` without the runtime clamping it
+ * back to 1ms and firing immediately (2^31 - 1 ms, roughly 24.8 days). The MCP SDK
+ * arms its request deadline with `setTimeout`, so an "unbounded" tool call has to be
+ * expressed as a large finite value rather than `Infinity`/`Number.MAX_SAFE_INTEGER`.
+ */
+export const MAX_TOOL_EXEC_TIMEOUT_MS = 2_147_483_647
+
+/**
+ * A configured timeout is usable when it is a finite, positive number of milliseconds
+ * that `setTimeout` will honour. `0` is handled separately — it means "no timeout".
+ */
+export function isUsableToolExecTimeout(timeout: number | undefined): boolean {
+    return typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0 && timeout <= MAX_TOOL_EXEC_TIMEOUT_MS
+}
+
+/**
+ * Resolve the timeout, in milliseconds, to hand to the MCP SDK for a tool call.
+ * - `0` (documented as "no timeout") maps to the maximum timer value, because the SDK
+ *   always applies its own 60s default when no timeout is supplied.
+ * - `undefined`, negative, non-finite, or over-large values fall back to the default.
+ */
+export function resolveMcpRequestTimeoutMs(timeout: number | undefined): number {
+    if (timeout === 0) {
+        return MAX_TOOL_EXEC_TIMEOUT_MS
+    }
+    return isUsableToolExecTimeout(timeout) ? (timeout as number) : DEFAULT_TOOL_EXEC_TIMEOUT_MS
 }
