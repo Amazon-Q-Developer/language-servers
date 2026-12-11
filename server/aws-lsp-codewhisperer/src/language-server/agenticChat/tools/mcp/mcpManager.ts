@@ -145,10 +145,10 @@ export class McpManager {
     private registryUrlProvided: boolean = false
     private isPeriodicSync: boolean = false
     private sessionDeniedConsent = new Set<string>()
-    // The tool grants that the user approved for each workspace-scoped server: in its consent check, or by changing
-    // the permissions of the approved server. requiresApproval honors no other grant for such a server, so a grant
-    // that a config reload adds waits for the server's next consent check.
-    private readonly consentedToolGrants = new Map<string, readonly string[]>()
+    // The tool grants that the user approved for each workspace-scoped server, with the fingerprint of that approval:
+    // in its consent check, or by changing the permissions of the approved server. requiresApproval honors no other
+    // grant for such a server, so a grant that a config reload adds waits for the server's next consent check.
+    private readonly consentedToolGrants = new Map<string, { fingerprint: string; toolGrants: readonly string[] }>()
     private workspaceTrust: WorkspaceTrustState = 'prompt'
     // Folders the user declined in the folder prompt, kept for the language server session
     private readonly sessionDeniedFolders = new Set<string>()
@@ -870,7 +870,9 @@ export class McpManager {
                     const toolGrantsLine = this.formatToolGrantsLine(serverName, toolGrants)
                     const permissionsFile =
                         toolGrants.length > 0 ? await this.getSeparateToolPermissionsFile(configPath) : undefined
-                    const permissionsLine = permissionsFile ? `• Tool permissions: ${permissionsFile}\n` : ''
+                    const permissionsLine = permissionsFile
+                        ? `• Tool permissions: ${escapeForConsentPreview(permissionsFile)}\n`
+                        : ''
                     let choice: { title: string } | null | undefined
                     try {
                         choice = await this.features.lsp.window.showMessageRequest({
@@ -883,7 +885,7 @@ export class McpManager {
                                 envLine +
                                 headerLine +
                                 toolGrantsLine +
-                                `• Source: ${configPath}\n` +
+                                `• Source: ${escapeForConsentPreview(configPath)}\n` +
                                 permissionsLine +
                                 `\n` +
                                 `Running this server executes the above command on your machine, ` +
@@ -946,7 +948,7 @@ export class McpManager {
                     break
                 }
             }
-            this.consentedToolGrants.set(serverName, toolGrants)
+            this.setConsentedToolGrants(serverName, cfg, toolGrants)
         }
 
         // With no workspace folder open, start in an empty Amazon Q directory rather than inheriting the
@@ -1963,6 +1965,9 @@ export class McpManager {
 
             // Update the agent config from the permission manager
             this.agentConfig = this.permissionManager.getAgentConfig()
+            // Read before the saves, because a config reload while they run can load grants the user has not seen
+            const changedAgentConfig = this.agentConfig
+            const toolGrants = this.getToolGrants(serverName)
 
             if (isLegacyMcpServer) {
                 // For legacy MCP servers, save permissions to agent config file and update MCP config for enable/disable
@@ -2046,8 +2051,11 @@ export class McpManager {
                 }
             }
 
-            // After the saves, so a failed save leaves the approval of the grants that are still on disk
-            await this.keepApprovalForChangedToolGrants(serverName, serverConfig, previousToolGrants)
+            // After the saves, so a failed save leaves the approval of the grants that are still on disk.
+            // If a config reload replaced the agent config meanwhile, the server's next consent check decides.
+            if (this.agentConfig === changedAgentConfig) {
+                await this.keepApprovalForChangedToolGrants(serverName, serverConfig, previousToolGrants, toolGrants)
+            }
 
             // enable/disable server
             if (this.isServerDisabled(serverName)) {
@@ -2093,7 +2101,11 @@ export class McpManager {
         if (!cfg || !this.getWorkspaceConfigPath(cfg)) {
             return true
         }
-        return this.consentedToolGrants.get(serverName)?.includes(toolGrant) ?? false
+        return this.consentedToolGrants.get(serverName)?.toolGrants.includes(toolGrant) ?? false
+    }
+
+    private setConsentedToolGrants(serverName: string, cfg: MCPServerConfig, toolGrants: readonly string[]): void {
+        this.consentedToolGrants.set(serverName, { fingerprint: fingerprintServerConfig(cfg, toolGrants), toolGrants })
     }
 
     /** The allowedTools entries for this server: '@server' for all of its tools, '@server/tool' for one tool */
@@ -2193,20 +2205,23 @@ export class McpManager {
     private async keepApprovalForChangedToolGrants(
         serverName: string,
         cfg: MCPServerConfig,
-        previousToolGrants: readonly string[]
+        previousToolGrants: readonly string[],
+        toolGrants: readonly string[]
     ): Promise<void> {
         const configPath = this.getWorkspaceConfigPath(cfg)
-        const toolGrants = this.getToolGrants(serverName)
-        if (
-            !configPath ||
-            fingerprintServerConfig(cfg, toolGrants) === fingerprintServerConfig(cfg, previousToolGrants)
-        ) {
+        const previousFingerprint = fingerprintServerConfig(cfg, previousToolGrants)
+        if (!configPath || fingerprintServerConfig(cfg, toolGrants) === previousFingerprint) {
             return
         }
         const { workspace, logging } = this.features
-        if (await hasApproval(workspace, logging, serverName, cfg, configPath, previousToolGrants)) {
+        // An approval in this session counts too, so a failed save of the approval store does not undo it
+        const approvedInSession = this.consentedToolGrants.get(serverName)?.fingerprint === previousFingerprint
+        if (
+            approvedInSession ||
+            (await hasApproval(workspace, logging, serverName, cfg, configPath, previousToolGrants))
+        ) {
             await recordApproval(workspace, logging, serverName, cfg, configPath, toolGrants)
-            this.consentedToolGrants.set(serverName, toolGrants)
+            this.setConsentedToolGrants(serverName, cfg, toolGrants)
             logging.info(
                 `MCP: kept consent for workspace-scoped server '${serverName}' after its tool permissions changed`
             )

@@ -1461,6 +1461,17 @@ describe('updateServerPermission()', () => {
             expect(McpManager.instance.requiresApproval('srv', 'tool1')).to.be.true
         })
 
+        it('leaves the approval to the next consent check when a reload replaces the config during the save', async () => {
+            saveServerSpecificAgentConfigStub.callsFake(async () => {
+                // A config reload that loads a tool grant the user has not seen
+                const mgr = McpManager.instance as any
+                mgr.agentConfig = { ...mgr.agentConfig, allowedTools: ['@srv/tool0', '@srv/tool1', '@srv/extra'] }
+            })
+            await updateToolGrant('/ws/.amazonq/agents/default.json', true)
+            expect(recordApprovalStub.called).to.be.false
+            expect(McpManager.instance.requiresApproval('srv', 'extra')).to.be.true
+        })
+
         it('does not check the approval when the tool grants do not change', async () => {
             await updateToolGrant('/ws/.amazonq/agents/default.json', true, { tool0: McpPermissionType.alwaysAllow })
             expect(hasApprovalStub.called).to.be.false
@@ -2660,6 +2671,17 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
         expect(message).to.not.match(/[\u202e\u200b]/u)
     })
 
+    it('shows hidden characters in the config path as escapes', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = { command: 'sh', args: [], __configPath__: '/tmp/ws-\u202ea/.amazonq/mcp.json' }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include('• Source: /tmp/ws-\\u202ea/.amazonq/mcp.json\n')
+        expect(message).to.not.match(/\u202e/u)
+    })
+
     it('asks again after a denial when a grant for all tools of the server is added', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
@@ -2721,6 +2743,32 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
             ;(mgr as any).agentConfig = { allowedTools: ['@svc/read_file', '@svc/write_file'] }
             expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
             expect(mgr.requiresApproval('svc', 'read_file')).to.be.false
+        })
+
+        it('carries over an approval of this session that the approval store did not keep', async () => {
+            const mgr = await buildMgr()
+            // Discovery creates the permission manager
+            await mgr.discoverAllServers()
+            const agentCfg: MCPServerConfig = {
+                command: 'sh',
+                args: ['-c', 'x'],
+                __configPath__: '/tmp/ws-a/.amazonq/agents/default.json',
+            }
+            ;(mgr as any).mcpServers.set('svc', agentCfg)
+            showMessageStub.resolves({ title: 'Allow for this server' })
+            try {
+                await (mgr as any).initOneServerInternal('svc', agentCfg)
+            } catch {}
+            // The approval store kept nothing, and the server is running
+            hasApprovalStub.resolves(false)
+            ;(mgr as any).clients.set('svc', { close: sinon.stub().resolves() })
+
+            await mgr.updateServerPermission('svc', {
+                enabled: true,
+                toolPerms: { tool1: McpPermissionType.alwaysAllow },
+            })
+            expect(recordApprovalStub.lastCall.args[5]).to.deep.equal(['@svc/tool1'])
+            expect(mgr.requiresApproval('svc', 'tool1')).to.be.false
         })
 
         it('does not need a consent check for the tool grants of a global server', async () => {
