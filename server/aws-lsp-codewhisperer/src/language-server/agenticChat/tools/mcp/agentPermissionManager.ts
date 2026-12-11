@@ -13,7 +13,9 @@ export class AgentPermissionManager {
         private agentConfig: AgentConfig,
         private getAvailableTools?: (serverName: string) => string[],
         private getAllAvailableServers?: () => string[],
-        private getAllBuiltinTools?: () => string[]
+        private getAllBuiltinTools?: () => string[],
+        /** Whether an allowedTools wildcard may become exact grants for this server. */
+        private includeServerInAllowedWildcardExpansion: (serverName: string) => boolean = () => false
     ) {}
 
     /**
@@ -447,9 +449,11 @@ export class AgentPermissionManager {
 
         if (!this.getAvailableTools) return
 
+        const allServers = this.getAvailableServers().filter(serverName =>
+            this.includeServerInAllowedWildcardExpansion(serverName)
+        )
         if (pattern.startsWith('@') && !pattern.includes('/')) {
             // Server pattern like @git
-            const allServers = this.getAvailableServers()
             for (const serverName of allServers) {
                 const serverPrefix = `@${serverName}`
                 if (this.matchesPattern(serverPrefix, pattern)) {
@@ -463,7 +467,6 @@ export class AgentPermissionManager {
             }
         } else {
             // Tool pattern like @fs/*
-            const allServers = this.getAvailableServers()
             for (const serverName of allServers) {
                 const tools = this.getAvailableTools(serverName)
                 for (const toolName of tools) {

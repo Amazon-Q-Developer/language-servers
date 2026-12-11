@@ -605,14 +605,18 @@ export class McpManager {
         // Extract agent config and other data
         this.agentConfig = result.agentConfig
         this.resourceSources = result.resourceSources ?? new Map()
+        this.mcpServers = result.servers
+        this.serverNameMapping = result.serverNameMapping
         this.permissionManager = new AgentPermissionManager(
             this.agentConfig,
             (serverName: string) => this.getAvailableToolsForServer(serverName),
             () => this.getAllAvailableServerNames(),
-            () => this.getAllBuiltinToolNames()
+            () => this.getAllBuiltinToolNames(),
+            (serverName: string) => {
+                const cfg = this.mcpServers.get(serverName)
+                return !!cfg?.__configPath__ && this.getWorkspaceConfigPath(cfg) === undefined
+            }
         )
-        this.mcpServers = result.servers
-        this.serverNameMapping = result.serverNameMapping
         await this.recordLoadedWorkspaceConfigs()
 
         // Reset the configuration errors after every refresh.
