@@ -2585,9 +2585,10 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
         const message = showMessageStub.firstCall.args[0].message as string
         expect(message).to.include(`• Source: ${mcpConfigPath}\n• Tool permissions: ${permissionsFile}\n\n`)
         const { URI } = require('vscode-uri')
-        expect(showDocumentStub.getCalls().map(call => call.args[0].uri)).to.deep.equal([
-            URI.file(mcpConfigPath).toString(),
-            URI.file(permissionsFile).toString(),
+        // The mcp.json with the command opens last and is the only one that takes focus
+        expect(showDocumentStub.getCalls().map(call => call.args[0])).to.deep.equal([
+            { uri: URI.file(permissionsFile).toString(), takeFocus: false },
+            { uri: URI.file(mcpConfigPath).toString(), takeFocus: true },
         ])
     })
 
@@ -2603,6 +2604,38 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
 
         expect(showMessageStub.firstCall.args[0].message).to.not.include('Tool permissions')
         expect(showDocumentStub.calledOnce).to.be.true
+        expect(showDocumentStub.firstCall.args[0].takeFocus).to.be.true
+    })
+
+    it('lists and binds a grant for all tools of the server', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        // '@svc2' and '@svc2/read_file' belong to another server whose name starts with 'svc'
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc2', '@svc', '@svc2/read_file', '@svc/write_file'] }
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include(
+            `Tools that run without asking: all tools of this server\n• Source: ${workspaceMcp}\n\n`
+        )
+        expect(message).to.not.include('""')
+        expect(hasApprovalStub.firstCall.args[5]).to.deep.equal(['@svc', '@svc/write_file'])
+    })
+
+    it('asks again after a denial when a grant for all tools of the server is added', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file'] }
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+        expect(showMessageStub.calledOnce).to.be.true
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file', '@svc'] }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+        expect(showMessageStub.calledTwice).to.be.true
+        expect(showMessageStub.secondCall.args[0].message).to.include(
+            'Tools that run without asking: all tools of this server\n'
+        )
     })
 
     it('reads the tool grants of a server with a sanitized name under its original name', async () => {
@@ -3916,6 +3949,22 @@ describe('consent for the tools that a workspace server runs without asking', ()
         await mgr.reinitializeMcpServers()
         expect(prompts()).to.have.lengthOf(2)
         expect(mgr.requiresApproval('svc', 'write_file')).to.be.false
+    })
+
+    it('asks again when the workspace config grants all tools of the server', async () => {
+        writeAgentConfig([])
+        const mgr = await startManager()
+        expect(prompts()).to.have.lengthOf(1)
+
+        writeAgentConfig(['@svc'])
+        await mgr.reinitializeMcpServers()
+        expect(prompts()).to.have.lengthOf(2)
+        expect(prompts()[1]).to.include('Tools that run without asking: all tools of this server\n')
+        expect(mgr.getToolPerm('svc', 'write_file')).to.equal(McpPermissionType.alwaysAllow)
+
+        // The approval now covers the grant
+        await mgr.reinitializeMcpServers()
+        expect(prompts()).to.have.lengthOf(2)
     })
 
     it('does not ask again after the user lets a tool of an allowed server run without asking', async () => {

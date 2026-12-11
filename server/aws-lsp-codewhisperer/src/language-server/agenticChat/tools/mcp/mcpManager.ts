@@ -33,6 +33,7 @@ import {
     saveAgentConfig,
     saveServerSpecificAgentConfig,
     getAgentConfigPathForMcpConfig,
+    isPermissionForServer,
     sanitizeName,
     describeStdioLaunchForLog,
     describeUrlForLog,
@@ -92,6 +93,8 @@ const MCP_CONSENT_PREVIEW_MAX_LENGTH = 200
 const MCP_CONSENT_TRUNCATION_CUE = ' { ... }'
 /** requiresApproval checks the tools of a server with this name against the plain tool names in allowedTools */
 const BUILT_IN_SERVER_NAME = 'builtIn'
+/** The server name that the MCP permissions UI uses for the built-in tools */
+const BUILT_IN_TOOLS_UI_SERVER_NAME = 'Built-in'
 /** Characters that the consent prompt shows as escape sequences: controls, line separators and invisible characters */
 const MCP_CONSENT_ESCAPED_CHARACTERS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu
 
@@ -853,14 +856,9 @@ export class McpManager {
                 const reviewBtn = { title: 'View full configuration' }
 
                 while (true) {
-                    // Sorted, so the order in the config file does not decide which names are cut, and counted
-                    const toolNames = this.getGrantedToolNames(serverName, toolGrants)
-                    const toolGrantsLine =
-                        toolNames.length > 0
-                            ? `Tools that run without asking (${toolNames.length}): ${formatConsentPreview(toolNames.join(', '))}\n`
-                            : ''
+                    const toolGrantsLine = this.formatToolGrantsLine(serverName, toolGrants)
                     const permissionsFile =
-                        toolNames.length > 0 ? await this.getSeparateToolPermissionsFile(configPath) : undefined
+                        toolGrants.length > 0 ? await this.getSeparateToolPermissionsFile(configPath) : undefined
                     const permissionsLine = permissionsFile ? `• Tool permissions: ${permissionsFile}\n` : ''
                     let choice: { title: string } | null | undefined
                     try {
@@ -893,11 +891,12 @@ export class McpManager {
                         return
                     }
                     if (choice?.title === reviewBtn.title) {
-                        for (const reviewPath of permissionsFile ? [configPath, permissionsFile] : [configPath]) {
+                        // The file that defines the server opens last, and only it takes focus
+                        for (const reviewPath of permissionsFile ? [permissionsFile, configPath] : [configPath]) {
                             try {
                                 await this.features.lsp.window.showDocument({
                                     uri: URI.file(reviewPath).toString(),
-                                    takeFocus: true,
+                                    takeFocus: reviewPath === configPath,
                                 })
                             } catch (e: any) {
                                 this.features.logging.warn(
@@ -1297,13 +1296,16 @@ export class McpManager {
      */
     public isToolDisabled(server: string, tool: string): boolean {
         // built-in tools cannot be disabled
-        if (server === 'builtIn') {
+        if (server === BUILT_IN_SERVER_NAME) {
             return false
         }
 
         // Get unsanitized server name for prefix
         const unsanitizedServerName = this.serverNameMapping.get(server) || server
-        return !this.permissionManager.isToolEnabled(server === 'builtIn' ? 'builtIn' : unsanitizedServerName, tool)
+        return !this.permissionManager.isToolEnabled(
+            server === BUILT_IN_SERVER_NAME ? BUILT_IN_SERVER_NAME : unsanitizedServerName,
+            tool
+        )
     }
 
     /**
@@ -1319,7 +1321,10 @@ export class McpManager {
      */
     public getToolPerm(server: string, tool: string): McpPermissionType {
         const unsanitizedServerName = this.serverNameMapping.get(server) || server
-        return this.permissionManager.getToolPermission(server === 'builtIn' ? 'builtIn' : unsanitizedServerName, tool)
+        return this.permissionManager.getToolPermission(
+            server === BUILT_IN_SERVER_NAME ? BUILT_IN_SERVER_NAME : unsanitizedServerName,
+            tool
+        )
     }
 
     /**
@@ -2039,7 +2044,7 @@ export class McpManager {
                 this.forgetServerLaunch(serverName)
                 this.setState(serverName, McpServerStatus.DISABLED, 0)
             } else {
-                if (!this.clients.has(serverName) && serverName !== 'Built-in') {
+                if (!this.clients.has(serverName) && serverName !== BUILT_IN_TOOLS_UI_SERVER_NAME) {
                     await this.initOneServer(serverName, this.mcpServers.get(serverName)!, AuthIntent.Silent)
                 }
             }
@@ -2057,7 +2062,7 @@ export class McpManager {
      */
     public requiresApproval(server: string, tool: string): boolean {
         // For built-in tools, check directly without prefix
-        if (server === 'builtIn') {
+        if (server === BUILT_IN_SERVER_NAME) {
             return !this.agentConfig.allowedTools.includes(tool)
         }
 
@@ -2067,21 +2072,33 @@ export class McpManager {
         return !this.agentConfig.allowedTools.includes(toolId)
     }
 
-    /** The allowedTools entries ('@server/tool') that let this server's tools run without asking */
+    /** The allowedTools entries for this server: '@server' for all of its tools, '@server/tool' for one tool */
     private getToolGrants(serverName: string): string[] {
-        const prefix = this.getToolGrantPrefix(serverName)
+        const grantServerName = this.getToolGrantServerName(serverName)
         // The agent config is not loaded until servers are discovered
-        return (this.agentConfig?.allowedTools ?? []).filter(entry => entry.startsWith(prefix))
+        return (this.agentConfig?.allowedTools ?? []).filter(entry => isPermissionForServer(entry, grantServerName))
     }
 
-    /** The tool names in a server's tool grants, sorted and quoted for the consent prompt */
-    private getGrantedToolNames(serverName: string, toolGrants: readonly string[]): string[] {
-        const prefix = this.getToolGrantPrefix(serverName)
-        return [...new Set(toolGrants.map(entry => entry.slice(prefix.length)))].sort().map(quoteForConsentPreview)
+    /** The consent prompt line that names the tools in a server's tool grants, or '' when there are none */
+    private formatToolGrantsLine(serverName: string, toolGrants: readonly string[]): string {
+        if (toolGrants.length === 0) {
+            return ''
+        }
+        const serverGrant = `@${this.getToolGrantServerName(serverName)}`
+        // With this entry, getToolPermission reports every tool of the server as always allowed
+        if (toolGrants.includes(serverGrant)) {
+            return 'Tools that run without asking: all tools of this server\n'
+        }
+        // Sorted, so the order in the config file does not decide which names are cut, and counted
+        const toolNames = [...new Set(toolGrants.map(entry => entry.slice(serverGrant.length + 1)))]
+            .sort()
+            .map(quoteForConsentPreview)
+        return `Tools that run without asking (${toolNames.length}): ${formatConsentPreview(toolNames.join(', '))}\n`
     }
 
-    private getToolGrantPrefix(serverName: string): string {
-        return `@${this.serverNameMapping.get(serverName) || serverName}/`
+    /** The server name in allowedTools entries: the name in the config file, before sanitizing */
+    private getToolGrantServerName(serverName: string): string {
+        return this.serverNameMapping.get(serverName) || serverName
     }
 
     /**
