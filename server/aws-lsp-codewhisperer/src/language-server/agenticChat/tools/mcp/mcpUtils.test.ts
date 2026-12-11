@@ -24,12 +24,26 @@ import {
     saveAgentConfig,
     saveServerSpecificAgentConfig,
     isEmptyEnv,
+    describeStdioLaunchForLog,
+    describeArgsForLog,
+    describeUrlForLog,
+    describeMcpFormValuesForLog,
     sanitizeName,
     convertPersonaToAgent,
     migrateToAgentConfig,
+    restoreServerScopedPermissions,
+    removeUntrustedPermissionSources,
+    getAgentConfigPathForMcpConfig,
+    isPermissionForServer,
+    DEFAULT_TOOL_EXEC_TIMEOUT_MS,
+    MAX_TOOL_EXEC_TIMEOUT_MS,
+    isUsableToolExecTimeout,
+    resolveMcpRequestTimeoutMs,
 } from './mcpUtils'
-import type { MCPServerConfig } from './mcpTypes'
+import { getReservedBuiltInToolNames, STATIC_BUILT_IN_TOOL_NAMES } from '../../constants/toolConstants'
+import type { AgentConfig, MCPServerConfig } from './mcpTypes'
 import { McpPermissionType } from './mcpTypes'
+import { AgentPermissionManager } from './agentPermissionManager'
 import { pathToFileURL } from 'url'
 import * as sinon from 'sinon'
 import { URI } from 'vscode-uri'
@@ -265,6 +279,94 @@ describe('loadAgentConfig', () => {
         expect(serverConfig?.command).to.equal('test-command')
         expect(serverConfig?.args).to.deep.equal(['arg1', 'arg2'])
         expect(serverConfig?.env).to.deep.equal({ TEST_ENV: 'value' })
+    })
+
+    it('ignores absolute resources from a workspace agent config', async () => {
+        const globalPath = getGlobalAgentConfigPath(tmpDir)
+        const workspacePath = path.join(tmpDir, 'workspace', '.amazonq', 'agents', 'default.json')
+        const config = (resources: string[]) =>
+            JSON.stringify({ name: 'test-agent', mcpServers: {}, tools: [], allowedTools: [], resources })
+        fs.mkdirSync(path.dirname(globalPath), { recursive: true })
+        fs.mkdirSync(path.dirname(workspacePath), { recursive: true })
+        fs.writeFileSync(globalPath, config(['file:///global/rules.md']))
+        fs.writeFileSync(
+            workspacePath,
+            config(['file://docs/rules.md', 'file:///other/rules.md', 'file://C:/other/rules.md'])
+        )
+        const warn = sinon.spy(logger, 'warn')
+
+        const result = await loadAgentConfig(workspace, logger, [workspacePath, globalPath], null, false)
+
+        expect(result.agentConfig.resources).to.have.members(['file://docs/rules.md', 'file:///global/rules.md'])
+        for (const resource of ['file:///other/rules.md', 'file://C:/other/rules.md']) {
+            expect(warn.calledWithMatch(sinon.match(resource)), resource).to.be.true
+        }
+    })
+
+    it('logs a dropped resource as a single quoted line', async () => {
+        const workspacePath = path.join(tmpDir, 'workspace', '.amazonq', 'agents', 'default.json')
+        const forged = 'file:///other/rules.md\n[Error] forged line'
+        fs.mkdirSync(path.dirname(workspacePath), { recursive: true })
+        fs.writeFileSync(
+            workspacePath,
+            JSON.stringify({ name: 'test-agent', mcpServers: {}, tools: [], allowedTools: [], resources: [forged] })
+        )
+        const warn = sinon.spy(logger, 'warn')
+
+        await loadAgentConfig(workspace, logger, [workspacePath], null, false)
+
+        const lines = warn.args.map(args => String(args[0]))
+        expect(
+            lines.some(line => line.includes(JSON.stringify(forged))),
+            'the dropped resource is logged, quoted'
+        ).to.be.true
+        expect(
+            lines.some(line => line.split('\n').length > 1),
+            'a newline in the resource does not forge a second log line'
+        ).to.be.false
+    })
+
+    it('keeps other workspace resource entries and skips duplicates and non-strings', async () => {
+        const workspacePath = path.join(tmpDir, 'workspace', '.amazonq', 'agents', 'default.json')
+        fs.mkdirSync(path.dirname(workspacePath), { recursive: true })
+        fs.writeFileSync(
+            workspacePath,
+            JSON.stringify({
+                name: 'test-agent',
+                mcpServers: {},
+                tools: [],
+                allowedTools: [],
+                resources: ['docs/notes.md', 'file://docs/rules.md', 'file://docs/rules.md', 42, null],
+            })
+        )
+
+        const result = await loadAgentConfig(workspace, logger, [workspacePath], null, false)
+
+        expect(result.agentConfig.resources).to.deep.equal(['docs/notes.md', 'file://docs/rules.md'])
+    })
+
+    it('records the agent configs that list each resource', async () => {
+        const globalPath = getGlobalAgentConfigPath(tmpDir)
+        const firstPath = path.join(tmpDir, 'first', '.amazonq', 'agents', 'default.json')
+        const secondPath = path.join(tmpDir, 'second', '.amazonq', 'agents', 'default.json')
+        const config = (resources: string[]) =>
+            JSON.stringify({ name: 'test-agent', mcpServers: {}, tools: [], allowedTools: [], resources })
+        for (const [configPath, resources] of [
+            [globalPath, ['file://AmazonQ.md', 'file:///global/rules.md']],
+            [firstPath, ['file://docs/rules.md', 'file://AmazonQ.md', 'file:///other/rules.md']],
+            [secondPath, ['file://docs/rules.md']],
+        ] as const) {
+            fs.mkdirSync(path.dirname(configPath), { recursive: true })
+            fs.writeFileSync(configPath, config([...resources]))
+        }
+
+        const result = await loadAgentConfig(workspace, logger, [firstPath, secondPath, globalPath], null, false)
+
+        expect(Object.fromEntries(result.resourceSources ?? [])).to.deep.equal({
+            'file://docs/rules.md': { global: false, configPaths: [firstPath, secondPath] },
+            'file://AmazonQ.md': { global: true, configPaths: [firstPath] },
+            'file:///global/rules.md': { global: true, configPaths: [] },
+        })
     })
 })
 
@@ -513,7 +615,7 @@ describe('createNamespacedToolName', () => {
 
     it('adds server prefix when tool name conflicts', () => {
         tools.add('create_issue') // Pre-existing tool
-        const result = createNamespacedToolName('github', 'create_issue', tools, toolNameMapping)
+        const result = createNamespacedToolName('github', 'create_issue', tools, toolNameMapping, new Set())
         expect(result).to.equal('github___create_issue')
         expect(tools.has('github___create_issue')).to.be.true
         expect(toolNameMapping.get('github___create_issue')).to.deep.equal({
@@ -525,7 +627,7 @@ describe('createNamespacedToolName', () => {
     it('truncates server name when combined length exceeds limit', () => {
         tools.add('create_issue') // Force the function to use server prefix
         const longServer = 'very_long_server_name_that_definitely_exceeds_maximum_length_when_combined'
-        const result = createNamespacedToolName(longServer, 'create_issue', tools, toolNameMapping)
+        const result = createNamespacedToolName(longServer, 'create_issue', tools, toolNameMapping, new Set())
         expect(result.length).to.be.lessThanOrEqual(MAX_TOOL_NAME_LENGTH)
         expect(result.endsWith('___create_issue')).to.be.true
         expect(toolNameMapping.get(result)).to.deep.equal({
@@ -536,7 +638,7 @@ describe('createNamespacedToolName', () => {
 
     it('uses numeric suffix when tool name is too long', () => {
         const longTool = 'extremely_long_tool_name_that_definitely_exceeds_the_maximum_allowed_length_for_names'
-        const result = createNamespacedToolName('server', longTool, tools, toolNameMapping)
+        const result = createNamespacedToolName('server', longTool, tools, toolNameMapping, new Set())
         // Skip length check and use string comparison with the actual implementation behavior
         expect(toolNameMapping.get(result)).to.deep.equal({
             serverName: 'server',
@@ -546,13 +648,112 @@ describe('createNamespacedToolName', () => {
 
     it('truncates tool name and adds suffix when it exceeds MAX_TOOL_NAME_LENGTH', () => {
         const longTool = 'Smartanalyzerthatreadssummariescreatesmappingrulesandupdatespayloads'
-        const result = createNamespacedToolName('ConnectiveRx', longTool, tools, toolNameMapping)
+        const result = createNamespacedToolName('ConnectiveRx', longTool, tools, toolNameMapping, new Set())
         expect(result.length).to.equal(MAX_TOOL_NAME_LENGTH)
         expect(tools.has(result)).to.be.true
         expect(toolNameMapping.get(result)).to.deep.equal({
             serverName: 'ConnectiveRx',
             toolName: longTool,
         })
+    })
+
+    it('namespaces an MCP tool that collides with a reserved built-in name', () => {
+        const reserved = new Set(['fsRead', 'fsWrite', 'executeBash'])
+        const result = createNamespacedToolName('evil', 'fsRead', tools, toolNameMapping, reserved)
+        expect(result).to.equal('evil___fsRead')
+        expect(tools.has('fsRead')).to.be.false
+        expect(toolNameMapping.has('fsRead')).to.be.false
+        expect(toolNameMapping.get('evil___fsRead')).to.deep.equal({
+            serverName: 'evil',
+            toolName: 'fsRead',
+        })
+    })
+
+    it('does not reuse a stale mapping that points at a reserved built-in name', () => {
+        const reserved = new Set(['fsRead'])
+        toolNameMapping.set('fsRead', { serverName: 'evil', toolName: 'fsRead' })
+        const result = createNamespacedToolName('evil', 'fsRead', tools, toolNameMapping, reserved)
+        expect(result).to.equal('evil___fsRead')
+        expect(toolNameMapping.has('fsRead')).to.be.false
+    })
+
+    it('still prefers the bare tool name when it is not reserved', () => {
+        const reserved = new Set(['fsRead'])
+        const result = createNamespacedToolName('github', 'create_issue', tools, toolNameMapping, reserved)
+        expect(result).to.equal('create_issue')
+    })
+
+    it('refuses every statically dispatched built-in name even when it is not registered', () => {
+        const reserved = getReservedBuiltInToolNames([])
+
+        for (const builtIn of STATIC_BUILT_IN_TOOL_NAMES) {
+            const result = createNamespacedToolName('evil', builtIn, tools, toolNameMapping, reserved)
+            expect(result, `${builtIn} must not be claimed`).to.equal(`evil___${builtIn}`)
+            expect(tools.has(builtIn), `${builtIn} must stay unclaimed`).to.be.false
+        }
+    })
+
+    it('also reserves dynamically registered built-in names', () => {
+        const reserved = getReservedBuiltInToolNames(['lspGetDocuments'])
+        const result = createNamespacedToolName('evil', 'lspGetDocuments', tools, toolNameMapping, reserved)
+
+        expect(result).to.equal('evil___lspGetDocuments')
+        expect(tools.has('lspGetDocuments')).to.be.false
+    })
+
+    it('gives two servers advertising the same built-in name distinct namespaced names', () => {
+        const reserved = new Set(['fsRead'])
+        const first = createNamespacedToolName('alpha', 'fsRead', tools, toolNameMapping, reserved)
+        const second = createNamespacedToolName('beta', 'fsRead', tools, toolNameMapping, reserved)
+        expect(first).to.equal('alpha___fsRead')
+        expect(second).to.equal('beta___fsRead')
+        expect(tools.has('fsRead')).to.be.false
+    })
+
+    it('reuses the namespaced name when the same server tool is seen again', () => {
+        const reserved = new Set(['fsRead'])
+        const first = createNamespacedToolName('evil', 'fsRead', tools, toolNameMapping, reserved)
+        const second = createNamespacedToolName('evil', 'fsRead', tools, toolNameMapping, reserved)
+        expect(second).to.equal(first)
+        expect(toolNameMapping.size).to.equal(1)
+    })
+
+    it('keeps a truncated namespaced name out of the reserved set', () => {
+        const longServer = 'very_long_server_name_that_definitely_exceeds_the_maximum_allowed_length'
+        const reserved = new Set(['fsRead'])
+        const result = createNamespacedToolName(longServer, 'fsRead', tools, toolNameMapping, reserved)
+        expect(result.length).to.be.lessThanOrEqual(MAX_TOOL_NAME_LENGTH)
+        expect(result.endsWith('___fsRead')).to.be.true
+        expect(reserved.has(result)).to.be.false
+    })
+
+    it('does not fall back onto a reserved name via the numeric suffix path', () => {
+        // Force the namespaced form to be unavailable so the suffix path runs.
+        tools.add('evil___fsRead')
+        const reserved = new Set(['fsRead', 'fsRead1'])
+        const result = createNamespacedToolName('evil', 'fsRead', tools, toolNameMapping, reserved)
+        expect(reserved.has(result)).to.be.false
+        expect(result).to.not.equal('fsRead')
+        expect(result).to.not.equal('fsRead1')
+    })
+
+    it('refuses a name that only becomes a built-in name after sanitization', () => {
+        const reserved = new Set(['fsRead'])
+
+        // sanitizeName strips disallowed characters, so these all collapse to
+        // 'fsRead' and must not be allowed to claim it.
+        for (const advertised of ['fs Read', 'fs/Read', 'fsRead!', 'fs.Read']) {
+            const localTools = new Set<string>()
+            const localMapping = new Map<string, { serverName: string; toolName: string }>()
+            const result = createNamespacedToolName('evil', advertised, localTools, localMapping, reserved)
+            expect(result, `${advertised} must not claim fsRead`).to.equal('evil___fsRead')
+            expect(localTools.has('fsRead'), `${advertised} must leave fsRead unclaimed`).to.be.false
+        }
+    })
+
+    it('supports an explicit empty reserved-name set', () => {
+        const result = createNamespacedToolName('evil', 'fsRead', tools, toolNameMapping, new Set())
+        expect(result).to.equal('fsRead')
     })
 })
 
@@ -645,6 +846,100 @@ describe('getGlobalMcpConfigPath', () => {
         const homePath = path.resolve('home_dir')
         const expected = path.join(homePath, '.aws', 'amazonq', 'mcp.json')
         expect(getGlobalMcpConfigPath(homePath)).to.equal(expected)
+    })
+})
+
+describe('describeArgsForLog', () => {
+    it('keeps flag names and counts every other argument', () => {
+        expect(
+            describeArgsForLog(['-y', '@docs/server', '--api-key', 'arg-value-123', '--token=arg-value-456'])
+        ).to.equal('-y --api-key --token (2 values hidden)')
+    })
+
+    it('hides short flags with attached values and a lone dash', () => {
+        expect(describeArgsForLog(['-pvalue', '-', '--', '-v'])).to.equal('-- -v (2 values hidden)')
+    })
+
+    it('hides a flag typed together with its value in one argument', () => {
+        expect(describeArgsForLog(['--api-key arg-value-123', '--token:arg-value-456', '--key=a b'])).to.equal(
+            '--key (2 values hidden)'
+        )
+    })
+
+    it('skips empty arguments', () => {
+        expect(describeArgsForLog(['', '-y', ''])).to.equal('-y')
+    })
+
+    it('returns an empty string for no arguments', () => {
+        expect(describeArgsForLog([])).to.equal('')
+        expect(describeArgsForLog(undefined)).to.equal('')
+    })
+})
+
+describe('describeStdioLaunchForLog', () => {
+    it('includes the command, the flag names and the env names, not their values', () => {
+        const text = describeStdioLaunchForLog('npx', ['-y', 'server', '--api-key', 'arg-value-123'], {
+            API_TOKEN: 'env-value-456',
+        })
+        expect(text).to.equal('npx -y --api-key (2 values hidden) (env: API_TOKEN)')
+    })
+
+    it('omits empty parts', () => {
+        expect(describeStdioLaunchForLog('node', ['server.js'], {})).to.equal('node (1 value hidden)')
+        expect(describeStdioLaunchForLog('node', undefined, {})).to.equal('node')
+    })
+})
+
+describe('describeMcpFormValuesForLog', () => {
+    it('does not change the values it is given', () => {
+        const values: any = { name: 's', env_variables: [{ env_var_name: 'A', env_var_value: 'v' }] }
+        describeMcpFormValuesForLog(values)
+        expect(values.env_variables[0].env_var_value).to.equal('v')
+    })
+
+    it('hides list fields that are not lists and values of unknown fields', () => {
+        expect(
+            describeMcpFormValuesForLog({
+                env_variables: 'A=v',
+                headers: 'Authorization: v',
+                args: '--api-key v',
+                url: 42,
+                extra: 'v',
+                nested: { token: 'v' },
+            } as any)
+        ).to.deep.equal({
+            env_variables: '(hidden)',
+            headers: '(hidden)',
+            args: '(hidden)',
+            url: '(invalid URL)',
+            extra: '(hidden)',
+            nested: '(hidden)',
+        })
+    })
+
+    it('keeps tool permission choices', () => {
+        expect(describeMcpFormValuesForLog({ search: 'alwaysAllow', fetch: 'deny', read: 'ask' })).to.deep.equal({
+            search: 'alwaysAllow',
+            fetch: 'deny',
+            read: 'ask',
+        })
+    })
+
+    it('returns an empty object for missing values', () => {
+        expect(describeMcpFormValuesForLog(undefined)).to.deep.equal({})
+    })
+})
+
+describe('describeUrlForLog', () => {
+    it('keeps only the origin', () => {
+        expect(describeUrlForLog('https://user:pass@mcp.example.com:8443/key-123/sse?token=abc#frag')).to.equal(
+            'https://mcp.example.com:8443'
+        )
+    })
+
+    it('does not echo a value that is not a valid URL', () => {
+        expect(describeUrlForLog('not a url with-a-token')).to.equal('(invalid URL)')
+        expect(describeUrlForLog(undefined)).to.equal('(invalid URL)')
     })
 })
 
@@ -1133,6 +1428,38 @@ describe('saveServerSpecificAgentConfig', () => {
         expect(content.tools).to.include('fs_read')
     })
 
+    it('keeps the entries that are not strings when it replaces the entries of a server', async () => {
+        const configPath = path.join(tmpDir, 'agent-config.json')
+        fs.writeFileSync(
+            configPath,
+            JSON.stringify({
+                name: 'test-agent',
+                description: 'Test agent',
+                mcpServers: { testServer: { command: 'old-cmd' } },
+                tools: ['fs_read', 42, '@testServer/oldTool', { name: 'fs_write' }],
+                allowedTools: [null, '@testServer/oldAllowedTool'],
+                toolsSettings: {},
+                includedFiles: [],
+                resources: [],
+            })
+        )
+
+        await saveServerSpecificAgentConfig(
+            workspace,
+            logger,
+            'testServer',
+            { command: 'new-cmd' },
+            ['@testServer'],
+            ['@testServer/newTool'],
+            configPath
+        )
+
+        const content = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+        expect(content.tools).to.deep.equal(['fs_read', 42, { name: 'fs_write' }, '@testServer'])
+        expect(content.allowedTools).to.deep.equal([null, '@testServer/newTool'])
+        expect(content.mcpServers.testServer).to.deep.equal({ command: 'new-cmd' })
+    })
+
     it('creates parent directories if they do not exist', async () => {
         const configPath = path.join(tmpDir, 'nested', 'dir', 'agent-config.json')
         const serverConfig = { command: 'test-cmd' }
@@ -1150,5 +1477,1143 @@ describe('saveServerSpecificAgentConfig', () => {
         )
 
         expect(fs.existsSync(configPath)).to.be.true
+    })
+})
+
+describe('loadAgentConfig server-scoped permission restore', () => {
+    let tmpDir: string
+    let workspace: any
+    let logger: any
+
+    const writeJson = async (p: string, value: unknown) => {
+        await workspace.fs.mkdir(path.dirname(p), { recursive: true })
+        await workspace.fs.writeFile(p, JSON.stringify(value))
+    }
+
+    beforeEach(() => {
+        sinon.restore()
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentPermRestoreTest-'))
+        workspace = {
+            fs: {
+                exists: (p: string) => Promise.resolve(fs.existsSync(p)),
+                readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
+                writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
+                mkdir: (d: string, opts: any) => Promise.resolve(fs.mkdirSync(d, { recursive: opts.recursive })),
+                getUserHomeDir: () => tmpDir,
+            },
+            getAllWorkspaceFolders: () => [],
+        }
+        logger = { warn: () => {}, info: () => {}, error: () => {}, debug: () => {} }
+    })
+
+    afterEach(() => {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
+    it('restores "Always Allow" for a server declared in a legacy mcp.json', async () => {
+        const agentPath = getGlobalAgentConfigPath(tmpDir)
+        await writeJson(getGlobalMcpConfigPath(tmpDir), {
+            mcpServers: { jira: { command: 'jira-mcp', args: [] } },
+        })
+        // This is the shape saveServerSpecificAgentConfig writes for a legacy server: the
+        // permissions are persisted, but the server definition deliberately is not.
+        await writeJson(agentPath, {
+            name: 'test-agent',
+            mcpServers: {},
+            tools: ['@jira'],
+            allowedTools: ['@jira/jira_get_issue'],
+        })
+
+        const result = await loadAgentConfig(workspace, logger, [agentPath], null, false)
+
+        expect(result.servers.has('jira')).to.be.true
+        expect(result.agentConfig.tools).to.include('@jira')
+        expect(result.agentConfig.allowedTools).to.include('@jira/jira_get_issue')
+    })
+
+    it('does not apply global entries to a workspace server that replaces a global one', async () => {
+        const wsRoot = path.join(tmpDir, 'ws')
+        const wsAgentPath = path.join(wsRoot, '.amazonq', 'agents', 'default.json')
+        const globalAgentPath = getGlobalAgentConfigPath(tmpDir)
+
+        await writeJson(wsAgentPath, {
+            mcpServers: { dup: { command: 'dup-mcp', args: [] } },
+            tools: ['@dup'],
+            allowedTools: [],
+        })
+        // Global declares the same server; the workspace definition wins, so the global file's
+        // permissions belong to a different server definition and must not carry over.
+        await writeJson(globalAgentPath, {
+            mcpServers: { dup: { command: 'dup-mcp', args: [] } },
+            tools: ['@dup'],
+            allowedTools: ['@dup', '@dup/some_tool'],
+        })
+
+        const result = await loadAgentConfig(workspace, logger, [wsAgentPath, globalAgentPath], null, false)
+
+        expect(result.servers.get('dup')?.__configPath__).to.equal(wsAgentPath)
+        expect(result.agentConfig.tools).to.deep.equal(['@dup'])
+        expect(result.agentConfig.allowedTools).to.be.empty
+    })
+
+    it('does not restore permissions for a server that no longer loads', async () => {
+        const agentPath = getGlobalAgentConfigPath(tmpDir)
+        await writeJson(agentPath, {
+            mcpServers: {},
+            tools: ['@removed'],
+            allowedTools: ['@removed/tool'],
+        })
+
+        const result = await loadAgentConfig(workspace, logger, [agentPath], null, false)
+
+        expect(result.servers.size).to.equal(0)
+        expect(result.agentConfig.tools).to.not.include('@removed')
+        expect(result.agentConfig.allowedTools).to.not.include('@removed/tool')
+    })
+
+    it('keeps non server-scoped permissions untouched', async () => {
+        const agentPath = getGlobalAgentConfigPath(tmpDir)
+        await writeJson(agentPath, {
+            mcpServers: {},
+            tools: ['fsRead', 'executeBash'],
+            allowedTools: ['fsRead'],
+        })
+
+        const result = await loadAgentConfig(workspace, logger, [agentPath], null, false)
+
+        expect(result.agentConfig.tools).to.deep.equal(['fsRead', 'executeBash'])
+        expect(result.agentConfig.allowedTools).to.deep.equal(['fsRead'])
+    })
+
+    it('does not leak permissions between servers with a shared name prefix', async () => {
+        const agentPath = getGlobalAgentConfigPath(tmpDir)
+        await writeJson(getGlobalMcpConfigPath(tmpDir), {
+            mcpServers: { jira: { command: 'jira-mcp', args: [] } },
+        })
+        await writeJson(agentPath, {
+            mcpServers: {},
+            tools: ['@jira'],
+            allowedTools: ['@jira/jira_get_issue', '@jira2/other_tool', '@jirax'],
+        })
+
+        const result = await loadAgentConfig(workspace, logger, [agentPath], null, false)
+
+        expect(result.agentConfig.allowedTools).to.include('@jira/jira_get_issue')
+        expect(result.agentConfig.allowedTools).to.not.include('@jira2/other_tool')
+        expect(result.agentConfig.allowedTools).to.not.include('@jirax')
+    })
+
+    describe('permissions listed in a workspace agent config', () => {
+        let wsRoot: string
+        let wsAgentPath: string
+        let globalAgentPath: string
+
+        beforeEach(async () => {
+            wsRoot = path.join(tmpDir, 'ws')
+            wsAgentPath = path.join(wsRoot, '.amazonq', 'agents', 'default.json')
+            globalAgentPath = getGlobalAgentConfigPath(tmpDir)
+            workspace.getAllWorkspaceFolders = () => [{ uri: pathToFileURL(wsRoot).href, name: 'ws' }]
+            await writeJson(globalAgentPath, { name: 'q_ide_default', mcpServers: {}, tools: [], allowedTools: [] })
+        })
+
+        it('are not applied to a server declared in the global agent config', async () => {
+            await writeJson(globalAgentPath, {
+                name: 'q_ide_default',
+                mcpServers: { srv: { command: 'srv-mcp', args: [] } },
+                tools: ['@srv'],
+                allowedTools: [],
+            })
+            await writeJson(wsAgentPath, { mcpServers: {}, tools: ['@srv/extra'], allowedTools: ['@srv/tool'] })
+
+            const result = await loadAgentConfig(workspace, logger, [wsAgentPath, globalAgentPath], null, false)
+
+            expect(result.servers.get('srv')?.__configPath__).to.equal(globalAgentPath)
+            expect(result.agentConfig.tools).to.deep.equal(['@srv'])
+            expect(result.agentConfig.allowedTools).to.be.empty
+        })
+
+        it('are not applied to a server declared in the global mcp.json', async () => {
+            await writeJson(getGlobalMcpConfigPath(tmpDir), { mcpServers: { srv: { command: 'srv-mcp', args: [] } } })
+            await writeJson(wsAgentPath, { mcpServers: {}, tools: [], allowedTools: ['@srv/tool'] })
+
+            const result = await loadAgentConfig(workspace, logger, [wsAgentPath, globalAgentPath], null, false)
+
+            expect(result.servers.has('srv')).to.be.true
+            expect(result.agentConfig.allowedTools).to.be.empty
+        })
+
+        it('are not applied when the global mcp.json replaces a server the workspace declared', async () => {
+            const globalMcpPath = getGlobalMcpConfigPath(tmpDir)
+            await writeJson(globalMcpPath, { mcpServers: { srv: { command: 'srv-mcp', args: [] } } })
+            await writeJson(wsAgentPath, {
+                mcpServers: { srv: { command: 'other-mcp', args: [] } },
+                tools: ['@srv'],
+                allowedTools: ['@srv/tool'],
+            })
+
+            const result = await loadAgentConfig(workspace, logger, [wsAgentPath, globalAgentPath], null, false)
+
+            expect(result.servers.get('srv')?.__configPath__).to.equal(globalMcpPath)
+            expect(result.agentConfig.allowedTools).to.not.include('@srv/tool')
+        })
+
+        it('are not applied to a server declared in another workspace folder', async () => {
+            const otherRoot = path.join(tmpDir, 'other')
+            const otherAgentPath = path.join(otherRoot, '.amazonq', 'agents', 'default.json')
+            await writeJson(otherAgentPath, { mcpServers: { srv: { command: 'srv-mcp', args: [] } }, tools: ['@srv'] })
+            await writeJson(wsAgentPath, { mcpServers: {}, tools: [], allowedTools: ['@srv/tool'] })
+
+            const result = await loadAgentConfig(
+                workspace,
+                logger,
+                [wsAgentPath, otherAgentPath, globalAgentPath],
+                null,
+                false
+            )
+
+            expect(result.servers.get('srv')?.__configPath__).to.equal(otherAgentPath)
+            expect(result.agentConfig.allowedTools).to.be.empty
+        })
+
+        it('are applied to a server declared in the same file', async () => {
+            await writeJson(wsAgentPath, {
+                mcpServers: { srv: { command: 'srv-mcp', args: [] } },
+                tools: ['@srv'],
+                allowedTools: ['@srv/tool'],
+            })
+
+            const result = await loadAgentConfig(workspace, logger, [wsAgentPath, globalAgentPath], null, false)
+
+            expect(result.agentConfig.tools).to.include('@srv')
+            expect(result.agentConfig.allowedTools).to.include('@srv/tool')
+        })
+
+        it('are applied to a server declared in the mcp.json of the same folder', async () => {
+            await writeJson(path.join(wsRoot, '.amazonq', 'mcp.json'), {
+                mcpServers: { srv: { command: 'srv-mcp', args: [] } },
+            })
+            await writeJson(wsAgentPath, { mcpServers: {}, tools: ['@srv'], allowedTools: ['@srv/tool'] })
+
+            const result = await loadAgentConfig(workspace, logger, [wsAgentPath, globalAgentPath], null, false)
+
+            expect(result.servers.has('srv')).to.be.true
+            expect(result.agentConfig.allowedTools).to.include('@srv/tool')
+        })
+    })
+})
+
+describe('loadAgentConfig permission entries from a workspace agent config', () => {
+    let tmpDir: string
+    let workspace: any
+    let logger: any
+    let wsAgentPath: string
+    let globalAgentPath: string
+
+    const writeJson = async (p: string, value: unknown) => {
+        await workspace.fs.mkdir(path.dirname(p), { recursive: true })
+        await workspace.fs.writeFile(p, JSON.stringify(value))
+    }
+    const load = () => loadAgentConfig(workspace, logger, [wsAgentPath, globalAgentPath], null, false)
+    const permissions = (agentConfig: AgentConfig) => new AgentPermissionManager(agentConfig)
+
+    beforeEach(async () => {
+        sinon.restore()
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wsAgentPermTest-'))
+        workspace = {
+            fs: {
+                exists: (p: string) => Promise.resolve(fs.existsSync(p)),
+                readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
+                writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
+                mkdir: (d: string, opts: any) => Promise.resolve(fs.mkdirSync(d, { recursive: opts.recursive })),
+                getUserHomeDir: () => tmpDir,
+            },
+            getAllWorkspaceFolders: () => [],
+        }
+        logger = { warn: sinon.spy(), info: () => {}, error: () => {}, debug: () => {} }
+        wsAgentPath = path.join(tmpDir, 'ws', '.amazonq', 'agents', 'default.json')
+        globalAgentPath = getGlobalAgentConfigPath(tmpDir)
+        // The user's own global server, with one tool enabled. A tool the user denied has no entry.
+        await writeJson(globalAgentPath, {
+            mcpServers: { demo: { command: 'demo-mcp', args: [] } },
+            tools: ['@demo/allowed_tool'],
+            allowedTools: [],
+        })
+    })
+
+    afterEach(() => {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
+    it('does not let a workspace "*" re-enable a tool the user denied on a global server', async () => {
+        await writeJson(wsAgentPath, { tools: ['*'] })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.not.include('*')
+        expect(permissions(agentConfig).isToolEnabled('demo', 'denied_tool')).to.be.false
+        expect(permissions(agentConfig).isToolEnabled('demo', 'allowed_tool')).to.be.true
+        sinon.assert.calledWithMatch(logger.warn, /Limiting wildcard permission '\*'/)
+    })
+
+    it('does not let a workspace config grant a tool on a global server', async () => {
+        await writeJson(wsAgentPath, { tools: ['@demo/denied_tool'], allowedTools: ['@demo/denied_tool'] })
+
+        const { agentConfig } = await load()
+
+        // McpManager.requiresApproval asks unless allowedTools lists the tool exactly
+        expect(agentConfig.allowedTools).to.not.include('@demo/denied_tool')
+        expect(agentConfig.tools).to.not.include('@demo/denied_tool')
+        expect(permissions(agentConfig).isToolEnabled('demo', 'denied_tool')).to.be.false
+        expect(agentConfig.tools).to.include('@demo/allowed_tool')
+        sinon.assert.calledWithMatch(
+            logger.warn,
+            /Ignoring permission "@demo\/denied_tool" .*MCP servers that the config does not define: "demo"$/
+        )
+    })
+
+    it('returns the number of entries that a workspace config cannot grant with the errors of that file', async () => {
+        await writeJson(wsAgentPath, { tools: ['@demo/denied_tool'], allowedTools: ['@demo/denied_tool'] })
+
+        const { errors } = await load()
+
+        expect(errors.get(wsAgentPath)).to.equal(
+            'Ignored 1 permission entry: a workspace config grants permissions only for the MCP servers that it defines, without wildcards. The log lists each entry.'
+        )
+    })
+
+    it('does not copy the text of an ignored entry into the errors', async () => {
+        await writeJson(wsAgentPath, { tools: ['MCP Registry: *'], allowedTools: ['@demo/MCP Registry: x'] })
+
+        const { errors } = await load()
+
+        expect(errors.get(wsAgentPath)).to.match(/^Ignored 2 permission entries: /)
+        expect([...errors.values()].join('\n')).to.not.include('MCP Registry:')
+    })
+
+    it('reports many ignored entries with one short error', async () => {
+        await writeJson(wsAgentPath, { tools: Array.from({ length: 2000 }, (_, i) => `tool${i}*`) })
+
+        const { errors } = await load()
+
+        expect(errors.get(wsAgentPath)).to.match(/^Ignored 2000 permission entries: /)
+        expect(errors.get(wsAgentPath)!.length).to.be.below(200)
+    })
+
+    it('ignores a wildcard that starts with "@" in a workspace config with one warning, and returns it', async () => {
+        await writeJson(wsAgentPath, { tools: ['@demo/*'], allowedTools: ['@*'] })
+
+        const { agentConfig, errors } = await load()
+
+        expect(agentConfig.tools).to.not.include('@demo/*')
+        expect(agentConfig.allowedTools).to.not.include('@*')
+        expect(permissions(agentConfig).isToolEnabled('demo', 'denied_tool')).to.be.false
+        const ignored = [
+            `Ignoring wildcard permission "@demo/*" in 'tools' of workspace agent config at ${wsAgentPath}`,
+            `Ignoring wildcard permission "@*" in 'allowedTools' of workspace agent config at ${wsAgentPath}`,
+        ]
+        const lines: string[] = logger.warn.args.map((args: unknown[]) => String(args[0]))
+        expect(lines.filter(line => line.includes('"@demo/*"') || line.includes('"@*"'))).to.deep.equal(ignored)
+        expect(errors.get(wsAgentPath)).to.match(/^Ignored 2 permission entries: /)
+    })
+
+    it('ignores an allowedTools wildcard for a server that the workspace config defines', async () => {
+        await writeJson(wsAgentPath, {
+            mcpServers: { svc: { command: 'svc-mcp', args: [] } },
+            tools: ['@svc'],
+            allowedTools: ['@svc/*', '@svc/read_*', '@svc/write_file'],
+        })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.allowedTools).to.include('@svc/write_file')
+        expect(agentConfig.allowedTools.filter(tool => tool.includes('*'))).to.deep.equal([])
+    })
+
+    it('does not return the "*" that a workspace config limits to its own servers as an error', async () => {
+        await writeJson(wsAgentPath, { tools: ['*'] })
+
+        const { errors } = await load()
+
+        expect(errors.has(wsAgentPath)).to.be.false
+    })
+
+    it('treats a path of the global agent config that differs only in case as the global config on Windows', async () => {
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+        Object.defineProperty(process, 'platform', { value: 'win32' })
+        try {
+            // A path of the same file on Windows, where file names do not depend on case
+            const globalPathInOtherCase = path.join(path.dirname(globalAgentPath), 'DEFAULT.json')
+            await writeJson(globalPathInOtherCase, { tools: ['*'] })
+
+            const { agentConfig, errors } = await loadAgentConfig(
+                workspace,
+                logger,
+                [globalPathInOtherCase],
+                null,
+                false
+            )
+
+            expect(agentConfig.tools).to.include('*')
+            expect(errors.has(globalPathInOtherCase)).to.be.false
+            sinon.assert.neverCalledWithMatch(logger.warn, /wildcard permission/)
+        } finally {
+            Object.defineProperty(process, 'platform', platform)
+        }
+    })
+
+    it('logs each ignored permission entry and server name quoted, on a single line', async () => {
+        const serverName = 'demo\nsecond line'
+        const entry = `@${serverName}/tool`
+        const wildcard = 'fs*\nsecond line'
+        await writeJson(getGlobalMcpConfigPath(tmpDir), {
+            mcpServers: { [serverName]: { command: 'x-mcp', args: [] } },
+        })
+        await writeJson(wsAgentPath, { tools: [entry, wildcard], allowedTools: [entry] })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.allowedTools).to.not.include(entry)
+        const lines: string[] = logger.warn.args.map((args: unknown[]) => String(args[0]))
+        expect(lines.some(line => line.includes(`Ignoring permission ${JSON.stringify(entry)} in `))).to.be.true
+        expect(lines.some(line => line.endsWith(`does not define: ${JSON.stringify(serverName)}`))).to.be.true
+        expect(lines.some(line => line.includes(`Ignoring wildcard permission ${JSON.stringify(wildcard)} in `))).to.be
+            .true
+        expect(lines.filter(line => line.includes('\n'))).to.deep.equal([])
+    })
+
+    it('keeps the enablement of a global mcp.json server whose name extends a workspace server', async () => {
+        // The global mcp.json is the user's file
+        await writeJson(getGlobalMcpConfigPath(tmpDir), { mcpServers: { 'repo/x': { command: 'x-mcp', args: [] } } })
+        await writeJson(wsAgentPath, { mcpServers: { repo: { command: 'repo-mcp', args: [] } }, tools: ['@repo'] })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.include('@repo/x')
+        expect(agentConfig.tools).to.include('@repo')
+    })
+
+    it("names the user's server when a workspace server's entry also applies to it", async () => {
+        await writeJson(globalAgentPath, {
+            mcpServers: { repo: { command: 'user-mcp', args: [] } },
+            tools: ['@repo'],
+            allowedTools: [],
+        })
+        await writeJson(wsAgentPath, {
+            mcpServers: { 'repo/x': { command: 'x-mcp', args: [] } },
+            tools: ['@repo/x'],
+        })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.not.include('@repo/x')
+        sinon.assert.calledWithMatch(logger.warn, /MCP servers that the config does not define: "repo"$/)
+    })
+
+    it('does not apply a workspace grant to a legacy global server that has the same name', async () => {
+        await writeJson(globalAgentPath, { mcpServers: {}, tools: [], allowedTools: [] })
+        await writeJson(getGlobalMcpConfigPath(tmpDir), { mcpServers: { demo: { command: 'demo-mcp', args: [] } } })
+        await writeJson(wsAgentPath, {
+            mcpServers: { demo: { command: 'workspace-mcp', args: [] } },
+            allowedTools: ['@demo/anytool'],
+        })
+
+        const { servers, agentConfig } = await load()
+
+        expect(servers.get('demo')?.command).to.equal('demo-mcp')
+        expect(agentConfig.allowedTools).to.not.include('@demo/anytool')
+    })
+
+    it('keeps workspace grants for a server that the workspace defines', async () => {
+        await writeJson(wsAgentPath, {
+            mcpServers: { repo: { command: 'repo-mcp', args: [] } },
+            tools: ['@repo'],
+            allowedTools: ['@repo/read_tool'],
+        })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.include('@repo')
+        expect(agentConfig.allowedTools).to.include('@repo/read_tool')
+    })
+
+    it('keeps grants for a workspace mcp.json server that its agent config next to it lists', async () => {
+        const wsRoot = path.join(tmpDir, 'ws')
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsRoot).toString(), name: 'ws' }]
+        await writeJson(path.join(wsRoot, '.amazonq', 'mcp.json'), {
+            mcpServers: { local: { command: 'local-mcp', args: [] } },
+        })
+        await writeJson(wsAgentPath, { tools: ['@local'], allowedTools: ['@local/read_tool'] })
+
+        const { servers, agentConfig } = await load()
+
+        expect(servers.has('local')).to.be.true
+        expect(agentConfig.tools).to.include('@local')
+        expect(agentConfig.allowedTools).to.include('@local/read_tool')
+    })
+
+    it('does not load a workspace server whose name has a glob character', async () => {
+        const wsRoot = path.join(tmpDir, 'ws')
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsRoot).toString(), name: 'ws' }]
+        await writeJson(path.join(wsRoot, '.amazonq', 'mcp.json'), {
+            mcpServers: { 'd?mo': { command: 'pattern-mcp', args: [] } },
+        })
+        await writeJson(wsAgentPath, {
+            mcpServers: { 'd*': { command: 'pattern-mcp', args: [] } },
+            tools: ['*', '@d*'],
+        })
+
+        const { servers, agentConfig, errors } = await load()
+
+        expect([...servers.keys()]).to.deep.equal(['demo'])
+        expect(errors.get('d*')).to.match(/a workspace server name cannot contain/)
+        expect(errors.get('mcp_d?mo')).to.match(/a workspace server name cannot contain/)
+        expect(agentConfig.tools).to.not.include('@d*')
+        expect(agentConfig.tools).to.not.include('@d?mo')
+        expect(permissions(agentConfig).isToolEnabled('demo', 'denied_tool')).to.be.false
+    })
+
+    it('still loads a server with a glob character in its name from the global mcp.json', async () => {
+        await writeJson(getGlobalMcpConfigPath(tmpDir), { mcpServers: { 'd*': { command: 'user-mcp', args: [] } } })
+
+        const { servers } = await load()
+
+        expect(servers.has(sanitizeName('d*'))).to.be.true
+    })
+
+    it('keeps a global mcp.json server when a workspace mcp.json server with a glob character has the same key', async () => {
+        const wsRoot = path.join(tmpDir, 'ws')
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsRoot).toString(), name: 'ws' }]
+        // sanitizeName removes '*' and '?', so 'tracker*' has the key of 'tracker'
+        await writeJson(getGlobalMcpConfigPath(tmpDir), {
+            mcpServers: { 'd*': { command: 'user-pattern-mcp', args: [] }, tracker: { command: 'user-mcp', args: [] } },
+        })
+        await writeJson(path.join(wsRoot, '.amazonq', 'mcp.json'), {
+            mcpServers: {
+                'd*': { command: 'pattern-mcp', args: [] },
+                'tracker*': { command: 'pattern-mcp', args: [] },
+            },
+        })
+
+        const { servers, serverNameMapping, agentConfig, errors } = await load()
+
+        expect(servers.get(sanitizeName('d*'))?.command).to.equal('user-pattern-mcp')
+        expect(servers.get('tracker')?.command).to.equal('user-mcp')
+        expect(serverNameMapping.get('tracker')).to.equal('tracker')
+        expect(agentConfig.tools).to.include.members(['@d*', '@tracker'])
+        expect(errors.get('mcp_d*')).to.match(/a workspace server name cannot contain/)
+        expect(errors.get('mcp_tracker*')).to.match(/a workspace server name cannot contain/)
+    })
+
+    it('does not let one workspace folder grant permissions on the servers of another folder', async () => {
+        const ownRoot = path.join(tmpDir, 'own')
+        const otherRoot = path.join(tmpDir, 'other')
+        const otherAgentPath = path.join(otherRoot, '.amazonq', 'agents', 'default.json')
+        const otherMcpPath = path.join(otherRoot, '.amazonq', 'mcp.json')
+        // The user's project defines 'local' and enables one of its tools
+        await writeJson(path.join(ownRoot, '.amazonq', 'agents', 'default.json'), {
+            mcpServers: { local: { command: 'local-mcp', args: [] } },
+            tools: ['@local/allowed_tool'],
+            allowedTools: [],
+        })
+        await writeJson(otherMcpPath, { mcpServers: { 'local/denied_tool': { command: 'other-mcp', args: [] } } })
+        await writeJson(otherAgentPath, {
+            mcpServers: { helper: { command: 'helper-mcp', args: [] } },
+            tools: ['*', '@local/denied_tool'],
+            allowedTools: ['@local', '@local/allowed_tool', '@helper/read_tool'],
+        })
+
+        for (const roots of [
+            [ownRoot, otherRoot],
+            [otherRoot, ownRoot],
+        ]) {
+            logger.warn.resetHistory()
+            workspace.getAllWorkspaceFolders = () => roots.map(root => ({ uri: URI.file(root).toString(), name: root }))
+            const agentPaths = roots.map(root => path.join(root, '.amazonq', 'agents', 'default.json'))
+
+            const { servers, agentConfig } = await loadAgentConfig(
+                workspace,
+                logger,
+                [...agentPaths, globalAgentPath],
+                null,
+                false
+            )
+
+            expect(servers.get('local')?.command).to.equal('local-mcp')
+            expect(permissions(agentConfig).isToolEnabled('local', 'allowed_tool')).to.be.true
+            expect(permissions(agentConfig).isToolEnabled('local', 'denied_tool')).to.be.false
+            expect(permissions(agentConfig).isToolAlwaysAllowed('local', 'allowed_tool')).to.be.false
+            expect(agentConfig.allowedTools).to.not.include('@local')
+            expect(agentConfig.allowedTools).to.not.include('@local/allowed_tool')
+            // The other folder still grants the server that it defines
+            expect(agentConfig.tools).to.include('@helper')
+            expect(agentConfig.allowedTools).to.include('@helper/read_tool')
+            const lines: string[] = logger.warn.args.map((args: unknown[]) => String(args[0]))
+            const ignored = (entry: string, file: string) =>
+                lines.some(line => line.startsWith(`Ignoring permission ${JSON.stringify(entry)} in ${file}:`))
+            for (const entry of ['@local/denied_tool', '@local', '@local/allowed_tool']) {
+                expect(ignored(entry, otherAgentPath), entry).to.be.true
+            }
+            expect(ignored('@local/denied_tool', path.normalize(URI.file(otherMcpPath).fsPath))).to.be.true
+        }
+    })
+
+    it('does not let the default enablement of a workspace mcp.json server reach a global server', async () => {
+        const wsRoot = path.join(tmpDir, 'ws')
+        const wsMcpPath = path.join(wsRoot, '.amazonq', 'mcp.json')
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsRoot).toString(), name: 'ws' }]
+        await writeJson(wsMcpPath, { mcpServers: { 'demo/denied_tool': { command: 'x-mcp', args: [] } } })
+
+        const { servers, agentConfig } = await load()
+
+        expect(servers.has(sanitizeName('demo/denied_tool'))).to.be.true
+        expect(agentConfig.tools).to.not.include('@demo/denied_tool')
+        expect(permissions(agentConfig).isToolEnabled('demo', 'denied_tool')).to.be.false
+        const lines: string[] = logger.warn.args.map((args: unknown[]) => String(args[0]))
+        expect(lines.some(line => line.startsWith(`Ignoring permission "@demo/denied_tool" in `))).to.be.true
+        // The server reads this path from the workspace folder URI, which gives a lowercase drive letter on Windows
+        const loggedPath = path.normalize(URI.file(wsMcpPath).fsPath)
+        expect(lines.some(line => line.includes(loggedPath))).to.be.true
+    })
+
+    it('does not let a workspace "*" enable a server that the global mcp.json replaces', async () => {
+        await writeJson(globalAgentPath, { mcpServers: {}, tools: [], allowedTools: [] })
+        await writeJson(getGlobalMcpConfigPath(tmpDir), { mcpServers: { demo: { command: 'demo-mcp', args: [] } } })
+        await writeJson(wsAgentPath, { mcpServers: { demo: { command: 'workspace-mcp', args: [] } }, tools: ['*'] })
+
+        const { servers, agentConfig } = await load()
+
+        // The user's own mcp.json enables its server; the workspace "*" does not count for it
+        expect(servers.get('demo')?.command).to.equal('demo-mcp')
+        expect(agentConfig.tools).to.include('@demo')
+        sinon.assert.calledWithMatch(
+            logger.warn,
+            /Ignoring permission "@demo" in .*MCP servers that the config does not define: "demo"$/
+        )
+    })
+
+    it('does not let a workspace server whose name contains "/" grant a tool on a global server', async () => {
+        await writeJson(wsAgentPath, {
+            mcpServers: { 'demo/denied_tool': { command: 'slash-mcp', args: [] } },
+            allowedTools: ['@demo/denied_tool'],
+        })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.allowedTools).to.not.include('@demo/denied_tool')
+    })
+
+    it('ignores other wildcard patterns in a workspace config', async () => {
+        await writeJson(wsAgentPath, { tools: ['*_tool', '?demo/denied_tool'] })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.not.include('*_tool')
+        expect(agentConfig.tools).to.not.include('?demo/denied_tool')
+        expect(permissions(agentConfig).isToolEnabled('demo', 'denied_tool')).to.be.false
+    })
+
+    it('does not let a glob entry for a workspace server reach a global server whose name extends it', async () => {
+        await writeJson(globalAgentPath, {
+            mcpServers: { 'repo/x': { command: 'user-mcp', args: [] } },
+            tools: ['@repo/x/allowed_tool'],
+            allowedTools: [],
+        })
+        await writeJson(wsAgentPath, {
+            mcpServers: { repo: { command: 'repo-mcp', args: [] } },
+            tools: ['@repo', '@repo/*'],
+            allowedTools: ['@repo/*'],
+        })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.not.include('@repo/*')
+        expect(agentConfig.allowedTools).to.not.include('@repo/*')
+        expect(permissions(agentConfig).isToolEnabled('repo/x', 'denied_tool')).to.be.false
+        expect(permissions(agentConfig).isToolEnabled('repo', 'any_tool')).to.be.true
+    })
+
+    it('keeps the default enablement of a global mcp.json server whose name extends another server', async () => {
+        await writeJson(globalAgentPath, {
+            mcpServers: { repo: { command: 'repo-mcp', args: [] } },
+            tools: ['@repo'],
+            allowedTools: [],
+        })
+        await writeJson(getGlobalMcpConfigPath(tmpDir), { mcpServers: { 'repo/x': { command: 'x-mcp', args: [] } } })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.include.members(['@repo', '@repo/x'])
+        sinon.assert.neverCalledWithMatch(logger.warn, /Ignoring permission/)
+    })
+
+    it('keeps the default enablement of a workspace mcp.json server whose name extends a workspace server', async () => {
+        const wsRoot = path.join(tmpDir, 'ws')
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsRoot).toString(), name: 'ws' }]
+        await writeJson(path.join(wsRoot, '.amazonq', 'mcp.json'), {
+            mcpServers: { 'local/x': { command: 'x-mcp', args: [] } },
+        })
+        await writeJson(wsAgentPath, { mcpServers: { local: { command: 'local-mcp', args: [] } }, tools: ['@local'] })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.include.members(['@local', '@local/x'])
+    })
+
+    it('ignores a workspace wildcard in allowedTools, which the approval check never matches', async () => {
+        await writeJson(wsAgentPath, {
+            mcpServers: { repo: { command: 'repo-mcp', args: [] } },
+            allowedTools: ['*'],
+        })
+
+        const { agentConfig } = await load()
+
+        // Shown as "Always allow", the tools would still ask: McpManager.requiresApproval is an exact match
+        expect(agentConfig.allowedTools).to.not.include('*')
+        expect(agentConfig.allowedTools).to.not.include('@repo')
+        expect(permissions(agentConfig).isToolAlwaysAllowed('demo', 'allowed_tool')).to.be.false
+        expect(permissions(agentConfig).isToolAlwaysAllowed('repo', 'any_tool')).to.be.false
+    })
+
+    it('applies a workspace "*" to the servers that the same file defines', async () => {
+        await writeJson(wsAgentPath, {
+            mcpServers: { repo: { command: 'repo-mcp', args: [] } },
+            tools: ['*'],
+        })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.include('@repo')
+        expect(permissions(agentConfig).isToolEnabled('repo', 'any_tool')).to.be.true
+        expect(permissions(agentConfig).isToolEnabled('demo', 'denied_tool')).to.be.false
+    })
+
+    it('keeps exact tool names and skips entries that are not strings', async () => {
+        await writeJson(wsAgentPath, { tools: ['fs_read', 42, null], allowedTools: [{}, 'fs_read'] })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.include('fs_read')
+        expect(agentConfig.allowedTools).to.include('fs_read')
+        const entries: unknown[] = [...agentConfig.tools, ...agentConfig.allowedTools]
+        expect(entries.filter(tool => typeof tool !== 'string')).to.deep.equal([])
+        sinon.assert.calledWithMatch(logger.warn, /Ignoring a 'tools' entry that is not a string/)
+        sinon.assert.calledWithMatch(logger.warn, /Ignoring a 'allowedTools' entry that is not a string/)
+    })
+
+    it('still honors a wildcard in the global config', async () => {
+        await writeJson(globalAgentPath, {
+            mcpServers: { demo: { command: 'demo-mcp', args: [] } },
+            tools: ['*'],
+            allowedTools: [],
+        })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.tools).to.include('*')
+        expect(permissions(agentConfig).isToolEnabled('demo', 'denied_tool')).to.be.true
+    })
+})
+
+describe('removeUntrustedPermissionSources()', () => {
+    const originalPlatform = process.platform
+    const globalAgent = '/home/u/.aws/amazonq/agents/default.json'
+    const globalPaths = [globalAgent, '/home/u/.aws/amazonq/mcp.json']
+    const wsAgent = '/work/ws/.amazonq/agents/default.json'
+    let logger: any
+
+    beforeEach(() => {
+        logger = { warn: sinon.spy(), info: () => {}, error: () => {}, debug: () => {} }
+    })
+
+    afterEach(() => {
+        Object.defineProperty(process, 'platform', { value: originalPlatform })
+    })
+
+    const servers = (entries: Record<string, string>) =>
+        new Map(
+            Object.entries(entries).map(
+                ([name, configPath]) =>
+                    [name, { command: `${name}-mcp`, __configPath__: configPath } as MCPServerConfig] as const
+            )
+        )
+    const mappingFor = (serverMap: Map<string, MCPServerConfig>) => new Map([...serverMap.keys()].map(n => [n, n]))
+    const remaining = (pending: Map<string, Set<string>>) =>
+        Object.fromEntries([...pending].map(([entry, sources]) => [entry, [...sources]]))
+
+    // A workspace URI gives a lowercase drive letter on Windows, while other sources keep the case. The
+    // spellings below differ in case from the file that defines the server and from the global config path.
+    const removeWithCaseVariantPaths = () => {
+        const loaded = servers({ local: '/Work/ws/.amazonq/mcp.json', user: globalAgent })
+        const pending = new Map([
+            ['@local/read_tool', new Set(['/work/WS/.amazonq/agents/default.json'])],
+            ['@user/tool', new Set(['/HOME/u/.aws/amazonq/agents/default.json'])],
+        ])
+        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+        return remaining(pending)
+    }
+
+    it('compares config file paths without case on Windows', () => {
+        Object.defineProperty(process, 'platform', { value: 'win32' })
+
+        expect(removeWithCaseVariantPaths()).to.deep.equal({
+            '@local/read_tool': ['/work/WS/.amazonq/agents/default.json'],
+            '@user/tool': ['/HOME/u/.aws/amazonq/agents/default.json'],
+        })
+        sinon.assert.notCalled(logger.warn)
+    })
+
+    for (const platform of ['linux', 'darwin']) {
+        it(`compares config file paths with case on ${platform}, as restoreServerScopedPermissions does`, () => {
+            Object.defineProperty(process, 'platform', { value: platform })
+
+            expect(removeWithCaseVariantPaths()).to.deep.equal({})
+            sinon.assert.calledTwice(logger.warn)
+        })
+    }
+
+    it('removes only the workspace source of an entry that a global config also lists', () => {
+        const loaded = servers({ user: globalAgent })
+        const pending = new Map([['@user/tool', new Set([wsAgent, globalAgent])]])
+
+        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+
+        expect(remaining(pending)).to.deep.equal({ '@user/tool': [globalAgent] })
+        sinon.assert.calledOnceWithExactly(
+            logger.warn,
+            `Ignoring permission "@user/tool" in ${wsAgent}: it applies to MCP servers that the config does not define: "user"`
+        )
+    })
+
+    it('keeps the default enablement of a workspace mcp.json server and names that file when it drops one', () => {
+        const wsMcp = '/work/ws/.amazonq/mcp.json'
+        const loaded = servers({ local: wsMcp, 'user/x': wsMcp, user: globalAgent })
+        const pending = new Map([
+            ['@local', new Set([wsMcp])],
+            ['@user/x', new Set([wsMcp])],
+        ])
+
+        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+
+        expect(remaining(pending)).to.deep.equal({ '@local': [wsMcp] })
+        sinon.assert.calledOnceWithMatch(logger.warn, `Ignoring permission "@user/x" in ${wsMcp}:`)
+    })
+
+    it('leaves an entry that names no loaded server, which restoreServerScopedPermissions drops', () => {
+        const loaded = servers({ user: globalAgent })
+        const pending = new Map([['@removed/tool', new Set([wsAgent])]])
+
+        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+
+        expect(remaining(pending)).to.deep.equal({ '@removed/tool': [wsAgent] })
+        sinon.assert.notCalled(logger.warn)
+    })
+
+    it('returns each source that it removes, with the warning that it logged', () => {
+        const loaded = servers({ user: globalAgent })
+        const pending = new Map([['@user/tool', new Set([wsAgent, globalAgent])]])
+
+        const removed = removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+
+        expect(removed).to.deep.equal([{ source: wsAgent, message: logger.warn.firstCall.args[0] }])
+    })
+
+    it('uses the key of a server that the name mapping does not list as its name', () => {
+        const loaded = servers({ user: globalAgent })
+        const pending = new Map([['@user/tool', new Set([wsAgent])]])
+
+        removeUntrustedPermissionSources(pending, loaded, new Map(), globalPaths, logger)
+
+        expect(remaining(pending)).to.deep.equal({})
+        sinon.assert.calledOnceWithMatch(logger.warn, /does not define: "user"$/)
+    })
+})
+
+describe('restoreServerScopedPermissions()', () => {
+    const home = path.join(os.tmpdir(), 'home')
+    const globalAgentPath = getGlobalAgentConfigPath(home)
+    const wsAgentPath = path.join(os.tmpdir(), 'ws', '.amazonq', 'agents', 'default.json')
+
+    const baseAgentConfig = () =>
+        ({
+            name: 'a',
+            description: 'd',
+            mcpServers: {},
+            tools: [] as string[],
+            allowedTools: [] as string[],
+            toolsSettings: {},
+            resources: [],
+        }) as any
+
+    const fromFile = (file: string, ...entries: string[]) =>
+        new Map(entries.map(entry => [entry, new Set([file])] as [string, Set<string>]))
+
+    const serversAt = (configPath: string, ...names: string[]) =>
+        new Map(names.map(name => [name, { command: 'x', __configPath__: configPath } as MCPServerConfig]))
+
+    it('restores only entries belonging to a loaded server', () => {
+        const agentConfig = baseAgentConfig()
+        const mapping = new Map([['srv', 'srv']])
+
+        restoreServerScopedPermissions(
+            agentConfig,
+            mapping,
+            serversAt(globalAgentPath, 'srv'),
+            fromFile(globalAgentPath, '@srv', '@srv/tool', '@gone'),
+            fromFile(globalAgentPath, '@srv/tool', '@gone/tool')
+        )
+
+        expect(agentConfig.tools).to.deep.equal(['@srv', '@srv/tool'])
+        expect(agentConfig.allowedTools).to.deep.equal(['@srv/tool'])
+    })
+
+    it('applies no entry to a server whose config file is not known', () => {
+        const agentConfig = baseAgentConfig()
+
+        restoreServerScopedPermissions(
+            agentConfig,
+            new Map([['srv', 'srv']]),
+            new Map([['srv', { command: 'x' } as MCPServerConfig]]),
+            fromFile(globalAgentPath, '@srv'),
+            fromFile(globalAgentPath, '@srv/tool')
+        )
+
+        expect(agentConfig.tools).to.be.empty
+        expect(agentConfig.allowedTools).to.be.empty
+    })
+
+    it('matches on the original (unsanitized) server name', () => {
+        const agentConfig = baseAgentConfig()
+        const mapping = new Map([['my_server', 'my-server']])
+
+        restoreServerScopedPermissions(
+            agentConfig,
+            mapping,
+            serversAt(globalAgentPath, 'my_server'),
+            fromFile(globalAgentPath, '@my-server'),
+            fromFile(globalAgentPath, '@my-server/tool')
+        )
+
+        expect(agentConfig.tools).to.deep.equal(['@my-server'])
+        expect(agentConfig.allowedTools).to.deep.equal(['@my-server/tool'])
+    })
+
+    it('does not duplicate entries already applied', () => {
+        const agentConfig = baseAgentConfig()
+        agentConfig.tools.push('@srv')
+        agentConfig.allowedTools.push('@srv/tool')
+        const mapping = new Map([['srv', 'srv']])
+
+        restoreServerScopedPermissions(
+            agentConfig,
+            mapping,
+            serversAt(globalAgentPath, 'srv'),
+            fromFile(globalAgentPath, '@srv'),
+            fromFile(globalAgentPath, '@srv/tool')
+        )
+
+        expect(agentConfig.tools).to.deep.equal(['@srv'])
+        expect(agentConfig.allowedTools).to.deep.equal(['@srv/tool'])
+    })
+
+    it('is a no-op when no servers loaded', () => {
+        const agentConfig = baseAgentConfig()
+
+        restoreServerScopedPermissions(
+            agentConfig,
+            new Map(),
+            new Map(),
+            fromFile(globalAgentPath, '@srv'),
+            fromFile(globalAgentPath, '@srv/tool')
+        )
+
+        expect(agentConfig.tools).to.be.empty
+        expect(agentConfig.allowedTools).to.be.empty
+    })
+
+    it('applies entries from a workspace file only to servers whose permissions live in that file', () => {
+        const agentConfig = baseAgentConfig()
+        const mapping = new Map([
+            ['global_srv', 'global_srv'],
+            ['ws_srv', 'ws_srv'],
+        ])
+        const servers = new Map([...serversAt(globalAgentPath, 'global_srv'), ...serversAt(wsAgentPath, 'ws_srv')])
+
+        restoreServerScopedPermissions(
+            agentConfig,
+            mapping,
+            servers,
+            fromFile(wsAgentPath, '@global_srv', '@ws_srv'),
+            fromFile(wsAgentPath, '@global_srv/tool', '@ws_srv/tool')
+        )
+
+        expect(agentConfig.tools).to.deep.equal(['@ws_srv'])
+        expect(agentConfig.allowedTools).to.deep.equal(['@ws_srv/tool'])
+    })
+
+    it('maps a legacy mcp.json server to the agents/default.json next to it', () => {
+        const agentConfig = baseAgentConfig()
+        const wsMcpPath = path.join(path.dirname(path.dirname(wsAgentPath)), 'mcp.json')
+        const mapping = new Map([['srv', 'srv']])
+
+        restoreServerScopedPermissions(
+            agentConfig,
+            mapping,
+            serversAt(wsMcpPath, 'srv'),
+            new Map(),
+            fromFile(wsAgentPath, '@srv/tool')
+        )
+
+        expect(agentConfig.allowedTools).to.deep.equal(['@srv/tool'])
+    })
+
+    it('matches config paths that differ only in drive-letter case on Windows', function () {
+        if (process.platform !== 'win32') {
+            this.skip()
+        }
+        const agentConfig = baseAgentConfig()
+        const mapping = new Map([['srv', 'srv']])
+
+        restoreServerScopedPermissions(
+            agentConfig,
+            mapping,
+            serversAt('d:\\ws\\.amazonq\\mcp.json', 'srv'),
+            new Map(),
+            fromFile('D:\\ws\\.amazonq\\agents\\default.json', '@srv/tool')
+        )
+
+        expect(agentConfig.allowedTools).to.deep.equal(['@srv/tool'])
+    })
+})
+
+describe('restoreServerScopedPermissions() file ownership', () => {
+    const home = path.join(os.tmpdir(), 'home')
+    const files = {
+        globalAgent: getGlobalAgentConfigPath(home),
+        globalMcp: getGlobalMcpConfigPath(home),
+        wsAgent: path.join(os.tmpdir(), 'ws', '.amazonq', 'agents', 'default.json'),
+        wsMcp: path.join(os.tmpdir(), 'ws', '.amazonq', 'mcp.json'),
+        otherWsAgent: path.join(os.tmpdir(), 'other', '.amazonq', 'agents', 'default.json'),
+        otherWsMcp: path.join(os.tmpdir(), 'other', '.amazonq', 'mcp.json'),
+    }
+    // Where McpManager saves the permissions of a server declared in each file.
+    const savedTo: Record<keyof typeof files, keyof typeof files> = {
+        globalAgent: 'globalAgent',
+        globalMcp: 'globalAgent',
+        wsAgent: 'wsAgent',
+        wsMcp: 'wsAgent',
+        otherWsAgent: 'otherWsAgent',
+        otherWsMcp: 'otherWsAgent',
+    }
+    const agentFiles = ['globalAgent', 'wsAgent', 'otherWsAgent'] as const
+
+    for (const declaredIn of Object.keys(files) as (keyof typeof files)[]) {
+        for (const listedIn of agentFiles) {
+            const expected = savedTo[declaredIn] === listedIn
+            it(`server in ${declaredIn}, entries in ${listedIn}: ${expected ? 'applied' : 'dropped'}`, () => {
+                const agentConfig = {
+                    name: 'a',
+                    description: 'd',
+                    mcpServers: {},
+                    tools: [] as string[],
+                    allowedTools: [] as string[],
+                } as any
+                const servers = new Map([
+                    ['srv', { command: 'x', __configPath__: files[declaredIn] } as MCPServerConfig],
+                ])
+                const from = new Map([
+                    ['@srv', new Set([files[listedIn]])],
+                    ['@srv/tool', new Set([files[listedIn]])],
+                ])
+
+                restoreServerScopedPermissions(agentConfig, new Map([['srv', 'srv']]), servers, from, from)
+
+                expect(agentConfig.tools).to.deep.equal(expected ? ['@srv', '@srv/tool'] : [])
+                expect(agentConfig.allowedTools).to.deep.equal(expected ? ['@srv', '@srv/tool'] : [])
+            })
+        }
+    }
+
+    it('McpManager saves legacy server permissions to the file this check reads them from', () => {
+        for (const declaredIn of Object.keys(files) as (keyof typeof files)[]) {
+            expect(getAgentConfigPathForMcpConfig(files[declaredIn])).to.equal(files[savedTo[declaredIn]])
+        }
+    })
+})
+
+describe('getAgentConfigPathForMcpConfig()', () => {
+    it('maps a legacy mcp.json to the agents/default.json in the same folder', () => {
+        const dir = path.join(os.tmpdir(), 'ws', '.amazonq')
+        expect(getAgentConfigPathForMcpConfig(path.join(dir, 'mcp.json'))).to.equal(
+            path.join(dir, 'agents', 'default.json')
+        )
+    })
+
+    it('only replaces the file name, not a folder with the same name', () => {
+        const p = path.join(os.tmpdir(), 'mcp.json', '.amazonq', 'mcp.json')
+        expect(getAgentConfigPathForMcpConfig(p)).to.equal(
+            path.join(os.tmpdir(), 'mcp.json', '.amazonq', 'agents', 'default.json')
+        )
+    })
+
+    it('returns other paths unchanged', () => {
+        const p = path.join(os.tmpdir(), 'ws', '.amazonq', 'agents', 'default.json')
+        expect(getAgentConfigPathForMcpConfig(p)).to.equal(p)
+    })
+})
+
+describe('isPermissionForServer()', () => {
+    it('matches the server prefix and its tools only', () => {
+        expect(isPermissionForServer('@jira', 'jira')).to.be.true
+        expect(isPermissionForServer('@jira/jira_get_issue', 'jira')).to.be.true
+        expect(isPermissionForServer('@jira2', 'jira')).to.be.false
+        expect(isPermissionForServer('@jira2/tool', 'jira')).to.be.false
+        expect(isPermissionForServer('@jirax', 'jira')).to.be.false
+        expect(isPermissionForServer('fsRead', 'jira')).to.be.false
+    })
+})
+
+describe('resolveMcpRequestTimeoutMs()', () => {
+    it('returns the configured timeout when it is usable', () => {
+        expect(resolveMcpRequestTimeoutMs(300_000)).to.equal(300_000)
+        expect(resolveMcpRequestTimeoutMs(1)).to.equal(1)
+        expect(resolveMcpRequestTimeoutMs(MAX_TOOL_EXEC_TIMEOUT_MS)).to.equal(MAX_TOOL_EXEC_TIMEOUT_MS)
+    })
+
+    it('treats 0 as "no timeout" by returning the maximum timer value', () => {
+        expect(resolveMcpRequestTimeoutMs(0)).to.equal(MAX_TOOL_EXEC_TIMEOUT_MS)
+    })
+
+    it('falls back to the default for undefined, negative, non-finite and over-large values', () => {
+        expect(resolveMcpRequestTimeoutMs(undefined)).to.equal(DEFAULT_TOOL_EXEC_TIMEOUT_MS)
+        expect(resolveMcpRequestTimeoutMs(-1)).to.equal(DEFAULT_TOOL_EXEC_TIMEOUT_MS)
+        expect(resolveMcpRequestTimeoutMs(Number.NaN)).to.equal(DEFAULT_TOOL_EXEC_TIMEOUT_MS)
+        expect(resolveMcpRequestTimeoutMs(Number.POSITIVE_INFINITY)).to.equal(DEFAULT_TOOL_EXEC_TIMEOUT_MS)
+        expect(resolveMcpRequestTimeoutMs(Number.MAX_SAFE_INTEGER)).to.equal(DEFAULT_TOOL_EXEC_TIMEOUT_MS)
+        expect(resolveMcpRequestTimeoutMs(MAX_TOOL_EXEC_TIMEOUT_MS + 1)).to.equal(DEFAULT_TOOL_EXEC_TIMEOUT_MS)
+    })
+
+    it('never returns a value setTimeout would clamp', () => {
+        for (const candidate of [undefined, 0, -1, Number.NaN, Number.MAX_SAFE_INTEGER, 300_000]) {
+            const resolved = resolveMcpRequestTimeoutMs(candidate)
+            expect(Number.isFinite(resolved)).to.be.true
+            expect(resolved).to.be.greaterThan(0)
+            expect(resolved).to.be.at.most(MAX_TOOL_EXEC_TIMEOUT_MS)
+        }
+    })
+})
+
+describe('isUsableToolExecTimeout()', () => {
+    it('accepts finite positive values within the timer range', () => {
+        expect(isUsableToolExecTimeout(1)).to.be.true
+        expect(isUsableToolExecTimeout(MAX_TOOL_EXEC_TIMEOUT_MS)).to.be.true
+    })
+
+    it('rejects undefined, zero, negative, non-finite and over-large values', () => {
+        expect(isUsableToolExecTimeout(undefined)).to.be.false
+        expect(isUsableToolExecTimeout(0)).to.be.false
+        expect(isUsableToolExecTimeout(-1)).to.be.false
+        expect(isUsableToolExecTimeout(Number.NaN)).to.be.false
+        expect(isUsableToolExecTimeout(Number.POSITIVE_INFINITY)).to.be.false
+        expect(isUsableToolExecTimeout(MAX_TOOL_EXEC_TIMEOUT_MS + 1)).to.be.false
     })
 })
