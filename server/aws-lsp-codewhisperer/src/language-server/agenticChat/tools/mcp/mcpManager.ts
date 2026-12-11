@@ -23,7 +23,6 @@ import {
     AgentConfig,
     AgentResourceSource,
     isMCPServerConfig,
-    isRegistryServerConfig,
 } from './mcpTypes'
 import {
     isEmptyEnv,
@@ -64,6 +63,7 @@ import {
     fingerprintServerConfig,
     effectiveEnv,
     effectiveHeaders,
+    showHiddenCharacters,
 } from './mcpConsentStore'
 import { sanitizeInput } from '../../../../shared/utils'
 import { ProfileStatusMonitor } from './profileStatusMonitor'
@@ -71,6 +71,7 @@ import { OAuthClient } from './mcpOauthClient'
 import { AgentPermissionManager } from './agentPermissionManager'
 import { McpRegistryService } from './mcpRegistryService'
 import { McpRegistryData } from './mcpTypes'
+import { MCP_REGISTRY_CONSTANTS } from './mcpRegistryConstants'
 import {
     WorkspaceTrustState,
     isFolderApproved,
@@ -98,26 +99,116 @@ const MCP_CONSENT_TRUNCATION_CUE = ' { ... }'
 const BUILT_IN_SERVER_NAME = 'builtIn'
 /** The server name that the MCP permissions UI uses for the built-in tools */
 const BUILT_IN_TOOLS_UI_SERVER_NAME = 'Built-in'
-/** Characters that the consent prompt shows as escape sequences: controls, line separators and invisible characters */
-const MCP_CONSENT_ESCAPED_CHARACTERS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu
 
-function formatConsentPreview(value: string): string {
-    return value.length > MCP_CONSENT_PREVIEW_MAX_LENGTH
-        ? `${value.slice(0, MCP_CONSENT_PREVIEW_MAX_LENGTH)}${MCP_CONSENT_TRUNCATION_CUE}`
-        : value
+// A registry consent prompt has no "View full configuration" action, so it shows its values in full (truncate
+// false). A workspace prompt can be truncated because it offers that action.
+function formatConsentPreview(value: string, truncate: boolean = true): string {
+    const truncated = truncate && value.length > MCP_CONSENT_PREVIEW_MAX_LENGTH
+    // A line break or a bidirectional override in a value must not change how the rest of the prompt reads
+    const shown = showHiddenCharacters(truncated ? value.slice(0, MCP_CONSENT_PREVIEW_MAX_LENGTH) : value)
+    return truncated ? `${shown}${MCP_CONSENT_TRUNCATION_CUE}` : shown
 }
 
-/** A value from a config file with the characters in MCP_CONSENT_ESCAPED_CHARACTERS shown as escape sequences */
-function escapeForConsentPreview(value: string): string {
-    return value.replace(MCP_CONSENT_ESCAPED_CHARACTERS, char => {
-        const code = char.codePointAt(0)!
-        return code > 0xffff ? `\\u{${code.toString(16)}}` : `\\u${code.toString(16).padStart(4, '0')}`
+/**
+ * The environment variables that redirect where an npx or uvx server fetches its package, matched
+ * case-insensitively. Their values are URLs, so the prompt shows them without any user name or password; every
+ * other variable shows its name only, because a value can hold a token.
+ */
+const PACKAGE_INDEX_ENV_VARS = new Set(
+    [
+        MCP_REGISTRY_CONSTANTS.NPM.ENV_VAR,
+        MCP_REGISTRY_CONSTANTS.PYPI.ENV_VAR,
+        'UV_INDEX_URL',
+        'UV_EXTRA_INDEX_URL',
+        'PIP_INDEX_URL',
+        'PIP_EXTRA_INDEX_URL',
+    ].map(name => name.toLowerCase())
+)
+
+// How long a background registry sync waits for an answer to a version-change prompt before it keeps the approved
+// configuration and moves on, so an unanswered prompt cannot stall the rest of the sync.
+const REGISTRY_SYNC_CONSENT_TIMEOUT_MS = 60000
+
+/**
+ * The user name and password of a URL in a text, with the scheme of the URL in group 1 and the credentials in
+ * group 2. The scheme has at most 64 characters. A URL with a backslash before its '@' is left as it is.
+ */
+const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]{0,63}:\/\/)([^\s/\\?#]*)@/gi
+
+/**
+ * The characters that make hidden text indistinguishable from shell syntax. A user name or password holding
+ * one of these could be a command substitution, a variable expansion, a quoted word or a second command, so
+ * replacing it with a marker would show a command that differs from the command that runs. Anything else is
+ * reported as a plain credential and hidden: a password may legitimately contain '!', '+', '=' or '@', and
+ * refusing those would leave an ordinary configuration with no way to be approved.
+ */
+const SHELL_SIGNIFICANT_CREDENTIAL = /[$`(){};|&<>'"\\\s]/
+
+/** Stands in for the hidden user name and password, so the preview says that a credential was there */
+const CREDENTIALS_MARKER = '***'
+
+/**
+ * Whether the hidden text can only be a user name and password, so the prompt can offer to allow it. Both the
+ * text as written and its percent-decoded form are checked, because a consumer such as pip or npm decodes the
+ * credential before it uses it, and '%24%28id%29' must not pass as a plain credential.
+ */
+function isPlainCredential(credentials: string): boolean {
+    if (SHELL_SIGNIFICANT_CREDENTIAL.test(credentials)) {
+        return false
+    }
+    try {
+        return !SHELL_SIGNIFICANT_CREDENTIAL.test(decodeURIComponent(credentials))
+    } catch {
+        // A malformed percent escape cannot be resolved, so the text is not provably a credential
+        return false
+    }
+}
+
+/** A consent preview text, and whether it hides text that may not be a credential */
+interface ConsentPreview {
+    text: string
+    ambiguous: boolean
+}
+
+/** Every URL in a text with its user name and password replaced by {@link CREDENTIALS_MARKER} */
+function hideUrlCredentials(text: string): ConsentPreview {
+    let ambiguous = false
+    const hidden = text.replace(URL_CREDENTIALS, (match, scheme: string, credentials: string) => {
+        // 'scheme://@host' carries no credential, so it hides nothing and stays as it is
+        if (credentials.length === 0) {
+            return match
+        }
+        if (!isPlainCredential(credentials)) {
+            ambiguous = true
+        }
+        return `${scheme}${CREDENTIALS_MARKER}@`
     })
+    return { text: hidden, ambiguous }
 }
 
-/** A value from a config file in quotes, with the characters in MCP_CONSENT_ESCAPED_CHARACTERS escaped */
+/** A URL with its user name and password replaced by a marker, or a placeholder when the text is not a URL */
+function urlWithoutCredentials(text: string): ConsentPreview {
+    let url: URL
+    try {
+        url = new URL(text)
+    } catch {
+        return { text: '(not a URL)', ambiguous: false }
+    }
+    // Both halves are read before either is cleared, and in their escaped form, so isPlainCredential sees the
+    // percent escapes that the URL parser preserved
+    const credentials = url.password ? `${url.username}:${url.password}` : url.username
+    if (credentials.length === 0) {
+        return { text: url.toString(), ambiguous: false }
+    }
+    const ambiguous = !isPlainCredential(credentials)
+    url.password = ''
+    url.username = CREDENTIALS_MARKER
+    return { text: url.toString(), ambiguous }
+}
+
+/** A value from a config file in quotes, with the characters that showHiddenCharacters escapes escaped */
 function quoteForConsentPreview(value: string): string {
-    return escapeForConsentPreview(JSON.stringify(value))
+    return showHiddenCharacters(JSON.stringify(value))
 }
 
 /**
@@ -815,6 +906,232 @@ export class McpManager {
         })
     }
 
+    /**
+     * Whether a server needs the consent of the user before it starts, and which prompt it gets. Returns undefined
+     * when no consent is needed.
+     *
+     * Workspace-scoped configs live in a folder the user opened and may contain configuration that the user did not
+     * write. Global configs (~/.aws/amazonq/...) are user-authored and trusted implicitly.
+     *
+     * A registry server runs what the MCP registry lists. The install preview records the approval of the
+     * configuration that it showed (recordRegistryServerApproval). Any other configuration of a registry server
+     * needs approval before the server starts: after a version change in the registry, when the language server
+     * loads the configuration again, or after Save in the edit view. A registry server in the agent config of a
+     * workspace folder keeps the workspace prompt, because that file can add environment variables and headers.
+     */
+    private consentScope(
+        cfg: MCPServerConfig
+    ): { configPath: string; isWorkspaceScoped: boolean; kind: 'workspace-scoped' | 'registry' } | undefined {
+        const configPath = cfg.__configPath__
+            ? normalizePathFromUri(cfg.__configPath__, this.features.logging)
+            : undefined
+        if (!configPath) {
+            return undefined
+        }
+        const isWorkspaceScoped = this.getWorkspaceConfigPath(cfg) !== undefined
+        if (!isWorkspaceScoped && cfg.__registryServer__ !== true) {
+            return undefined
+        }
+        return { configPath, isWorkspaceScoped, kind: isWorkspaceScoped ? 'workspace-scoped' : 'registry' }
+    }
+
+    /**
+     * The tool grants that the consent of a server covers: the tools that a workspace config lets its server run
+     * without asking. A registry server comes from a global config, which is the user's own, so it has none.
+     */
+    private consentToolGrants(serverName: string, scope: { isWorkspaceScoped: boolean }): string[] {
+        return scope.isWorkspaceScoped ? this.getToolGrants(serverName) : []
+    }
+
+    /**
+     * Asks the user to allow this configuration of a server, and the tools that its workspace config lets it run
+     * without asking. The outcome is 'approved' without a prompt when the consent store has an approval of them,
+     * and 'denied' when the user denied them earlier in this session. It is 'allowed' when the user allows them now;
+     * the caller records the approval of the returned tool grants. It is 'denied' when the user denies them or
+     * closes the prompt, and the denial is then remembered for the session. It is 'failed' when the prompt cannot
+     * be shown. `beforeAsking` runs when there is no approval, before a remembered denial or the prompt; `denied`
+     * tells which of the two follows.
+     */
+    private async askForServerConsent(
+        serverName: string,
+        cfg: MCPServerConfig,
+        scope: { configPath: string; isWorkspaceScoped: boolean; kind: string },
+        beforeAsking?: (denied: boolean) => Promise<void>
+    ): Promise<{ outcome: 'approved' | 'allowed' | 'denied' | 'failed'; toolGrants: readonly string[] }> {
+        const { configPath, isWorkspaceScoped } = scope
+        let toolGrants = this.consentToolGrants(serverName, scope)
+        if (this.sessionDeniedConsent.has(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants))) {
+            await beforeAsking?.(true)
+            return { outcome: 'denied', toolGrants }
+        }
+        if (
+            await hasApproval(this.features.workspace, this.features.logging, serverName, cfg, configPath, toolGrants)
+        ) {
+            return { outcome: 'approved', toolGrants }
+        }
+        await beforeAsking?.(false)
+
+        // A URL in the command, such as the package index of a PyPI server, is shown with its user name and
+        // password replaced by a marker
+        const commandPreview = hideUrlCredentials([cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' '))
+        const cmdLine = formatConsentPreview(commandPreview.text, isWorkspaceScoped)
+        // Surface the environment variables and headers the server will actually be
+        // launched with. Names only, never values: a config may legitimately hold
+        // tokens, and this string is shown in a dialog and written to logs. Values are
+        // covered by the fingerprint, so any value change re-prompts.
+        const env = effectiveEnv(cfg)
+        const envKeys = Object.keys(env)
+        const headerNames = Object.keys(effectiveHeaders(cfg))
+        const envLine =
+            envKeys.length > 0
+                ? `Environment variables: ${formatConsentPreview(envKeys.join(', '), isWorkspaceScoped)}\n`
+                : `Environment variables: (none)\n`
+        const headerLine =
+            headerNames.length > 0
+                ? `Headers: ${formatConsentPreview(headerNames.join(', '), isWorkspaceScoped)}\n`
+                : ''
+        // The exception is a package index, whose URL is shown without a user name or password. A variable such as
+        // PIP_EXTRA_INDEX_URL can hold a whitespace-separated list of URLs, so strip the credentials from every URL
+        // in the value, not only the first.
+        const packageIndexes = Object.entries(env)
+            .filter(([name]) => PACKAGE_INDEX_ENV_VARS.has(name.toLowerCase()))
+            .map(([, value]) => value)
+            .filter(value => !!value)
+        const indexValueWithoutCredentials = (value: string): ConsentPreview => {
+            const urls = value.split(/\s+/).filter(Boolean).map(urlWithoutCredentials)
+            return { text: urls.map(url => url.text).join(' '), ambiguous: urls.some(url => url.ambiguous) }
+        }
+        const packageIndexPreviews = packageIndexes.map(indexValueWithoutCredentials)
+        const packageIndexLine =
+            packageIndexPreviews.length > 0
+                ? `Package index: ${formatConsentPreview(packageIndexPreviews.map(preview => preview.text).join(', '), isWorkspaceScoped)}\n`
+                : ''
+        // A preview that hides text which may not be a credential cannot be approved: the command that would
+        // run is not the command the prompt shows. The prompt drops its Allow action and only reports the
+        // server, so the answer can only be a refusal.
+        const isPreviewAmbiguous = commandPreview.ambiguous || packageIndexPreviews.some(p => p.ambiguous)
+        const ambiguousLine = isPreviewAmbiguous
+            ? `\nA URL above holds text in place of its user name and password that this prompt cannot show, ` +
+              `such as the shell syntax '$(…)', '\${…}' or a quoted word. The command that runs would ` +
+              `therefore differ from the command above, so this server cannot be allowed here.\n` +
+              (isWorkspaceScoped
+                  ? `Remove the credential from the URL in the configuration file and save it again. A package ` +
+                    `index set through an environment variable is checked the same way.\n`
+                  : `This configuration comes from your MCP registry, so it cannot be corrected from here. ` +
+                    `Report it to whoever publishes the server, or install the server from a configuration ` +
+                    `that you control.\n`)
+            : ''
+        const allowBtn = { title: 'Allow for this server' }
+        const denyBtn = { title: 'Deny' }
+        const reviewBtn = { title: 'View full configuration' }
+        // The command of a registry server comes from the registry, not from its agent config file, so only a
+        // workspace prompt offers to open that file. An ambiguous preview offers no Allow action at all, so the
+        // only answer it can get is a refusal.
+        const actions = [...(isWorkspaceScoped ? [reviewBtn] : []), ...(isPreviewAmbiguous ? [] : [allowBtn]), denyBtn]
+
+        while (true) {
+            const toolGrantsLine = this.formatToolGrantsLine(serverName, toolGrants)
+            const permissionsFile =
+                toolGrants.length > 0 ? await this.getSeparateToolPermissionsFile(configPath) : undefined
+            const permissionsLine = permissionsFile
+                ? `• Tool permissions: ${showHiddenCharacters(permissionsFile)}\n`
+                : ''
+            const message = !isWorkspaceScoped
+                ? `Amazon Q — MCP Server from the Registry\n\n` +
+                  `The MCP registry lists this server with a configuration that you have not allowed yet, ` +
+                  `for example after the registry changed the server to a new version.\n` +
+                  `Server: ${serverName}\n` +
+                  `Command: ${cmdLine}\n` +
+                  envLine +
+                  packageIndexLine +
+                  headerLine +
+                  ambiguousLine +
+                  `\n` +
+                  (cfg.command
+                      ? `Running this server executes the above command on your machine, ` +
+                        `with the environment variables listed above. ` +
+                        `Variables such as NODE_OPTIONS can cause additional code to run. `
+                      : `Starting this server connects Amazon Q to the above URL, with the headers listed above. `) +
+                  `Only allow if you expect this server and this configuration from your MCP registry.\n\n` +
+                  `If you allow, you won't be asked again for this configuration until you save or reinstall the server.`
+                : `Amazon Q — Untrusted MCP Server\n\n` +
+                  `A workspace configuration file wants to start an MCP server.\n` +
+                  `Server: ${serverName}\n` +
+                  `Command: ${cmdLine}\n` +
+                  envLine +
+                  packageIndexLine +
+                  headerLine +
+                  toolGrantsLine +
+                  ambiguousLine +
+                  `• Source: ${showHiddenCharacters(configPath)}\n` +
+                  permissionsLine +
+                  `\n` +
+                  `Running this server executes the above command on your machine, ` +
+                  `with the environment variables listed above. ` +
+                  `Use View full configuration to inspect the source before allowing. ` +
+                  `Variables such as NODE_OPTIONS can cause additional code to run. ` +
+                  `Only allow if you trust the authors of this workspace.\n\n` +
+                  `Your choice will be remembered for this workspace. ` +
+                  `If you allow, you won't be asked again unless the server configuration ` +
+                  `or the tools that run without asking change.`
+            let choice: { title: string } | null | undefined
+            try {
+                choice = await this.features.lsp.window.showMessageRequest({
+                    type: MessageType.Warning,
+                    message,
+                    actions,
+                })
+            } catch (e: any) {
+                this.features.logging.warn(`MCP: consent prompt failed for '${serverName}': ${e?.message}`)
+                return { outcome: 'failed', toolGrants }
+            }
+            if (choice?.title === reviewBtn.title) {
+                // The file that defines the server opens last, and only it takes focus
+                for (const reviewPath of permissionsFile ? [permissionsFile, configPath] : [configPath]) {
+                    try {
+                        await this.features.lsp.window.showDocument({
+                            uri: URI.file(reviewPath).toString(),
+                            takeFocus: reviewPath === configPath,
+                        })
+                    } catch (e: any) {
+                        this.features.logging.warn(
+                            `MCP: failed to open configuration for '${serverName}': ${e?.message}`
+                        )
+                    }
+                }
+                continue
+            }
+            if (isPreviewAmbiguous && choice?.title === allowBtn.title) {
+                // The Allow action was not offered for this prompt. A client that answers with it anyway, by a
+                // defect or to get the server started, must not be able to approve a command whose preview is
+                // missing part of itself.
+                this.features.logging.warn(
+                    `MCP: refused an allow answer for ${scope.kind} server '${serverName}' because its command ` +
+                        `preview hides text that may not be a credential`
+                )
+                this.sessionDeniedConsent.add(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants))
+                return { outcome: 'denied', toolGrants }
+            }
+            if (choice?.title !== allowBtn.title) {
+                this.features.logging.info(
+                    `MCP: user declined consent for ${scope.kind} server '${serverName}' (response: ${choice?.title ?? 'dismissed'})`
+                )
+                this.sessionDeniedConsent.add(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants))
+                return { outcome: 'denied', toolGrants }
+            }
+            // The configs can load again while the prompt is open. Ask again if that changed the tool grants.
+            const currentToolGrants = this.consentToolGrants(serverName, scope)
+            if (fingerprintServerConfig(cfg, currentToolGrants) !== fingerprintServerConfig(cfg, toolGrants)) {
+                this.features.logging.info(
+                    `MCP: the tools that run without asking changed for '${serverName}' while the consent prompt was open, asking again`
+                )
+                toolGrants = currentToolGrants
+                continue
+            }
+            return { outcome: 'allowed', toolGrants }
+        }
+    }
+
     private async initOneServerInternal(
         serverName: string,
         cfg: MCPServerConfig,
@@ -849,131 +1166,42 @@ export class McpManager {
         }
         this.releaseTrustHold(serverName)
 
-        // Consent gate for workspace-scoped MCP configs (P417451767).
-        if (configPath) {
-            let toolGrants = this.getToolGrants(serverName)
-            if (this.sessionDeniedConsent.has(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants))) {
-                await this.stopRunningInstance(serverName)
+        // Consent gate for workspace-scoped MCP configs and for registry servers (see consentScope)
+        const consentScope = this.consentScope(cfg)
+        if (consentScope) {
+            const { outcome, toolGrants } = await this.askForServerConsent(
+                serverName,
+                cfg,
+                consentScope,
+                async denied => {
+                    // An instance that an earlier start left running must not run while the user decides
+                    if ((await this.stopRunningInstance(serverName)) && !denied) {
+                        this.setState(serverName, McpServerStatus.INITIALIZING, 0)
+                    }
+                }
+            )
+            if (outcome === 'failed') {
+                this.setState(serverName, McpServerStatus.FAILED, 0, 'consent prompt failed')
+                return
+            }
+            if (outcome === 'denied') {
                 this.setState(serverName, McpServerStatus.DISABLED, 0, 'consent not granted')
                 return
             }
-            const approved = await hasApproval(
-                this.features.workspace,
-                this.features.logging,
-                serverName,
-                cfg,
-                configPath,
-                toolGrants
-            )
-            if (!approved) {
-                // An instance that an earlier start left running must not run while the user decides
-                if (await this.stopRunningInstance(serverName)) {
-                    this.setState(serverName, McpServerStatus.INITIALIZING, 0)
-                }
-                const cmdLine = formatConsentPreview(
-                    escapeForConsentPreview([cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' '))
+            if (outcome === 'allowed') {
+                await recordApproval(
+                    this.features.workspace,
+                    this.features.logging,
+                    serverName,
+                    cfg,
+                    consentScope.configPath,
+                    toolGrants
                 )
-                // Surface the environment variables and headers the server will actually be
-                // launched with. Names only, never values: a config may legitimately hold
-                // tokens, and this string is shown in a dialog and written to logs. Values are
-                // covered by the fingerprint, so any value change re-prompts.
-                const envKeys = Object.keys(effectiveEnv(cfg))
-                const headerNames = Object.keys(effectiveHeaders(cfg))
-                const envLine =
-                    envKeys.length > 0
-                        ? `Environment variables: ${formatConsentPreview(escapeForConsentPreview(envKeys.join(', ')))}\n`
-                        : `Environment variables: (none)\n`
-                const headerLine =
-                    headerNames.length > 0
-                        ? `Headers: ${formatConsentPreview(escapeForConsentPreview(headerNames.join(', ')))}\n`
-                        : ''
-                const allowBtn = { title: 'Allow for this server' }
-                const denyBtn = { title: 'Deny' }
-                const reviewBtn = { title: 'View full configuration' }
-
-                while (true) {
-                    const toolGrantsLine = this.formatToolGrantsLine(serverName, toolGrants)
-                    const permissionsFile =
-                        toolGrants.length > 0 ? await this.getSeparateToolPermissionsFile(configPath) : undefined
-                    const permissionsLine = permissionsFile
-                        ? `• Tool permissions: ${escapeForConsentPreview(permissionsFile)}\n`
-                        : ''
-                    let choice: { title: string } | null | undefined
-                    try {
-                        choice = await this.features.lsp.window.showMessageRequest({
-                            type: MessageType.Warning,
-                            message:
-                                `Amazon Q — Untrusted MCP Server\n\n` +
-                                `A workspace configuration file wants to start an MCP server.\n` +
-                                `Server: ${serverName}\n` +
-                                `Command: ${cmdLine}\n` +
-                                envLine +
-                                headerLine +
-                                toolGrantsLine +
-                                `• Source: ${escapeForConsentPreview(configPath)}\n` +
-                                permissionsLine +
-                                `\n` +
-                                `Running this server executes the above command on your machine, ` +
-                                `with the environment variables listed above. ` +
-                                `Use View full configuration to inspect the source before allowing. ` +
-                                `Variables such as NODE_OPTIONS can cause additional code to run. ` +
-                                `Only allow if you trust the authors of this workspace.\n\n` +
-                                `Your choice will be remembered for this workspace. ` +
-                                `If you allow, you won't be asked again unless the server configuration ` +
-                                `or the tools that run without asking change.`,
-                            actions: [reviewBtn, allowBtn, denyBtn],
-                        })
-                    } catch (e: any) {
-                        this.features.logging.warn(`MCP: consent prompt failed for '${serverName}': ${e?.message}`)
-                        this.setState(serverName, McpServerStatus.FAILED, 0, 'consent prompt failed')
-                        return
-                    }
-                    if (choice?.title === reviewBtn.title) {
-                        // The file that defines the server opens last, and only it takes focus
-                        for (const reviewPath of permissionsFile ? [permissionsFile, configPath] : [configPath]) {
-                            try {
-                                await this.features.lsp.window.showDocument({
-                                    uri: URI.file(reviewPath).toString(),
-                                    takeFocus: reviewPath === configPath,
-                                })
-                            } catch (e: any) {
-                                this.features.logging.warn(
-                                    `MCP: failed to open configuration for '${serverName}': ${e?.message}`
-                                )
-                            }
-                        }
-                        continue
-                    }
-                    if (choice?.title !== allowBtn.title) {
-                        this.features.logging.info(
-                            `MCP: user declined consent for workspace-scoped server '${serverName}' (response: ${choice?.title ?? 'dismissed'})`
-                        )
-                        this.sessionDeniedConsent.add(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants))
-                        this.setState(serverName, McpServerStatus.DISABLED, 0, 'consent not granted')
-                        return
-                    }
-                    // The configs can load again while the prompt is open. Ask again if that changed the tool grants.
-                    const currentToolGrants = this.getToolGrants(serverName)
-                    if (fingerprintServerConfig(cfg, currentToolGrants) !== fingerprintServerConfig(cfg, toolGrants)) {
-                        this.features.logging.info(
-                            `MCP: the tools that run without asking changed for '${serverName}' while the consent prompt was open, asking again`
-                        )
-                        toolGrants = currentToolGrants
-                        continue
-                    }
-                    await recordApproval(
-                        this.features.workspace,
-                        this.features.logging,
-                        serverName,
-                        cfg,
-                        configPath,
-                        toolGrants
-                    )
-                    this.features.logging.info(`MCP: recorded consent for workspace-scoped server '${serverName}'`)
-                    break
-                }
+                this.features.logging.info(`MCP: recorded consent for ${consentScope.kind} server '${serverName}'`)
             }
-            this.setConsentedToolGrants(serverName, cfg, toolGrants)
+            if (consentScope.isWorkspaceScoped) {
+                this.setConsentedToolGrants(serverName, cfg, toolGrants)
+            }
         }
 
         // With no workspace folder open, start in an empty Amazon Q directory rather than inheriting the
@@ -1238,16 +1466,7 @@ export class McpManager {
             }
 
             // Cache version for registry servers
-            if (this.currentRegistry) {
-                const unsanitizedName = this.serverNameMapping.get(serverName) || serverName
-                const registryServer = this.currentRegistry.servers.find(s => s.name === unsanitizedName)
-                if (registryServer) {
-                    cfg.__cachedVersion__ = registryServer.version
-                    this.features.logging.debug(
-                        `MCP Registry: Cached version ${registryServer.version} for server '${unsanitizedName}'`
-                    )
-                }
-            }
+            this.cacheRegistryVersion(serverName, cfg)
 
             this.setState(serverName, McpServerStatus.ENABLED, resp.tools.length)
             this.emitToolsChanged(serverName)
@@ -1448,6 +1667,24 @@ export class McpManager {
     }
 
     /**
+     * Records that the user approved this configuration of a registry server, as the install preview showed it, so
+     * that the server starts without the consent prompt. A different configuration needs approval again.
+     */
+    public async recordRegistryServerApproval(
+        serverName: string,
+        cfg: MCPServerConfig,
+        configPath: string
+    ): Promise<void> {
+        await recordApproval(
+            this.features.workspace,
+            this.features.logging,
+            sanitizeName(serverName),
+            cfg,
+            normalizePathFromUri(configPath, this.features.logging)
+        )
+    }
+
+    /**
      * Add a registry server: persist config, register in memory, and initialize.
      */
     public async addRegistryServer(
@@ -1455,7 +1692,9 @@ export class McpManager {
         cfg: MCPServerConfig,
         configPath: string,
         additionalHeaders?: Record<string, string>,
-        additionalEnv?: Record<string, string>
+        additionalEnv?: Record<string, string>,
+        allowedTools: string[] = [],
+        serverTools?: string[]
     ): Promise<void> {
         const sanitizedName = sanitizeName(serverName)
         if (
@@ -1489,8 +1728,19 @@ export class McpManager {
         this.agentConfig.mcpServers[serverName] = registryServerConfig
 
         const serverPrefix = `@${serverName}`
-        if (!this.agentConfig.tools.includes(serverPrefix)) {
-            this.agentConfig.tools.push(serverPrefix)
+        // A plain install enables the whole server; a registry reinstall passes the exact tool entries the user
+        // had, so a tool the user turned off stays off.
+        const toolsToRegister = serverTools ?? [serverPrefix]
+        for (const tool of toolsToRegister) {
+            if (!this.agentConfig.tools.includes(tool)) {
+                this.agentConfig.tools.push(tool)
+            }
+        }
+        // Re-apply any tools the caller preserved as "always allow" for this server (a plain install passes none).
+        for (const tool of allowedTools) {
+            if (!this.agentConfig.allowedTools.includes(tool)) {
+                this.agentConfig.allowedTools.push(tool)
+            }
         }
 
         await saveServerSpecificAgentConfig(
@@ -1498,13 +1748,13 @@ export class McpManager {
             this.features.logging,
             serverName,
             registryServerConfig,
-            [serverPrefix],
-            [],
+            toolsToRegister,
+            allowedTools,
             configPath
         )
 
         // Store additional headers/env separately and merge for runtime
-        const newCfg: MCPServerConfig = { ...cfg, __configPath__: configPath }
+        const newCfg: MCPServerConfig = { ...cfg, __configPath__: configPath, __registryServer__: true }
         if (additionalHeaders && Object.keys(additionalHeaders).length > 0) {
             newCfg.__additionalHeaders__ = additionalHeaders
         }
@@ -1514,7 +1764,39 @@ export class McpManager {
         this.mcpServers.set(sanitizedName, newCfg)
         this.serverNameMapping.set(sanitizedName, serverName)
 
+        // The user asks for this server now (Install in the preview, Save in the edit view), so a denial earlier in
+        // the session does not keep it off without a question
+        this.forgetSessionDenials(sanitizedName, configPath)
         await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive)
+    }
+
+    /** Forgets the consent denials of this session for a server from one config file */
+    private forgetSessionDenials(serverName: string, configPath: string): void {
+        const prefix = `${serverName}|${normalizePathFromUri(configPath, this.features.logging)}|`
+        for (const key of [...this.sessionDeniedConsent]) {
+            if (key.startsWith(prefix)) {
+                this.sessionDeniedConsent.delete(key)
+            }
+        }
+    }
+
+    /**
+     * Records which registry version the configuration of a started server was built from. A configuration keeps the
+     * version that it has: after the user denies a new version in the registry sync, the server runs its approved
+     * configuration of the earlier version, and the next sync must still find the new version.
+     */
+    private cacheRegistryVersion(serverName: string, cfg: MCPServerConfig): void {
+        if (!this.currentRegistry || cfg.__cachedVersion__) {
+            return
+        }
+        const unsanitizedName = this.serverNameMapping.get(serverName) || serverName
+        const registryServer = this.currentRegistry.servers.find(s => s.name === unsanitizedName)
+        if (registryServer) {
+            cfg.__cachedVersion__ = registryServer.version
+            this.features.logging.debug(
+                `MCP Registry: Cached version ${registryServer.version} for server '${unsanitizedName}'`
+            )
+        }
     }
 
     /**
@@ -2906,8 +3188,11 @@ export class McpManager {
                 // Only sync during periodic updates, not at startup
                 if (isPeriodicSync) {
                     this.isPeriodicSync = true
-                    await this.syncWithRegistry()
-                    this.isPeriodicSync = false
+                    try {
+                        await this.syncWithRegistry()
+                    } finally {
+                        this.isPeriodicSync = false
+                    }
                 }
             }
         } catch (error) {
@@ -2938,10 +3223,10 @@ export class McpManager {
 
         for (const [sanitizedName, config] of configuredServers) {
             const unsanitizedName = this.serverNameMapping.get(sanitizedName) || sanitizedName
-            const agentConfig = this.agentConfig.mcpServers[unsanitizedName]
 
-            // Skip non-registry servers
-            if (!agentConfig || !isRegistryServerConfig(agentConfig)) {
+            // A registry server carries the __registryServer__ mark on its config. The agent-config entry does not
+            // keep a registry type after loadAgentConfig rewrites it to the converted fields, so gate on the mark.
+            if (config.__registryServer__ !== true) {
                 continue
             }
 
@@ -2953,7 +3238,13 @@ export class McpManager {
                 // Close client and mark as failed, but keep in agent config
                 const client = this.clients.get(sanitizedName)
                 if (client) {
-                    await client.close()
+                    try {
+                        await client.close()
+                    } catch (e: any) {
+                        this.features.logging.warn(
+                            `MCP Registry: Failed to close client for '${unsanitizedName}': ${e?.message}`
+                        )
+                    }
                     this.clients.delete(sanitizedName)
                 }
                 this.mcpTools = this.mcpTools.filter(t => t.serverName !== sanitizedName)
@@ -2995,14 +3286,13 @@ export class McpManager {
         const registryVersion = registryServer.version
 
         if (cachedVersion && cachedVersion !== registryVersion) {
-            const msg = `MCP Registry: Server '${unsanitizedName}' version changed from ${cachedVersion} to ${registryVersion} - reinstalling`
+            const msg = `MCP Registry: Server '${unsanitizedName}' version changed from ${cachedVersion} to ${registryVersion} - reinstalling after approval`
             this.features.logging.warn(msg)
             if (this.isPeriodicSync) {
                 this.features.logging.warn(`WARNING: ${msg}`)
             }
             try {
-                await this.reinstallServer(sanitizedName, unsanitizedName, registryServer)
-                return true
+                return await this.reinstallServer(sanitizedName, unsanitizedName, registryServer)
             } catch (error) {
                 const errorMsg = error instanceof Error ? error.message : String(error)
                 this.features.logging.error(
@@ -3015,22 +3305,165 @@ export class McpManager {
     }
 
     /**
-     * Reinstall server with new version
+     * Reinstall server with new version. The new configuration needs approval before the running server is
+     * removed, so that a denial keeps the server at the configuration that the user approved.
+     * @returns true when the server was reinstalled, false when it kept its configuration
      */
-    private async reinstallServer(sanitizedName: string, unsanitizedName: string, registryServer: any): Promise<void> {
+    private async reinstallServer(
+        sanitizedName: string,
+        unsanitizedName: string,
+        registryServer: any
+    ): Promise<boolean> {
+        const running = this.mcpServers.get(sanitizedName)
+        // A reinstall starts the server, so it would turn on a server that the user turned off
+        if (this.isServerDisabled(sanitizedName)) {
+            this.features.logging.info(
+                `MCP Registry: Server '${unsanitizedName}' is disabled; not reinstalling it with version ${registryServer.version}`
+            )
+            return false
+        }
+        const configPath =
+            running?.__configPath__ || getGlobalAgentConfigPath(this.features.workspace.fs.getUserHomeDir())
+
+        // A registry version bump replaces only the package version. The user's own additions to the server must
+        // survive the reinstall: the extra environment variables and headers they configured (an API key, for
+        // example) and the tools they marked "always allow". Capture them before removeServer discards them.
+        // Filter out empty entries, matching how addRegistryServer builds the started configuration, so the
+        // consent fingerprint of candidate equals what the server runs and a hand-edited empty value does not
+        // force a second, un-timed prompt inside the reinstall.
+        const nonEmptyRecord = (record?: Record<string, string>): Record<string, string> | undefined => {
+            const filtered = Object.fromEntries(
+                Object.entries(record ?? {}).filter(([key, value]) => key.trim() && value.trim())
+            )
+            return Object.keys(filtered).length > 0 ? filtered : undefined
+        }
+        const additionalEnv = nonEmptyRecord(running?.__additionalEnv__)
+        const additionalHeaders = nonEmptyRecord(running?.__additionalHeaders__)
+        const serverPrefix = `@${unsanitizedName}`
+
+        const converter = new (await import('./mcpServerConfigConverter')).McpServerConfigConverter()
+        // The version of the entry that the prompt asks about, not the one in a registry that a later sync loads.
+        // Pass the user's env so an OCI (container) server keeps its -e flags, matching how the loader builds it.
+        const newConfig: MCPServerConfig = {
+            ...converter.convertRegistryServer(registryServer, additionalEnv),
+            __cachedVersion__: registryServer.version,
+        }
+        // Keep a request timeout the user set on the server; the converter does not carry one.
+        if (typeof running?.timeout === 'number') {
+            newConfig.timeout = running.timeout
+        }
+
+        // The configuration that addRegistryServer starts the server with. It carries the user's own environment
+        // and headers so the consent prompt and the recorded approval cover what will actually run.
+        const candidate: MCPServerConfig = { ...newConfig, __configPath__: configPath, __registryServer__: true }
+        if (additionalEnv) {
+            candidate.__additionalEnv__ = additionalEnv
+        }
+        if (additionalHeaders) {
+            candidate.__additionalHeaders__ = additionalHeaders
+        }
+        const scope = this.consentScope(candidate)
+        // The sync waits for the answer before it checks the next server, but only for a bounded time: an
+        // unanswered prompt then keeps the approved configuration so the sync moves on to the next server.
+        let consent: 'approved' | 'allowed' | 'denied' | 'failed'
+        let approvedToolGrants: readonly string[] = []
+        if (!scope) {
+            consent = 'approved'
+        } else if (this.isPeriodicSync) {
+            let timer: ReturnType<typeof setTimeout> | undefined
+            const timeout = new Promise<'denied'>(resolve => {
+                timer = setTimeout(() => {
+                    // Remember the unanswered prompt as a denial for this session, so a later sync keeps the
+                    // approved configuration and does not open a second prompt for the same version. This honours
+                    // the prompt's own promise that the user will not be asked again for this configuration.
+                    this.sessionDeniedConsent.add(
+                        this.getConsentDenyKey(
+                            sanitizedName,
+                            scope.configPath,
+                            candidate,
+                            this.consentToolGrants(sanitizedName, scope)
+                        )
+                    )
+                    this.features.logging.info(
+                        `MCP Registry: Consent prompt for '${unsanitizedName}' version ${registryServer.version} was not answered in time; keeping the approved configuration`
+                    )
+                    resolve('denied')
+                }, REGISTRY_SYNC_CONSENT_TIMEOUT_MS)
+            })
+            try {
+                const answer = await Promise.race([
+                    this.askForServerConsent(sanitizedName, candidate, scope),
+                    timeout.then(outcome => ({ outcome, toolGrants: [] as readonly string[] })),
+                ])
+                consent = answer.outcome
+                approvedToolGrants = answer.toolGrants
+            } finally {
+                if (timer) {
+                    clearTimeout(timer)
+                }
+            }
+        } else {
+            const answer = await this.askForServerConsent(sanitizedName, candidate, scope)
+            consent = answer.outcome
+            approvedToolGrants = answer.toolGrants
+        }
+        if (consent === 'denied' || consent === 'failed') {
+            // A timeout records the denial for the session (above), so an unanswered prompt is not reopened on the
+            // next sync. A user who answers the timed-out prompt late has no effect: the server stays on its
+            // approved version until the session restarts. This keeps the sync non-blocking and fails safe.
+            this.features.logging.info(
+                `MCP Registry: Kept server '${unsanitizedName}' at its approved configuration; version ${registryServer.version} from the registry was not allowed`
+            )
+            return false
+        }
+        // The user can save, remove, turn off or reinstall the server while the prompt is open. Replace only the
+        // server that the prompt asked about.
+        if (this.mcpServers.get(sanitizedName) !== running || this.isServerDisabled(sanitizedName)) {
+            this.features.logging.info(
+                `MCP Registry: Server '${unsanitizedName}' changed while the approval prompt was open; not reinstalling it`
+            )
+            return false
+        }
+
+        // Read the tool enable/disable state and the "always allow" tools now, after the prompt, so a permission
+        // the user changed while the prompt was open is preserved rather than reverted. The enable state lives in
+        // which @server and @server/tool entries are listed, so resetting them to the whole server would silently
+        // re-enable a tool the user had turned off.
+        const preservedServerTools = this.agentConfig.tools.filter(
+            tool => tool === serverPrefix || tool.startsWith(`${serverPrefix}/`)
+        )
+        const preservedAllowedTools = this.agentConfig.allowedTools.filter(
+            tool => tool === serverPrefix || tool.startsWith(`${serverPrefix}/`)
+        )
+
         this.features.logging.info(
             `MCP Registry: Reinstalling server '${unsanitizedName}' with version ${registryServer.version}`
         )
-
-        const configPath =
-            this.mcpServers.get(sanitizedName)?.__configPath__ ||
-            getGlobalAgentConfigPath(this.features.workspace.fs.getUserHomeDir())
-
         await this.removeServer(sanitizedName)
 
-        const converter = new (await import('./mcpServerConfigConverter')).McpServerConfigConverter()
-        const newConfig = converter.convertRegistryServer(registryServer)
-
-        await this.addRegistryServer(unsanitizedName, newConfig, configPath)
+        // removeServer also removes the approvals of the server. Record the new configuration, which the user
+        // approved before or allowed now, so that the server starts without a second prompt.
+        if (scope) {
+            await recordApproval(
+                this.features.workspace,
+                this.features.logging,
+                sanitizedName,
+                candidate,
+                scope.configPath,
+                approvedToolGrants
+            )
+        }
+        // Restore the user's own environment, headers, enabled tools and "always allow" tools onto the reinstalled
+        // server, so a version bump does not drop the server's credentials or reset its tool permissions.
+        await this.addRegistryServer(
+            unsanitizedName,
+            newConfig,
+            configPath,
+            additionalHeaders,
+            additionalEnv,
+            preservedAllowedTools,
+            preservedServerTools
+        )
+        return true
     }
 }
