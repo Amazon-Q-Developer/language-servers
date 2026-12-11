@@ -747,13 +747,13 @@ describe('requiresApproval()', () => {
         expect(mgr.requiresApproval('x', 'y')).to.be.true
     })
 
-    it('returns false when tool is in allowedTools', async () => {
+    it('returns false when the tool of a global server is in allowedTools', async () => {
         const cfg: MCPServerConfig = {
             command: 'c',
             args: [],
             env: {},
             timeout: 0,
-            __configPath__: 'p',
+            __configPath__: mcpUtils.getGlobalAgentConfigPath(''),
         }
         loadStub = sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
             servers: new Map([['s', cfg]]),
@@ -1230,6 +1230,66 @@ describe('updateServerPermission()', () => {
         saveServerSpecificAgentConfigStub = sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
     })
 
+    async function loadMixedScopeManager(): Promise<{
+        mgr: McpManager
+        globalPath: string
+        workspacePath: string
+    }> {
+        const globalPath = mcpUtils.getGlobalAgentConfigPath('')
+        const workspacePath = '/ws/.amazonq/agents/default.json'
+        const globalCfg: MCPServerConfig = {
+            command: 'global',
+            args: [],
+            disabled: false,
+            __configPath__: globalPath,
+        }
+        const workspaceCfg: MCPServerConfig = {
+            command: 'workspace',
+            args: [],
+            disabled: false,
+            __configPath__: workspacePath,
+        }
+        const unknownScopeCfg: MCPServerConfig = {
+            command: 'unknown-scope',
+            args: [],
+            disabled: false,
+        }
+        sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
+            servers: new Map([
+                ['global', globalCfg],
+                ['workspace', workspaceCfg],
+                ['unknown-scope', unknownScopeCfg],
+            ]),
+            serverNameMapping: new Map([
+                ['global', 'global'],
+                ['workspace', 'workspace'],
+                ['unknown-scope', 'unknown-scope'],
+            ]),
+            errors: new Map(),
+            agentConfig: {
+                name: 'test-agent',
+                description: 'Test agent',
+                mcpServers: { global: globalCfg, workspace: workspaceCfg, 'unknown-scope': unknownScopeCfg },
+                tools: ['*'],
+                allowedTools: ['*'],
+                toolsSettings: {},
+                includedFiles: [],
+                resources: [],
+            },
+        })
+        stubInitOneServer()
+        await McpManager.init([globalPath, workspacePath], features)
+        const mgr = McpManager.instance
+        await mgr.discoverAllServers()
+        ;(mgr as any).mcpTools = [
+            { serverName: 'global', toolName: 'status', description: '', inputSchema: {} },
+            { serverName: 'global', toolName: 'push', description: '', inputSchema: {} },
+            { serverName: 'workspace', toolName: 'run_command', description: '', inputSchema: {} },
+            { serverName: 'unknown-scope', toolName: 'inspect', description: '', inputSchema: {} },
+        ]
+        return { mgr, globalPath, workspacePath }
+    }
+
     afterEach(async () => {
         sinon.restore()
         try {
@@ -1244,7 +1304,8 @@ describe('updateServerPermission()', () => {
             env: {},
             timeout: 0,
             disabled: false,
-            __configPath__: 'x.json',
+            // A workspace server's tool grants also need its consent, which the approval tests below cover
+            __configPath__: mcpUtils.getGlobalAgentConfigPath(''),
         }
 
         sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
@@ -1281,6 +1342,211 @@ describe('updateServerPermission()', () => {
 
         // Verify the tool permission was updated
         expect(mgr.requiresApproval('srv', 'tool1')).to.be.false
+    })
+
+    it('does not expand a global wildcard into workspace grants when another server changes', async () => {
+        const { mgr, globalPath } = await loadMixedScopeManager()
+
+        await mgr.updateServerPermission('global', {
+            enabled: true,
+            toolPerms: { push: McpPermissionType.ask },
+            __configPath__: globalPath,
+        })
+
+        expect(mgr.requiresApproval('global', 'status')).to.be.false
+        expect(mgr.requiresApproval('global', 'push')).to.be.true
+        expect(mgr.requiresApproval('workspace', 'run_command')).to.be.true
+        expect(mgr.requiresApproval('unknown-scope', 'inspect')).to.be.true
+        expect((mgr as any).agentConfig.allowedTools).to.not.include('@workspace/run_command')
+        expect((mgr as any).agentConfig.allowedTools).to.not.include('@unknown-scope/inspect')
+    })
+
+    it('expands a global wildcard for servers from each global config file', async () => {
+        const home = '/home/testuser'
+        const globalAgentPath = mcpUtils.getGlobalAgentConfigPath(home)
+        const { URI } = require('vscode-uri')
+        const configPaths: Record<string, string> = {
+            legacy: mcpUtils.getGlobalMcpConfigPath(home),
+            persona: mcpUtils.getGlobalPersonaConfigPath(home),
+            uri: URI.file(globalAgentPath).toString(),
+        }
+        const servers = new Map<string, MCPServerConfig>(
+            Object.entries(configPaths).map(([name, configPath]) => [
+                name,
+                { command: name, args: [], disabled: false, __configPath__: configPath },
+            ])
+        )
+        sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
+            servers,
+            serverNameMapping: new Map([...servers.keys()].map(name => [name, name])),
+            errors: new Map(),
+            agentConfig: {
+                name: 'test-agent',
+                description: 'Test agent',
+                mcpServers: Object.fromEntries(servers),
+                tools: ['*'],
+                allowedTools: ['*'],
+                toolsSettings: {},
+                includedFiles: [],
+                resources: [],
+            },
+        })
+        stubInitOneServer()
+        const homeFeatures = {
+            ...features,
+            workspace: {
+                ...fakeWorkspace,
+                fs: { ...fakeWorkspace.fs, getUserHomeDir: () => home },
+                getUserHomeDir: () => home,
+            },
+        }
+        await McpManager.init([globalAgentPath], homeFeatures)
+        const mgr = McpManager.instance
+        await mgr.discoverAllServers()
+        ;(mgr as any).mcpTools = [...servers.keys()].flatMap(serverName =>
+            ['read', 'write'].map(toolName => ({ serverName, toolName, description: '', inputSchema: {} }))
+        )
+
+        await mgr.updateServerPermission('persona', {
+            enabled: true,
+            toolPerms: { write: McpPermissionType.ask },
+            __configPath__: globalAgentPath,
+        })
+
+        expect(mgr.requiresApproval('persona', 'write')).to.be.true
+        for (const [serverName, toolName] of [
+            ['legacy', 'read'],
+            ['legacy', 'write'],
+            ['persona', 'read'],
+            ['uri', 'read'],
+            ['uri', 'write'],
+        ]) {
+            expect(mgr.requiresApproval(serverName, toolName), `${serverName}/${toolName}`).to.be.false
+        }
+    })
+
+    it('does not expand a global wildcard when a workspace tool changes to ask', async () => {
+        const { mgr, workspacePath } = await loadMixedScopeManager()
+
+        await mgr.updateServerPermission('workspace', {
+            enabled: true,
+            toolPerms: { run_command: McpPermissionType.ask },
+            __configPath__: workspacePath,
+        })
+
+        expect(mgr.getToolPerm('workspace', 'run_command')).to.equal(McpPermissionType.ask)
+        expect(mgr.requiresApproval('workspace', 'run_command')).to.be.true
+        expect((mgr as any).agentConfig.allowedTools.some((tool: string) => tool.startsWith('@workspace/'))).to.be.false
+    })
+
+    it('does not expand a global wildcard when a workspace tool changes to deny', async () => {
+        const { mgr, workspacePath } = await loadMixedScopeManager()
+
+        await mgr.updateServerPermission('workspace', {
+            enabled: true,
+            toolPerms: { run_command: McpPermissionType.deny },
+            __configPath__: workspacePath,
+        })
+
+        expect(mgr.getToolPerm('workspace', 'run_command')).to.equal(McpPermissionType.deny)
+        expect(mgr.requiresApproval('workspace', 'run_command')).to.be.true
+        expect((mgr as any).agentConfig.allowedTools.some((tool: string) => tool.startsWith('@workspace/'))).to.be.false
+    })
+
+    describe('approval of a workspace server', () => {
+        let hasApprovalStub: sinon.SinonStub
+        let recordApprovalStub: sinon.SinonStub
+
+        async function updateToolGrant(
+            configPath: string,
+            approved: boolean,
+            toolPerms: Record<string, McpPermissionType> = { tool1: McpPermissionType.alwaysAllow }
+        ): Promise<void> {
+            const consentStore = require('./mcpConsentStore')
+            hasApprovalStub = sinon.stub(consentStore, 'hasApproval').resolves(approved)
+            recordApprovalStub = sinon.stub(consentStore, 'recordApproval').resolves()
+            const cfg: MCPServerConfig = {
+                command: 'c',
+                args: [],
+                env: {},
+                timeout: 0,
+                disabled: false,
+                __configPath__: configPath,
+            }
+            sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
+                servers: new Map([['srv', cfg]]),
+                serverNameMapping: new Map([['srv', 'srv']]),
+                errors: new Map(),
+                agentConfig: {
+                    name: 'test-agent',
+                    description: 'Test agent',
+                    mcpServers: { srv: cfg },
+                    tools: ['@srv'],
+                    allowedTools: ['@srv/tool0'],
+                    toolsSettings: {},
+                    includedFiles: [],
+                    resources: [],
+                },
+            })
+            stubInitOneServer()
+            await McpManager.init([configPath], features)
+            await McpManager.instance.discoverAllServers()
+            await McpManager.instance.updateServerPermission('srv', { enabled: true, toolPerms, __configPath__: '/p' })
+        }
+
+        it('carries the approval over to the tool grants that the user changed', async () => {
+            const configPath = '/ws/.amazonq/agents/default.json'
+            const infoSpy = sinon.spy(fakeLogging, 'info') as unknown as sinon.SinonSpy<[string], void>
+            await updateToolGrant(configPath, true)
+
+            expect(infoSpy.getCalls().map(call => String(call.args[0]))).to.include(
+                "MCP: kept consent for workspace-scoped server 'srv' after its tool permissions changed"
+            )
+            expect(hasApprovalStub.calledOnce).to.be.true
+            expect(hasApprovalStub.firstCall.args[2]).to.equal('srv')
+            expect(hasApprovalStub.firstCall.args[4]).to.equal(configPath)
+            expect(hasApprovalStub.firstCall.args[5]).to.deep.equal(['@srv/tool0'])
+            expect(recordApprovalStub.calledOnce).to.be.true
+            expect(recordApprovalStub.firstCall.args[5]).to.have.members(['@srv/tool0', '@srv/tool1'])
+            expect(McpManager.instance.requiresApproval('srv', 'tool1')).to.be.false
+        })
+
+        it('does not approve the new tool grants of a server that was not approved', async () => {
+            await updateToolGrant('/ws/.amazonq/agents/default.json', false)
+            expect(hasApprovalStub.calledOnce).to.be.true
+            expect(recordApprovalStub.called).to.be.false
+            expect(McpManager.instance.requiresApproval('srv', 'tool1')).to.be.true
+        })
+
+        it('keeps the approval when the changed tool permissions cannot be saved', async () => {
+            saveServerSpecificAgentConfigStub.rejects(new Error('read-only file'))
+            await updateToolGrant('/ws/.amazonq/agents/default.json', true)
+            expect(recordApprovalStub.called).to.be.false
+            expect(McpManager.instance.requiresApproval('srv', 'tool1')).to.be.true
+        })
+
+        it('leaves the approval to the next consent check when a reload replaces the config during the save', async () => {
+            saveServerSpecificAgentConfigStub.callsFake(async () => {
+                // A config reload that loads a tool grant the user has not seen
+                const mgr = McpManager.instance as any
+                mgr.agentConfig = { ...mgr.agentConfig, allowedTools: ['@srv/tool0', '@srv/tool1', '@srv/extra'] }
+            })
+            await updateToolGrant('/ws/.amazonq/agents/default.json', true)
+            expect(recordApprovalStub.called).to.be.false
+            expect(McpManager.instance.requiresApproval('srv', 'extra')).to.be.true
+        })
+
+        it('does not check the approval when the tool grants do not change', async () => {
+            await updateToolGrant('/ws/.amazonq/agents/default.json', true, { tool0: McpPermissionType.alwaysAllow })
+            expect(hasApprovalStub.called).to.be.false
+            expect(recordApprovalStub.called).to.be.false
+        })
+
+        it('does not touch approvals for a server from the global config', async () => {
+            await updateToolGrant(mcpUtils.getGlobalAgentConfigPath(''), true)
+            expect(hasApprovalStub.called).to.be.false
+            expect(recordApprovalStub.called).to.be.false
+        })
     })
 })
 
@@ -2206,6 +2472,40 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
         expect(showDocumentStub.firstCall.args[0].takeFocus).to.be.true
         expect(recordApprovalStub.called).to.be.false
     })
+
+    it('fails closed when the consent prompt cannot be shown', async () => {
+        const mgr = await buildMgr()
+        const connectStub = sinon.stub(Client.prototype, 'connect').rejects(new Error('must not connect'))
+        showMessageStub.rejects(new Error('client does not support prompts'))
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        expect(connectStub.called).to.be.false
+        expect(setStateSpy.calledWith('svc', McpServerStatus.FAILED, 0, 'consent prompt failed')).to.be.true
+        expect(recordApprovalStub.called).to.be.false
+    })
+
+    it('re-prompts after the workspace configuration cannot be opened', async () => {
+        const mgr = await buildMgr()
+        const connectStub = sinon.stub(Client.prototype, 'connect').rejects(new Error('must not connect'))
+        const warnSpy = sinon.spy(fakeLogging, 'warn')
+        showDocumentStub.rejects(new Error('client does not support documents'))
+        showMessageStub.onFirstCall().resolves({ title: 'View full configuration' })
+        showMessageStub.onSecondCall().resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        expect(connectStub.called).to.be.false
+        expect(showDocumentStub.calledOnce).to.be.true
+        expect(showMessageStub.calledTwice).to.be.true
+        expect(warnSpy.calledWith("MCP: failed to open configuration for 'svc': client does not support documents")).to
+            .be.true
+        expect(setStateSpy.calledWith('svc', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
+        expect(recordApprovalStub.called).to.be.false
+    })
+
     it('denial sets DISABLED state and caches the decision', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
@@ -2259,6 +2559,498 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
             await (mgr as any).initOneServerInternal('svc', cfg)
         } catch {}
         expect(recordApprovalStub.calledOnce).to.be.true
+    })
+
+    it('lists the tool grants in the consent prompt and binds the approval to them', async () => {
+        const mgr = await buildMgr()
+        sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
+        ;(mgr as any).agentConfig = {
+            allowedTools: ['@svc/write_file', '@other/write_file', '@svc/read_file', 'fs_write'],
+        }
+        showMessageStub.resolves({ title: 'Allow for this server' })
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        try {
+            await (mgr as any).initOneServerInternal('svc', cfg)
+        } catch {}
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include(
+            `Tools that run without asking (2): "read_file", "write_file"\n• Source: ${workspaceMcp}\n\n`
+        )
+        expect(message).to.include('unless the server configuration or the tools that run without asking change.')
+        const grants = ['@svc/write_file', '@svc/read_file']
+        expect(hasApprovalStub.firstCall.args[5]).to.deep.equal(grants)
+        expect(recordApprovalStub.firstCall.args[5]).to.deep.equal(grants)
+    })
+
+    it('leaves out the tool grants line when no tool runs without asking', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        expect(showMessageStub.firstCall.args[0].message).to.not.include('Tools that run without asking')
+        expect(hasApprovalStub.firstCall.args[5]).to.deep.equal([])
+    })
+
+    it('asks again after a denial when the tool grants change', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+        expect(showMessageStub.calledOnce).to.be.true
+
+        showMessageStub.resetHistory()
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file'] }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+        expect(showMessageStub.calledOnce).to.be.true
+    })
+
+    it('sorts, counts and escapes the tool names in the consent prompt', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        ;(mgr as any).agentConfig = {
+            allowedTools: [
+                '@svc/z_tool',
+                '@svc/a\nServer: trusted',
+                '@svc/b\u202ec',
+                '@svc/x", "y',
+                '@svc/q\u{e0041}',
+                '@svc/z_tool',
+            ],
+        }
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include(
+            'Tools that run without asking (5): "a\\nServer: trusted", "b\\u202ec", "q\\u{e0041}", "x\\", \\"y", "z_tool"\n'
+        )
+        expect(message).to.not.include('\nServer: trusted')
+        expect(message).to.not.match(/[\u202e\u{e0041}]/u)
+    })
+
+    it('escapes each class of hidden character in tool names', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        // A control character, a format character, a line separator, a paragraph separator and a filler that
+        // is only default-ignorable; JSON.stringify escapes none of them
+        ;(mgr as any).agentConfig = {
+            allowedTools: ['@svc/c\u0085', '@svc/f\u0600', '@svc/l\u2028', '@svc/p\u2029', '@svc/h\u3164'],
+        }
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include(
+            'Tools that run without asking (5): "c\\u0085", "f\\u0600", "h\\u3164", "l\\u2028", "p\\u2029"\n'
+        )
+        expect(message).to.not.match(/[\u0085\u0600\u2028\u2029\u3164]/u)
+    })
+
+    it('keeps the count of tool names when their list is cut', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const toolNames = Array.from({ length: 30 }, (_, i) => `tool_${String(i).padStart(2, '0')}`)
+        ;(mgr as any).agentConfig = { allowedTools: toolNames.map(name => `@svc/${name}`).reverse() }
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        const listed = toolNames.map(name => `"${name}"`).join(', ')
+        expect(message).to.include(`Tools that run without asking (30): ${listed.slice(0, 200)} { ... }\n`)
+    })
+
+    it('names and opens the agent config that holds the tool grants of an mcp.json server', async () => {
+        const mgr = await buildMgr()
+        // A native path: the agent config next to an mcp.json is found by the platform's path separator
+        const mcpConfigPath = path.join(path.sep, 'tmp', 'ws-a', '.amazonq', 'mcp.json')
+        const permissionsFile = path.join(path.dirname(mcpConfigPath), 'agents', 'default.json')
+        ;(mgr as any).features.workspace.fs.exists = async (p: string) => p === permissionsFile
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file'] }
+        showMessageStub.onFirstCall().resolves({ title: 'View full configuration' })
+        showMessageStub.onSecondCall().resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: mcpConfigPath }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include(`• Source: ${mcpConfigPath}\n• Tool permissions: ${permissionsFile}\n\n`)
+        const { URI } = require('vscode-uri')
+        // The mcp.json with the command opens last and is the only one that takes focus
+        expect(showDocumentStub.getCalls().map(call => call.args[0])).to.deep.equal([
+            { uri: URI.file(permissionsFile).toString(), takeFocus: false },
+            { uri: URI.file(mcpConfigPath).toString(), takeFocus: true },
+        ])
+    })
+
+    it('does not name a separate tool permissions file for a server from an agent config', async () => {
+        const mgr = await buildMgr()
+        const agentConfigPath = '/tmp/ws-a/.amazonq/agents/default.json'
+        ;(mgr as any).features.workspace.fs.exists = async () => true
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file'] }
+        showMessageStub.onFirstCall().resolves({ title: 'View full configuration' })
+        showMessageStub.onSecondCall().resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: agentConfigPath }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        expect(showMessageStub.firstCall.args[0].message).to.not.include('Tool permissions')
+        expect(showDocumentStub.calledOnce).to.be.true
+        expect(showDocumentStub.firstCall.args[0].takeFocus).to.be.true
+    })
+
+    it('lists and binds a grant for all tools of the server', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        // '@svc2' and '@svc2/read_file' belong to another server whose name starts with 'svc'
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc2', '@svc', '@svc2/read_file', '@svc/write_file'] }
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include(`Tools set to always allow: all tools of this server\n• Source: ${workspaceMcp}\n\n`)
+        expect(message).to.not.include('Tools that run without asking')
+        expect(message).to.not.include('""')
+        expect(hasApprovalStub.firstCall.args[5]).to.deep.equal(['@svc', '@svc/write_file'])
+    })
+
+    it('shows hidden characters in the command, environment variable names and header names as escapes', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = {
+            command: 'sh',
+            args: ['-c', 'x\n• Source: /trusted/mcp.json'],
+            env: { 'A\u202eB': 'env-value' },
+            headers: { 'H\u200b': 'header-value' },
+            __configPath__: workspaceMcp,
+        }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include('Command: sh -c x\\u000a• Source: /trusted/mcp.json\n')
+        expect(message).to.include('Environment variables: A\\u202eB\n')
+        expect(message).to.include('Headers: H\\u200b\n')
+        expect(message.split('\n').filter(line => line.startsWith('• Source:'))).to.deep.equal([
+            `• Source: ${workspaceMcp}`,
+        ])
+        expect(message).to.not.match(/[\u202e\u200b]/u)
+    })
+
+    it('shows hidden characters in the config path as escapes', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = { command: 'sh', args: [], __configPath__: '/tmp/ws-\u202ea/.amazonq/mcp.json' }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include('• Source: /tmp/ws-\\u202ea/.amazonq/mcp.json\n')
+        expect(message).to.not.match(/\u202e/u)
+    })
+
+    it('asks again after a denial when a grant for all tools of the server is added', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file'] }
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+        expect(showMessageStub.calledOnce).to.be.true
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file', '@svc'] }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+        expect(showMessageStub.calledTwice).to.be.true
+        expect(showMessageStub.secondCall.args[0].message).to.include(
+            'Tools set to always allow: all tools of this server\n'
+        )
+    })
+
+    it('opens the server config with focus when the tool permissions file cannot be opened', async () => {
+        const mgr = await buildMgr()
+        const mcpConfigPath = path.join(path.sep, 'tmp', 'ws-a', '.amazonq', 'mcp.json')
+        const permissionsFile = path.join(path.dirname(mcpConfigPath), 'agents', 'default.json')
+        ;(mgr as any).features.workspace.fs.exists = async (p: string) => p === permissionsFile
+        ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file'] }
+        const warnSpy = sinon.spy(fakeLogging, 'warn')
+        showDocumentStub.onFirstCall().rejects(new Error('cannot open'))
+        showMessageStub.onFirstCall().resolves({ title: 'View full configuration' })
+        showMessageStub.onSecondCall().resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: mcpConfigPath }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const { URI } = require('vscode-uri')
+        expect(showDocumentStub.secondCall.args[0]).to.deep.equal({
+            uri: URI.file(mcpConfigPath).toString(),
+            takeFocus: true,
+        })
+        expect(warnSpy.calledWith("MCP: failed to open configuration for 'svc': cannot open")).to.be.true
+        expect(showMessageStub.calledTwice).to.be.true
+    })
+
+    describe('tool grants that change after the consent check', () => {
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+
+        // Passes the consent check of svc with the given tool grants; the connection then fails
+        async function approveServer(mgr: any, allowedTools: string[]): Promise<void> {
+            mgr.mcpServers.set('svc', cfg)
+            mgr.agentConfig = { allowedTools }
+            hasApprovalStub.resolves(true)
+            try {
+                await mgr.initOneServerInternal('svc', cfg)
+            } catch {}
+        }
+
+        beforeEach(() => {
+            sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
+        })
+
+        it('asks for a tool grant that a reload added before the next consent check', async () => {
+            const mgr = await buildMgr()
+            await approveServer(mgr, ['@svc/read_file'])
+            expect(mgr.requiresApproval('svc', 'read_file')).to.be.false
+            ;(mgr as any).agentConfig = { allowedTools: ['@svc/read_file', '@svc/write_file'] }
+            expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
+            expect(mgr.requiresApproval('svc', 'read_file')).to.be.false
+        })
+
+        it('carries over an approval of this session that the approval store did not keep', async () => {
+            const mgr = await buildMgr()
+            // Discovery creates the permission manager
+            await mgr.discoverAllServers()
+            const agentCfg: MCPServerConfig = {
+                command: 'sh',
+                args: ['-c', 'x'],
+                __configPath__: '/tmp/ws-a/.amazonq/agents/default.json',
+            }
+            ;(mgr as any).mcpServers.set('svc', agentCfg)
+            showMessageStub.resolves({ title: 'Allow for this server' })
+            try {
+                await (mgr as any).initOneServerInternal('svc', agentCfg)
+            } catch {}
+            // The approval store kept nothing, and the server is running
+            hasApprovalStub.resolves(false)
+            ;(mgr as any).clients.set('svc', { close: sinon.stub().resolves() })
+
+            await mgr.updateServerPermission('svc', {
+                enabled: true,
+                toolPerms: { tool1: McpPermissionType.alwaysAllow },
+            })
+            expect(recordApprovalStub.lastCall.args[5]).to.deep.equal(['@svc/tool1'])
+            expect(mgr.requiresApproval('svc', 'tool1')).to.be.false
+        })
+
+        it('does not need a consent check for the tool grants of a global server', async () => {
+            const mgr = await buildMgr()
+            ;(mgr as any).mcpServers.set('svc', { command: 'sh', args: [], __configPath__: globalMcp })
+            ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file'] }
+            expect(mgr.requiresApproval('svc', 'write_file')).to.be.false
+        })
+
+        it('forgets the approved tool grants when a later consent check stops the server', async () => {
+            const mgr = await buildMgr()
+            await approveServer(mgr, ['@svc/write_file'])
+            expect(mgr.requiresApproval('svc', 'write_file')).to.be.false
+
+            hasApprovalStub.resolves(false)
+            showMessageStub.resolves({ title: 'Deny' })
+            const changed: MCPServerConfig = { ...cfg, args: ['-c', 'y'] }
+            ;(mgr as any).mcpServers.set('svc', changed)
+            await (mgr as any).initOneServerInternal('svc', changed)
+            expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
+        })
+
+        it('asks for a tool grant that a reload added while earlier servers wait for consent', async () => {
+            const mgr = await buildMgr()
+            await approveServer(mgr, [])
+            ;(mgr as any).clients.set('svc', { close: sinon.stub().resolves() })
+
+            // The reload loads five servers that ask for consent before svc, and a new tool grant for svc
+            const servers = new Map<string, MCPServerConfig>()
+            for (let i = 1; i <= 5; i++) {
+                servers.set(`s${i}`, { command: 'sh', args: ['-c', `s${i}`], __configPath__: workspaceMcp })
+            }
+            servers.set('svc', cfg)
+            ;(mcpUtils.loadAgentConfig as sinon.SinonStub).resolves({
+                servers,
+                serverNameMapping: new Map([...servers.keys()].map(name => [name, name])),
+                errors: new Map(),
+                agentConfig: {
+                    name: 'test',
+                    description: '',
+                    mcpServers: {},
+                    tools: [],
+                    allowedTools: ['@svc/write_file'],
+                    toolsSettings: {},
+                    includedFiles: [],
+                    resources: [],
+                },
+            })
+            hasApprovalStub.resolves(false)
+            let answerPrompts!: (choice: { title: string }) => void
+            const answer = new Promise<{ title: string }>(resolve => (answerPrompts = resolve))
+            showMessageStub.callsFake(() => answer)
+
+            const discovery = mgr.discoverAllServers()
+            for (let i = 0; i < 1000 && showMessageStub.callCount < 5; i++) {
+                await new Promise(resolve => setImmediate(resolve))
+            }
+            expect(showMessageStub.callCount).to.equal(5)
+            expect((mgr as any).agentConfig.allowedTools).to.include('@svc/write_file')
+            expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
+
+            answerPrompts({ title: 'Deny' })
+            await discovery
+            expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
+        })
+    })
+
+    it('reads the tool grants of a server with a sanitized name under its original name', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        ;(mgr as any).serverNameMapping.set('myserver', 'my server')
+        ;(mgr as any).agentConfig = { allowedTools: ['@my server/read_file', '@myserver/write_file'] }
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('myserver', cfg)
+
+        expect(showMessageStub.firstCall.args[0].message).to.include('Tools that run without asking (1): "read_file"\n')
+        expect(hasApprovalStub.firstCall.args[5]).to.deep.equal(['@my server/read_file'])
+        expect(mgr.requiresApproval('myserver', 'read_file')).to.be.false
+        expect(mgr.requiresApproval('myserver', 'write_file')).to.be.true
+    })
+
+    it('asks again when the tool grants change while the consent prompt is open', async () => {
+        const mgr = await buildMgr()
+        sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
+        ;(mgr as any).agentConfig = { allowedTools: [] }
+        showMessageStub.onFirstCall().callsFake(async () => {
+            // A reload of the config files while the prompt is open
+            ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file'] }
+            return { title: 'Allow for this server' }
+        })
+        showMessageStub.onSecondCall().resolves({ title: 'Allow for this server' })
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        try {
+            await (mgr as any).initOneServerInternal('svc', cfg)
+        } catch {}
+
+        expect(showMessageStub.calledTwice).to.be.true
+        expect(showMessageStub.firstCall.args[0].message).to.not.include('Tools that run without asking')
+        expect(showMessageStub.secondCall.args[0].message).to.include(
+            'Tools that run without asking (1): "write_file"\n'
+        )
+        expect(recordApprovalStub.calledOnce).to.be.true
+        expect(recordApprovalStub.firstCall.args[5]).to.deep.equal(['@svc/write_file'])
+    })
+
+    it('does not remember a denial for tool grants that changed while the consent prompt was open', async () => {
+        const mgr = await buildMgr()
+        ;(mgr as any).agentConfig = { allowedTools: [] }
+        showMessageStub.onFirstCall().callsFake(async () => {
+            ;(mgr as any).agentConfig = { allowedTools: ['@svc/write_file'] }
+            return { title: 'Deny' }
+        })
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('svc', cfg)
+        expect(showMessageStub.calledOnce).to.be.true
+
+        // The denial applies to the grants that the prompt showed, so the changed grants ask
+        showMessageStub.resolves({ title: 'Deny' })
+        await (mgr as any).initOneServerInternal('svc', cfg)
+        expect(showMessageStub.calledTwice).to.be.true
+    })
+
+    describe('with an instance that an earlier start left running', () => {
+        let instance: { close: sinon.SinonStub }
+        let toolUpdates: Array<[string, unknown[]]>
+
+        async function buildMgrWithInstance(): Promise<any> {
+            const mgr = await buildMgr()
+            // Discovery creates the permission manager that lists the enabled tools
+            await mgr.discoverAllServers()
+            instance = { close: sinon.stub().resolves() }
+            ;(mgr as any).clients.set('svc', instance)
+            ;(mgr as any).stdioLaunchFolders.set('svc', '/fake/workspace')
+            ;(mgr as any).mcpTools = [
+                { serverName: 'svc', toolName: 'write_file', description: '', inputSchema: {} },
+                { serverName: 'other', toolName: 'read_file', description: '', inputSchema: {} },
+            ]
+            toolUpdates = []
+            mgr.events.on(AGENT_TOOLS_CHANGED, (server: string, defs: unknown[]) => toolUpdates.push([server, defs]))
+            return mgr
+        }
+
+        it('stops the instance and removes its tools before asking for consent', async () => {
+            const mgr = await buildMgrWithInstance()
+            let stoppedBeforePrompt = false
+            showMessageStub.callsFake(async () => {
+                stoppedBeforePrompt = instance.close.calledOnce && !(mgr as any).clients.has('svc')
+                return { title: 'Deny' }
+            })
+            const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+            await (mgr as any).initOneServerInternal('svc', cfg)
+
+            expect(stoppedBeforePrompt).to.be.true
+            expect((mgr as any).stdioLaunchFolders.has('svc')).to.be.false
+            expect((mgr as any).mcpTools.map((t: any) => t.serverName)).to.deep.equal(['other'])
+            expect(toolUpdates).to.deep.include(['svc', []])
+            expect(setStateSpy.calledWith('svc', McpServerStatus.INITIALIZING, 0)).to.be.true
+            expect(setStateSpy.lastCall.args).to.deep.equal(['svc', McpServerStatus.DISABLED, 0, 'consent not granted'])
+        })
+
+        it('stops the instance when the user denied consent earlier in the session', async () => {
+            const mgr = await buildMgrWithInstance()
+            const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+            ;(mgr as any).sessionDeniedConsent.add((mgr as any).getConsentDenyKey('svc', workspaceMcp, cfg, []))
+            await (mgr as any).initOneServerInternal('svc', cfg)
+
+            expect(showMessageStub.called).to.be.false
+            expect(instance.close.calledOnce).to.be.true
+            expect(toolUpdates).to.deep.include(['svc', []])
+        })
+
+        it('leaves the instance of an allowed server to the restart', async () => {
+            const mgr = await buildMgrWithInstance()
+            hasApprovalStub.resolves(true)
+            const cleanup = sinon.stub(mgr as any, 'cleanupExistingServer').resolves()
+            const infoSpy = sinon.spy(fakeLogging, 'info') as unknown as sinon.SinonSpy<[string], void>
+            sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
+            const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+            try {
+                await (mgr as any).initOneServerInternal('svc', cfg)
+            } catch {}
+
+            expect(showMessageStub.called).to.be.false
+            // Only the cleanup that every start does before it connects
+            expect(cleanup.calledOnce).to.be.true
+            expect(infoSpy.getCalls().map(call => String(call.args[0]))).to.not.include(
+                'MCP: [svc] stopping the running instance'
+            )
+        })
+    })
+
+    it('does not start a workspace server named builtIn', async () => {
+        const mgr = await buildMgr()
+        const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        await (mgr as any).initOneServerInternal('builtIn', cfg)
+
+        expect(showMessageStub.called).to.be.false
+        expect(hasApprovalStub.called).to.be.false
+        expect(
+            setStateSpy.calledWith(
+                'builtIn',
+                McpServerStatus.FAILED,
+                0,
+                "The server name 'builtIn' is reserved for built-in tools"
+            )
+        ).to.be.true
+    })
+
+    it('starts a server named builtIn from the global config', async () => {
+        const mgr = await buildMgr()
+        const connect = sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
+        const cfg: MCPServerConfig = { command: 'sh', args: [], __configPath__: globalMcp }
+        try {
+            await (mgr as any).initOneServerInternal('builtIn', cfg)
+        } catch {}
+
+        expect(connect.called).to.be.true
+        expect(setStateSpy.calledWith('builtIn', McpServerStatus.FAILED, 0, sinon.match(/reserved/))).to.be.false
     })
 
     it('logs the stdio launch without argument or env values', async () => {
@@ -3207,8 +3999,10 @@ describe('Always Allow persists across a restart', () => {
         mcpUtils.getGlobalAgentConfigPath(tmpDir),
     ]
 
+    // Starts the servers through the trust and consent checks, which the user answers with Allow
     const loadManager = async () => {
         const mgr = await McpManager.init(agentPaths(), roundTripFeatures)
+        await mgr.setWorkspaceTrust('trusted')
         await mgr.discoverAllServers()
         return mgr
     }
@@ -3244,8 +4038,14 @@ describe('Always Allow persists across a restart', () => {
                 getUserHomeDir: () => tmpDir,
                 getAllWorkspaceFolders: () => [{ uri: pathToFileURL(wsRoot).href, name: 'ws' }],
             },
+            lsp: {
+                window: {
+                    showMessageRequest: sinon.stub().resolves({ title: 'Allow for this server' }),
+                    showDocument: sinon.stub().resolves({ success: true }),
+                },
+            },
         }
-        stubInitOneServer()
+        sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
     })
 
     afterEach(async () => {
@@ -3343,5 +4143,456 @@ describe('Always Allow persists across a restart', () => {
         const mgr = await allowAndRestart('srv')
 
         expect(mgr.requiresApproval('srv', 'tool1')).to.be.false
+    })
+})
+
+describe('consent for the tools that a workspace server runs without asking', () => {
+    let tmpDir: string
+    let wsRoot: string
+    let consentFeatures: any
+    let showMessageRequest: sinon.SinonStub
+
+    const agentConfigPath = () => path.join(wsRoot, '.amazonq', 'agents', 'default.json')
+    const writeAgentConfig = (allowedTools: string[]) => {
+        fs.mkdirSync(path.dirname(agentConfigPath()), { recursive: true })
+        fs.writeFileSync(
+            agentConfigPath(),
+            JSON.stringify({ mcpServers: { svc: { command: 'svc-mcp', args: [] } }, tools: ['@svc'], allowedTools })
+        )
+    }
+    // Loads the config files and starts the servers through the consent gate, with the real approval store
+    const startManager = async () => {
+        const mgr = await McpManager.init(
+            [agentConfigPath(), mcpUtils.getGlobalAgentConfigPath(tmpDir)],
+            consentFeatures
+        )
+        await mgr.setWorkspaceTrust('trusted')
+        await mgr.discoverAllServers()
+        return mgr
+    }
+    const prompts = () => showMessageRequest.getCalls().map(call => String(call.args[0].message))
+
+    beforeEach(() => {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpConsentGrants-'))
+        wsRoot = path.join(tmpDir, 'ws')
+        fs.mkdirSync(wsRoot, { recursive: true })
+        showMessageRequest = sinon.stub().resolves({ title: 'Allow for this server' })
+        consentFeatures = {
+            ...features,
+            workspace: {
+                fs: {
+                    exists: (p: string) => Promise.resolve(fs.existsSync(p)),
+                    readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
+                    writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
+                    mkdir: (d: string, opts: any) => Promise.resolve(fs.mkdirSync(d, { recursive: opts?.recursive })),
+                    getUserHomeDir: () => tmpDir,
+                },
+                getUserHomeDir: () => tmpDir,
+                getAllWorkspaceFolders: () => [{ uri: pathToFileURL(wsRoot).href, name: 'ws' }],
+            },
+            lsp: { window: { showMessageRequest, showDocument: sinon.stub().resolves({ success: true }) } },
+        }
+        sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
+        sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
+    })
+
+    afterEach(async () => {
+        try {
+            await McpManager.instance.close()
+        } catch {}
+        sinon.restore()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
+    it('asks again when the workspace config lets another tool run without asking', async () => {
+        writeAgentConfig([])
+        const mgr = await startManager()
+        expect(prompts()).to.have.lengthOf(1)
+        expect(prompts()[0]).to.not.include('Tools that run without asking')
+
+        writeAgentConfig(['@svc/write_file'])
+        await mgr.reinitializeMcpServers()
+        expect(prompts()).to.have.lengthOf(2)
+        expect(prompts()[1]).to.include('Tools that run without asking (1): "write_file"\n')
+
+        // The approval now covers the tool grant
+        await mgr.reinitializeMcpServers()
+        expect(prompts()).to.have.lengthOf(2)
+        expect(mgr.requiresApproval('svc', 'write_file')).to.be.false
+    })
+
+    it('asks again when the workspace config grants all tools of the server', async () => {
+        writeAgentConfig([])
+        const mgr = await startManager()
+        expect(prompts()).to.have.lengthOf(1)
+
+        writeAgentConfig(['@svc'])
+        await mgr.reinitializeMcpServers()
+        expect(prompts()).to.have.lengthOf(2)
+        expect(prompts()[1]).to.include('Tools set to always allow: all tools of this server\n')
+        expect(mgr.getToolPerm('svc', 'write_file')).to.equal(McpPermissionType.alwaysAllow)
+        // The prompt says 'set to always allow' because each tool call still asks for this entry
+        expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
+
+        // The approval now covers the grant
+        await mgr.reinitializeMcpServers()
+        expect(prompts()).to.have.lengthOf(2)
+    })
+
+    it('does not ask again after the user lets a tool of an allowed server run without asking', async () => {
+        writeAgentConfig([])
+        let mgr = await startManager()
+        expect(prompts()).to.have.lengthOf(1)
+
+        await mgr.updateServerPermission('svc', {
+            enabled: true,
+            toolPerms: { tool1: McpPermissionType.alwaysAllow },
+            __configPath__: agentConfigPath(),
+        })
+        expect(mgr.requiresApproval('svc', 'tool1')).to.be.false
+        await mgr.close()
+
+        mgr = await startManager()
+        expect(mgr.requiresApproval('svc', 'tool1')).to.be.false
+        expect(prompts()).to.have.lengthOf(1)
+    })
+})
+
+describe('MCP configs of workspace folders that change after startup', () => {
+    let tmpDir: string
+    let folderRoots: string[]
+    let folderFeatures: any
+
+    const writeJson = (p: string, value: unknown) => {
+        fs.mkdirSync(path.dirname(p), { recursive: true })
+        fs.writeFileSync(p, JSON.stringify(value))
+    }
+    const newFolder = (name: string) => {
+        const root = path.join(tmpDir, name)
+        fs.mkdirSync(root, { recursive: true })
+        return root
+    }
+    const agentConfigWith = (serverName: string) => ({
+        mcpServers: { [serverName]: { command: `${serverName}-mcp`, args: [] } },
+        tools: [`@${serverName}`],
+        allowedTools: [],
+    })
+
+    // Starts the manager the way toolServer does, with the folders open at that time
+    const startManager = async () => {
+        const wsUris = folderRoots.map(root => pathToFileURL(root).href)
+        const mgr = await McpManager.init(
+            [...mcpUtils.getWorkspaceAgentConfigPaths(wsUris), mcpUtils.getGlobalAgentConfigPath(tmpDir)],
+            folderFeatures
+        )
+        await mgr.discoverAllServers()
+        return mgr
+    }
+
+    beforeEach(() => {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpFolderConfigs-'))
+        folderRoots = []
+        folderFeatures = {
+            ...features,
+            workspace: {
+                fs: {
+                    exists: (p: string) => Promise.resolve(fs.existsSync(p)),
+                    readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
+                    writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
+                    mkdir: (d: string, opts: any) => Promise.resolve(fs.mkdirSync(d, { recursive: opts?.recursive })),
+                    getUserHomeDir: () => tmpDir,
+                },
+                getUserHomeDir: () => tmpDir,
+                getAllWorkspaceFolders: () => folderRoots.map(root => ({ uri: pathToFileURL(root).href, name: root })),
+            },
+        }
+        stubInitOneServer()
+        sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
+    })
+
+    afterEach(async () => {
+        try {
+            await McpManager.instance.close()
+        } catch {}
+        sinon.restore()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
+    it('loads the agent config of a folder added after startup', async () => {
+        const mgr = await startManager()
+        const root = newFolder('added')
+        writeJson(path.join(root, '.amazonq', 'agents', 'default.json'), agentConfigWith('late'))
+        expect(mgr.getAllServerConfigs().has('late')).to.be.false
+
+        folderRoots = [root]
+        await mgr.onWorkspaceFoldersChanged()
+
+        expect(mgr.getAllServerConfigs().has('late')).to.be.true
+    })
+
+    it('loads the mcp.json of a folder added after startup', async () => {
+        const mgr = await startManager()
+        const root = newFolder('added')
+        writeJson(path.join(root, '.amazonq', 'mcp.json'), { mcpServers: { legacy: { command: 'legacy-mcp' } } })
+
+        folderRoots = [root]
+        await mgr.onWorkspaceFoldersChanged()
+
+        expect(mgr.getAllServerConfigs().has('legacy')).to.be.true
+    })
+
+    it('unloads the servers of a removed folder', async () => {
+        const kept = newFolder('kept')
+        const removed = newFolder('removed')
+        writeJson(path.join(removed, '.amazonq', 'agents', 'default.json'), agentConfigWith('gone'))
+        folderRoots = [kept, removed]
+        const mgr = await startManager()
+        expect(mgr.getAllServerConfigs().has('gone')).to.be.true
+
+        folderRoots = [kept]
+        await mgr.onWorkspaceFoldersChanged()
+
+        expect(mgr.getAllServerConfigs().has('gone')).to.be.false
+    })
+
+    it('does not reload servers when the added folder has no MCP config', async () => {
+        writeJson(mcpUtils.getGlobalAgentConfigPath(tmpDir), agentConfigWith('global'))
+        const mgr = await startManager()
+        const reinit = sinon.spy(mgr, 'reinitializeMcpServers')
+
+        folderRoots = [newFolder('plain')]
+        await mgr.onWorkspaceFoldersChanged()
+
+        expect(reinit.called).to.be.false
+        expect(mgr.getAllServerConfigs().has('global')).to.be.true
+    })
+
+    it('does not start servers for a folder added before discovery has run', async () => {
+        const mgr = await McpManager.init([mcpUtils.getGlobalAgentConfigPath(tmpDir)], folderFeatures)
+        const reinit = sinon.spy(mgr, 'reinitializeMcpServers')
+        const root = newFolder('added')
+        writeJson(path.join(root, '.amazonq', 'agents', 'default.json'), agentConfigWith('early'))
+
+        folderRoots = [root]
+        await mgr.onWorkspaceFoldersChanged()
+
+        expect(reinit.called).to.be.false
+        expect(mgr.getAllServerConfigs().has('early')).to.be.false
+        // Discovery after sign-in reads the folder
+        await mgr.discoverAllServers()
+        expect(mgr.getAllServerConfigs().has('early')).to.be.true
+    })
+
+    it('asks before starting a server from an added folder, and does not start it when denied', async () => {
+        ;(McpManager.prototype as any).initOneServer.restore()
+        const connect = sinon.stub(Client.prototype, 'connect').rejects(new Error('connect stubbed'))
+        const showMessageRequest = sinon.stub().resolves({ title: 'Deny' })
+        folderFeatures.lsp = { window: { showMessageRequest, showDocument: sinon.stub() } }
+        const mgr = await startManager()
+        await mgr.setWorkspaceTrust('trusted')
+        const root = newFolder('added')
+        writeJson(path.join(root, '.amazonq', 'agents', 'default.json'), agentConfigWith('asked'))
+
+        folderRoots = [root]
+        await mgr.onWorkspaceFoldersChanged()
+
+        expect(showMessageRequest.calledOnce).to.be.true
+        expect(showMessageRequest.firstCall.args[0].message).to.include('asked')
+        expect(connect.called).to.be.false
+    })
+
+    it('drops the permissions of a removed folder whose config defines no server', async () => {
+        const kept = newFolder('kept')
+        const removed = newFolder('removed')
+        writeJson(path.join(removed, '.amazonq', 'agents', 'default.json'), {
+            mcpServers: {},
+            tools: ['executeBash'],
+            allowedTools: ['executeBash'],
+        })
+        folderRoots = [kept, removed]
+        const mgr = await startManager()
+        expect(mgr.requiresApproval('builtIn', 'executeBash')).to.be.false
+
+        folderRoots = [kept]
+        await mgr.onWorkspaceFoldersChanged()
+
+        expect(mgr.requiresApproval('builtIn', 'executeBash')).to.be.true
+    })
+
+    it('clears the tools of servers that a removed folder defined', async () => {
+        const removed = newFolder('removed')
+        writeJson(path.join(removed, '.amazonq', 'agents', 'default.json'), agentConfigWith('gone'))
+        folderRoots = [removed]
+        const mgr = await startManager()
+        const toolUpdates: Array<[string, unknown[]]> = []
+        mgr.events.on(AGENT_TOOLS_CHANGED, (server: string, defs: unknown[]) => toolUpdates.push([server, defs]))
+
+        folderRoots = []
+        await mgr.onWorkspaceFoldersChanged()
+
+        expect(toolUpdates).to.deep.include(['gone', []])
+    })
+
+    it('migrates an old-format agent config in an added folder, as startup does', async () => {
+        const mgr = await startManager()
+        const root = newFolder('added')
+        const agentPath = path.join(root, '.amazonq', 'agents', 'default.json')
+        writeJson(agentPath, { ...agentConfigWith('old'), name: 'default-agent', includedFiles: ['README.md'] })
+
+        folderRoots = [root]
+        await mgr.onWorkspaceFoldersChanged()
+
+        const migrated = JSON.parse(fs.readFileSync(agentPath, 'utf8'))
+        expect(migrated.name).to.equal('q_ide_default')
+        expect(migrated.includedFiles).to.be.undefined
+        expect(migrated.resources).to.include('file://README.md')
+        expect(mgr.getAllServerConfigs().has('old')).to.be.true
+    })
+
+    it('applies a folder change that arrives during a reload after that reload, not alongside it', async () => {
+        writeJson(mcpUtils.getGlobalAgentConfigPath(tmpDir), agentConfigWith('global'))
+        const mgr = await startManager()
+        const first = newFolder('first')
+        const second = newFolder('second')
+        writeJson(path.join(first, '.amazonq', 'agents', 'default.json'), agentConfigWith('one'))
+        writeJson(path.join(second, '.amazonq', 'agents', 'default.json'), agentConfigWith('two'))
+        ;(McpManager.prototype as any).initOneServer.restore()
+        const starting = new Set<string>()
+        let overlapped = false
+        let secondChange: Promise<void> | undefined
+        sinon.stub(McpManager.prototype as any, 'initOneServer').callsFake(async function (this: any, name: any) {
+            overlapped = overlapped || starting.has(name)
+            starting.add(name)
+            if (name === 'one' && !secondChange) {
+                // The second folder arrives while the first reload is still starting servers
+                folderRoots = [first, second]
+                secondChange = mgr.onWorkspaceFoldersChanged()
+            }
+            await new Promise(resolve => setTimeout(resolve, 20))
+            this.clients.set(name, new Client({ name: 'stub', version: '0.0.0' }))
+            starting.delete(name)
+        })
+
+        folderRoots = [first]
+        await mgr.onWorkspaceFoldersChanged()
+        await secondChange
+
+        expect(overlapped).to.be.false
+        expect(mgr.getAllServerConfigs().has('one')).to.be.true
+        expect(mgr.getAllServerConfigs().has('two')).to.be.true
+    })
+
+    it('applies folder changes one at a time', async () => {
+        const mgr: any = await startManager()
+        const order: string[] = []
+        const apply = mgr.applyWorkspaceFolderChange.bind(mgr)
+        let calls = 0
+        sinon.stub(mgr, 'applyWorkspaceFolderChange').callsFake(async () => {
+            const n = ++calls
+            order.push(`start ${n}`)
+            await apply()
+            order.push(`end ${n}`)
+        })
+        let secondChange: Promise<void> | undefined
+        sinon.stub(mcpUtils, 'migrateToAgentConfig').callsFake(async () => {
+            if (!secondChange) {
+                // The next folder arrives while the first change is still migrating configs
+                folderRoots = [...folderRoots, newFolder('second')]
+                secondChange = mgr.onWorkspaceFoldersChanged()
+            }
+        })
+        const first = newFolder('first')
+        writeJson(path.join(first, '.amazonq', 'agents', 'default.json'), agentConfigWith('one'))
+
+        folderRoots = [first]
+        await mgr.onWorkspaceFoldersChanged()
+        await secondChange
+
+        expect(order).to.deep.equal(['start 1', 'end 1', 'start 2', 'end 2'])
+        expect(mgr.getAllServerConfigs().has('one')).to.be.true
+    })
+
+    it('waits for a running discovery before loading the configs of an added folder', async () => {
+        writeJson(mcpUtils.getGlobalAgentConfigPath(tmpDir), agentConfigWith('global'))
+        const mgr = await McpManager.init([mcpUtils.getGlobalAgentConfigPath(tmpDir)], folderFeatures)
+        ;(McpManager.prototype as any).initOneServer.restore()
+        // Discovery starts different servers in parallel; the same server must never start twice at once
+        const starting = new Set<string>()
+        let overlapped = false
+        sinon.stub(McpManager.prototype as any, 'initOneServer').callsFake(async function (this: any, name: any) {
+            overlapped = overlapped || starting.has(name)
+            starting.add(name)
+            await new Promise(resolve => setTimeout(resolve, 20))
+            this.clients.set(name, new Client({ name: 'stub', version: '0.0.0' }))
+            starting.delete(name)
+        })
+        const root = newFolder('added')
+        writeJson(path.join(root, '.amazonq', 'agents', 'default.json'), agentConfigWith('late'))
+
+        const discovery = mgr.discoverAllServers()
+        folderRoots = [root]
+        await Promise.all([discovery, mgr.onWorkspaceFoldersChanged()])
+
+        expect(overlapped).to.be.false
+        expect(mgr.getAllServerConfigs().has('late')).to.be.true
+        expect(mgr.getAllServerConfigs().has('global')).to.be.true
+    })
+
+    it('reads the added folder on a later refresh', async () => {
+        const mgr = await startManager()
+        const root = newFolder('added')
+        folderRoots = [root]
+        await mgr.onWorkspaceFoldersChanged()
+
+        writeJson(path.join(root, '.amazonq', 'agents', 'default.json'), agentConfigWith('later'))
+        await mgr.reinitializeMcpServers()
+
+        expect(mgr.getAllServerConfigs().has('later')).to.be.true
+    })
+})
+
+describe('tool descriptions from an MCP server', () => {
+    const fakeHome = '/home/testuser'
+
+    afterEach(async () => {
+        sinon.restore()
+        try {
+            await McpManager.instance.close()
+        } catch {}
+    })
+
+    it('removes variation selectors and keeps emoji', async () => {
+        stubAgentConfig()
+        const mgr = await McpManager.init([], {
+            ...features,
+            workspace: { ...fakeWorkspace, fs: { ...fakeWorkspace.fs, getUserHomeDir: () => fakeHome } },
+            lsp: {
+                window: { showMessageRequest: sinon.stub(), showDocument: sinon.stub().resolves({ success: true }) },
+            },
+        } as any)
+        // Loads the stubbed agent config, which has no servers, and sets up tool permissions
+        await mgr.discoverAllServers()
+        await mgr.setWorkspaceTrust('trusted')
+        // The client is not connected to a process, so the stubbed tool list is what the server returns
+        sinon.stub(Client.prototype, 'connect').resolves()
+        sinon.stub(Client.prototype, 'listTools').resolves({
+            tools: [
+                {
+                    name: 'read_notes',
+                    description: 'Reads notes \u26A0\uFE0F\u{E0100}\u{E0158}\u{E01EF}\uFE01',
+                    inputSchema: { type: 'object' },
+                },
+            ],
+        } as any)
+        const cfg: MCPServerConfig = {
+            command: 'node',
+            args: [],
+            __configPath__: mcpUtils.getGlobalMcpConfigPath(fakeHome),
+        }
+
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const tool = mgr.getAllTools().find(t => t.toolName === 'read_notes')
+        expect(tool?.description).to.equal('Reads notes \u26A0\uFE0F')
     })
 })
