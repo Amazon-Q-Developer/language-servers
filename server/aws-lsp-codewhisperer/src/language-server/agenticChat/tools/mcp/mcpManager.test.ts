@@ -1361,6 +1361,70 @@ describe('updateServerPermission()', () => {
         expect((mgr as any).agentConfig.allowedTools).to.not.include('@unknown-scope/inspect')
     })
 
+    it('expands a global wildcard for servers from each global config file', async () => {
+        const home = '/home/testuser'
+        const globalAgentPath = mcpUtils.getGlobalAgentConfigPath(home)
+        const { URI } = require('vscode-uri')
+        const configPaths: Record<string, string> = {
+            legacy: mcpUtils.getGlobalMcpConfigPath(home),
+            persona: mcpUtils.getGlobalPersonaConfigPath(home),
+            uri: URI.file(globalAgentPath).toString(),
+        }
+        const servers = new Map<string, MCPServerConfig>(
+            Object.entries(configPaths).map(([name, configPath]) => [
+                name,
+                { command: name, args: [], disabled: false, __configPath__: configPath },
+            ])
+        )
+        sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
+            servers,
+            serverNameMapping: new Map([...servers.keys()].map(name => [name, name])),
+            errors: new Map(),
+            agentConfig: {
+                name: 'test-agent',
+                description: 'Test agent',
+                mcpServers: Object.fromEntries(servers),
+                tools: ['*'],
+                allowedTools: ['*'],
+                toolsSettings: {},
+                includedFiles: [],
+                resources: [],
+            },
+        })
+        stubInitOneServer()
+        const homeFeatures = {
+            ...features,
+            workspace: {
+                ...fakeWorkspace,
+                fs: { ...fakeWorkspace.fs, getUserHomeDir: () => home },
+                getUserHomeDir: () => home,
+            },
+        }
+        await McpManager.init([globalAgentPath], homeFeatures)
+        const mgr = McpManager.instance
+        await mgr.discoverAllServers()
+        ;(mgr as any).mcpTools = [...servers.keys()].flatMap(serverName =>
+            ['read', 'write'].map(toolName => ({ serverName, toolName, description: '', inputSchema: {} }))
+        )
+
+        await mgr.updateServerPermission('persona', {
+            enabled: true,
+            toolPerms: { write: McpPermissionType.ask },
+            __configPath__: globalAgentPath,
+        })
+
+        expect(mgr.requiresApproval('persona', 'write')).to.be.true
+        for (const [serverName, toolName] of [
+            ['legacy', 'read'],
+            ['legacy', 'write'],
+            ['persona', 'read'],
+            ['uri', 'read'],
+            ['uri', 'write'],
+        ]) {
+            expect(mgr.requiresApproval(serverName, toolName), `${serverName}/${toolName}`).to.be.false
+        }
+    })
+
     it('does not expand a global wildcard when a workspace tool changes to ask', async () => {
         const { mgr, workspacePath } = await loadMixedScopeManager()
 

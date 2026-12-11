@@ -14,7 +14,7 @@ export class AgentPermissionManager {
         private getAvailableTools?: (serverName: string) => string[],
         private getAllAvailableServers?: () => string[],
         private getAllBuiltinTools?: () => string[],
-        /** Whether an allowedTools wildcard may become exact grants for this server. */
+        /** Whether an allowedTools wildcard may become exact grants for this server. Without it, none may. */
         private includeServerInAllowedWildcardExpansion: (serverName: string) => boolean = () => false
     ) {}
 
