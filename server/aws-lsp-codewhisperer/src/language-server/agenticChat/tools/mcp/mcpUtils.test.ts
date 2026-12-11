@@ -1816,6 +1816,19 @@ describe('loadAgentConfig permission entries from a workspace agent config', () 
         expect(errors.get(wsAgentPath)).to.match(/^Ignored 2 permission entries: /)
     })
 
+    it('ignores an allowedTools wildcard for a server that the workspace config defines', async () => {
+        await writeJson(wsAgentPath, {
+            mcpServers: { svc: { command: 'svc-mcp', args: [] } },
+            tools: ['@svc'],
+            allowedTools: ['@svc/*', '@svc/read_*', '@svc/write_file'],
+        })
+
+        const { agentConfig } = await load()
+
+        expect(agentConfig.allowedTools).to.include('@svc/write_file')
+        expect(agentConfig.allowedTools.filter(tool => tool.includes('*'))).to.deep.equal([])
+    })
+
     it('does not return the "*" that a workspace config limits to its own servers as an error', async () => {
         await writeJson(wsAgentPath, { tools: ['*'] })
 
