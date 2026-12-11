@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.0.137](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-codewhisperer/v0.0.136...lsp-codewhisperer/v0.0.137) (2026-12-11)
+
+
+### Bug Fixes
+
+* **amazonq:** include tool permissions in the consent for workspace MCP servers ([#3122](https://github.com/Amazon-Q-Developer/language-servers/issues/3122)) ([91e7165](https://github.com/Amazon-Q-Developer/language-servers/commit/91e716535ed2e1db7d6993c4f880010340782fdb))
+* **amazonq:** stricter checks for chat file links and configuration files ([91e7165](https://github.com/Amazon-Q-Developer/language-servers/commit/91e716535ed2e1db7d6993c4f880010340782fdb))
+
 ## [0.0.136](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-codewhisperer/v0.0.135...lsp-codewhisperer/v0.0.136) (2026-12-04)
 
 
