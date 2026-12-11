@@ -140,6 +140,10 @@ export class McpManager {
     private registryUrlProvided: boolean = false
     private isPeriodicSync: boolean = false
     private sessionDeniedConsent = new Set<string>()
+    // The tool grants that the user approved for each workspace-scoped server: in its consent check, or by changing
+    // the permissions of the approved server. requiresApproval honors no other grant for such a server, so a grant
+    // that a config reload adds waits for the server's next consent check.
+    private readonly consentedToolGrants = new Map<string, readonly string[]>()
     private workspaceTrust: WorkspaceTrustState = 'prompt'
     // Folders the user declined in the folder prompt, kept for the language server session
     private readonly sessionDeniedFolders = new Set<string>()
@@ -935,6 +939,7 @@ export class McpManager {
                     break
                 }
             }
+            this.consentedToolGrants.set(serverName, toolGrants)
         }
 
         // With no workspace folder open, start in an empty Amazon Q directory rather than inheriting the
@@ -1860,6 +1865,7 @@ export class McpManager {
         this.mcpServers.clear()
         this.mcpServerStates.clear()
         this.sessionDeniedConsent.clear()
+        this.consentedToolGrants.clear()
         this.resourceSources = new Map()
         this.loadedWorkspaceConfigs.clear()
         this.serversAwaitingTrust.clear()
@@ -1950,7 +1956,6 @@ export class McpManager {
 
             // Update the agent config from the permission manager
             this.agentConfig = this.permissionManager.getAgentConfig()
-            await this.keepApprovalForChangedToolGrants(serverName, serverConfig, previousToolGrants)
 
             if (isLegacyMcpServer) {
                 // For legacy MCP servers, save permissions to agent config file and update MCP config for enable/disable
@@ -2034,6 +2039,9 @@ export class McpManager {
                 }
             }
 
+            // After the saves, so a failed save leaves the approval of the grants that are still on disk
+            await this.keepApprovalForChangedToolGrants(serverName, serverConfig, previousToolGrants)
+
             // enable/disable server
             if (this.isServerDisabled(serverName)) {
                 const client = this.clients.get(serverName)
@@ -2069,7 +2077,16 @@ export class McpManager {
         // Get unsanitized server name for prefix
         const unsanitizedServerName = this.serverNameMapping.get(server) || server
         const toolId = `@${unsanitizedServerName}/${tool}`
-        return !this.agentConfig.allowedTools.includes(toolId)
+        return !this.agentConfig.allowedTools.includes(toolId) || !this.isConsentedToolGrant(server, toolId)
+    }
+
+    /** False for a tool grant of a workspace-scoped server that the user has not approved */
+    private isConsentedToolGrant(serverName: string, toolGrant: string): boolean {
+        const cfg = this.mcpServers.get(serverName)
+        if (!cfg || !this.getWorkspaceConfigPath(cfg)) {
+            return true
+        }
+        return this.consentedToolGrants.get(serverName)?.includes(toolGrant) ?? false
     }
 
     /** The allowedTools entries for this server: '@server' for all of its tools, '@server/tool' for one tool */
@@ -2125,8 +2142,12 @@ export class McpManager {
         return `${serverName}|${configPath}|${fingerprintServerConfig(cfg, toolGrants)}`
     }
 
-    /** Stop the server's running instance, if there is one, and remove its tools. Returns true if there was one. */
+    /**
+     * Stop the server's running instance, if there is one, and remove its tools. Forgets the server's approved tool
+     * grants either way. Returns true if there was an instance.
+     */
     private async stopRunningInstance(serverName: string): Promise<boolean> {
+        this.consentedToolGrants.delete(serverName)
         const hasInstance =
             this.clients.has(serverName) ||
             this.processPids.has(serverName) ||
@@ -2177,6 +2198,7 @@ export class McpManager {
         const { workspace, logging } = this.features
         if (await hasApproval(workspace, logging, serverName, cfg, configPath, previousToolGrants)) {
             await recordApproval(workspace, logging, serverName, cfg, configPath, toolGrants)
+            this.consentedToolGrants.set(serverName, toolGrants)
             logging.info(
                 `MCP: kept consent for workspace-scoped server '${serverName}' after its tool permissions changed`
             )
