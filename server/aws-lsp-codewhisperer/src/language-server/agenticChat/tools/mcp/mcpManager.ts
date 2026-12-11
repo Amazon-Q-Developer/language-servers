@@ -40,8 +40,7 @@ import {
     getGlobalAgentConfigPath,
     getWorkspaceAgentConfigPaths,
     getWorkspaceMcpConfigPaths,
-    getGlobalMcpConfigPath,
-    getGlobalPersonaConfigPath,
+    isGlobalConfigPath,
     normalizePathFromUri,
     DEFAULT_TOOL_EXEC_TIMEOUT_MS,
     isUsableToolExecTimeout,
@@ -2184,18 +2183,16 @@ export class McpManager {
         return true
     }
 
-    /** The config path of a server from a workspace config, or undefined for a server from a global config */
+    /**
+     * The config path of a server from a workspace config, or undefined for a server from a global config. The
+     * config loaders use the same check when they decide which permissions a config file can grant.
+     */
     private getWorkspaceConfigPath(cfg: MCPServerConfig): string | undefined {
         const configPath = cfg.__configPath__
             ? normalizePathFromUri(cfg.__configPath__, this.features.logging)
             : undefined
         const home = this.features.workspace.fs.getUserHomeDir()
-        const globalPaths = [
-            getGlobalMcpConfigPath(home),
-            getGlobalAgentConfigPath(home),
-            getGlobalPersonaConfigPath(home),
-        ]
-        return configPath && !globalPaths.includes(configPath) ? configPath : undefined
+        return configPath && !isGlobalConfigPath(configPath, home) ? configPath : undefined
     }
 
     /**
@@ -2426,11 +2423,9 @@ export class McpManager {
      */
     public isServerGlobal(serverName: string): boolean {
         const config = this.mcpServers.get(serverName)
-        if (!config) return false
+        if (!config?.__configPath__) return false
 
-        const globalAgentPath = getGlobalAgentConfigPath(this.features.workspace.fs.getUserHomeDir())
-        const globalMcpPath = getGlobalMcpConfigPath(this.features.workspace.fs.getUserHomeDir())
-        return config.__configPath__ === globalAgentPath || config.__configPath__ === globalMcpPath
+        return isGlobalConfigPath(config.__configPath__, this.features.workspace.fs.getUserHomeDir())
     }
 
     public setToolNameMapping(mapping: Map<string, { serverName: string; toolName: string }>): void {
