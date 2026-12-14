@@ -2882,7 +2882,7 @@ describe('AgenticChatController', () => {
                 const modelBody = 'const who = "👩💻"\nconst word = "coop"\nconst m = 3'
                 const afterRestoredLine = { start: modelBody.indexOf('const m'), end: modelBody.length }
                 const insideLine = { start: modelBody.indexOf('word'), end: modelBody.indexOf('\nconst m') }
-                const references = [afterRestoredLine, insideLine].map(recommendationContentSpan => ({
+                const references = [afterRestoredLine, insideLine, undefined].map(recommendationContentSpan => ({
                     licenseName: 'MIT',
                     repository: 'example',
                     recommendationContentSpan,
@@ -2899,13 +2899,18 @@ describe('AgenticChatController', () => {
 
                 // The first line is restored; the line that a reference starts inside is left as the model wrote it
                 assert.strictEqual(result.body, 'const who = "👩\u200D💻"\nconst word = "coop"\nconst m = 3')
+                // A reference without a span stays without one
                 const covered = (chatResult: InlineChatResult) =>
                     chatResult.codeReference?.map(({ recommendationContentSpan: span }) =>
-                        chatResult.body?.slice(span?.start, span?.end)
+                        span ? chatResult.body?.slice(span.start, span.end) : span
                     )
-                assert.deepStrictEqual(covered(result), ['const m = 3', 'word = "coop"'])
+                assert.deepStrictEqual(covered(result), ['const m = 3', 'word = "coop"', undefined])
                 const progress = (testFeatures.lsp.sendProgress as sinon.SinonStub).getCalls().map(call => call.args[2])
-                assert.deepStrictEqual(covered(progress[progress.length - 1]), ['const m = 3', 'word = "coop"'])
+                assert.deepStrictEqual(covered(progress[progress.length - 1]), [
+                    'const m = 3',
+                    'word = "coop"',
+                    undefined,
+                ])
             })
 
             it('leave the body unchanged when the selection cannot be read', async () => {
