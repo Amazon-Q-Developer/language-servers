@@ -3669,6 +3669,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Allow for this server' })
         const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        ;(mgr as any).mcpServers.set('svc', cfg)
         try {
             await (mgr as any).initOneServerInternal('svc', cfg)
         } catch {}
@@ -3683,6 +3684,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         }
         showMessageStub.resolves({ title: 'Allow for this server' })
         const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        ;(mgr as any).mcpServers.set('svc', cfg)
         try {
             await (mgr as any).initOneServerInternal('svc', cfg)
         } catch {}
@@ -4320,6 +4322,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         })
         showMessageStub.onSecondCall().resolves({ title: 'Allow for this server' })
         const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+        ;(mgr as any).mcpServers.set('svc', cfg)
         try {
             await (mgr as any).initOneServerInternal('svc', cfg)
         } catch {}
@@ -4348,6 +4351,57 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         showMessageStub.resolves({ title: 'Deny' })
         await (mgr as any).initOneServerInternal('svc', cfg)
         expect(showMessageStub.calledTwice).to.be.true
+    })
+
+    describe('a consent prompt that is answered after its server changed', () => {
+        const startedCfg = (): MCPServerConfig => ({ command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp })
+        const changes: Array<[string, (mgr: any) => void]> = [
+            ['is deleted', mgr => mgr.mcpServers.delete('svc')],
+            ['is turned off', mgr => (mgr.mcpServers.get('svc').disabled = true)],
+            [
+                'is saved with another configuration',
+                mgr => mgr.mcpServers.set('svc', { ...startedCfg(), args: ['-c', 'y'] }),
+            ],
+        ]
+        for (const [change, applyChange] of changes) {
+            it(`records no approval and starts nothing when the server ${change} while the prompt is open`, async () => {
+                const mgr = await buildMgr()
+                const start = sinon.stub(mgr as any, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
+                const cfg = startedCfg()
+                ;(mgr as any).mcpServers.set('svc', cfg)
+                showMessageStub.callsFake(async () => {
+                    applyChange(mgr)
+                    return { title: 'Allow for this server' }
+                })
+
+                await (mgr as any).initOneServer('svc', cfg)
+
+                sinon.assert.calledOnce(showMessageStub)
+                sinon.assert.notCalled(recordApprovalStub)
+                sinon.assert.notCalled(start)
+                expect((mgr as any).clients.has('svc')).to.be.false
+                expect(mgr.getAllTools().filter((tool: { serverName: string }) => tool.serverName === 'svc')).to.be
+                    .empty
+                expect((mgr as any).consentedToolGrants.has('svc')).to.be.false
+            })
+        }
+
+        it('starts the server and records the approval when nothing changed while the prompt was open', async () => {
+            const mgr = await buildMgr()
+            const start = sinon.stub(mgr as any, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
+            const cfg = startedCfg()
+            ;(mgr as any).mcpServers.set('svc', cfg)
+            showMessageStub.resolves({ title: 'Allow for this server' })
+
+            const error = await (mgr as any).initOneServer('svc', cfg).then(
+                () => undefined,
+                (e: Error) => e
+            )
+
+            expect(error?.message).to.equal('PASSED_THE_GATE')
+            sinon.assert.calledOnce(recordApprovalStub)
+            sinon.assert.calledOnce(start)
+        })
     })
 
     describe('with an instance that an earlier start left running', () => {
@@ -4406,6 +4460,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
             const infoSpy = sinon.spy(fakeLogging, 'info') as unknown as sinon.SinonSpy<[string], void>
             sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
             const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+            ;(mgr as any).mcpServers.set('svc', cfg)
             try {
                 await (mgr as any).initOneServerInternal('svc', cfg)
             } catch {}
@@ -4914,6 +4969,7 @@ describe('consent gate for MCP registry servers', () => {
             __configPath__: globalAgent,
             __registryServer__: true,
         }
+        ;(mgr as any).mcpServers.set('docs-server', cfg)
 
         let error: Error | undefined
         try {
@@ -5334,10 +5390,12 @@ describe('consent gate for MCP registry servers', () => {
     it('starts a registry server whose configuration the user allowed without asking', async () => {
         const mgr = await buildMgr()
         hasApprovalStub.resolves(true)
+        const cfg = localCfg()
+        ;(mgr as any).mcpServers.set('docs-server', cfg)
 
         let error: Error | undefined
         try {
-            await (mgr as any).initOneServerInternal('docs-server', localCfg())
+            await (mgr as any).initOneServerInternal('docs-server', cfg)
         } catch (e: any) {
             error = e
         }
@@ -5350,6 +5408,7 @@ describe('consent gate for MCP registry servers', () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Allow for this server' })
         const cfg = localCfg()
+        ;(mgr as any).mcpServers.set('docs-server', cfg)
 
         let error: Error | undefined
         try {
@@ -5376,8 +5435,10 @@ describe('consent gate for MCP registry servers', () => {
         }
         showMessageStub.resolves({ title: 'Allow for this server' })
         const setConsentedToolGrants = sinon.spy(mgr as any, 'setConsentedToolGrants')
+        const cfg = localCfg()
+        ;(mgr as any).mcpServers.set('docs-server', cfg)
 
-        const error = await (mgr as any).initOneServerInternal('docs-server', localCfg()).then(
+        const error = await (mgr as any).initOneServerInternal('docs-server', cfg).then(
             () => undefined,
             (e: Error) => e
         )
@@ -6209,6 +6270,7 @@ describe('approval of a registry server from the install preview, with the real 
 
         await mgr.recordRegistryServerApproval(registryName, remoteCfg(), globalAgentUri)
         const started = { ...remoteCfg(), __configPath__: globalAgentUri, __registryServer__: true }
+        mgr.mcpServers.set(mcpUtils.sanitizeName(registryName), started)
         let error: Error | undefined
         try {
             await mgr.initOneServerInternal(mcpUtils.sanitizeName(registryName), started)
