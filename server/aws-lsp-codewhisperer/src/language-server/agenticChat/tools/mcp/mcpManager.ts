@@ -1492,6 +1492,14 @@ export class McpManager {
                 this.setState(serverName, McpServerStatus.DISABLED, 0, 'consent not granted')
                 return
             }
+            // The user can delete, save or turn off the server while its prompt is open. Record and start only the
+            // configuration that the prompt asked about, if the server still has it and is not turned off.
+            if (this.mcpServers.get(serverName) !== cfg || this.isServerDisabled(serverName)) {
+                this.features.logging.info(
+                    `MCP: server '${serverName}' changed or was turned off while its consent prompt was open; not starting it`
+                )
+                return
+            }
             if (outcome === 'allowed') {
                 await recordApproval(
                     this.features.workspace,
