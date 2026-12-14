@@ -11,6 +11,7 @@ import * as http from 'http'
 import * as https from 'https'
 import { isIPv4, isIPv6, LookupFunction } from 'net'
 import * as os from 'os'
+import * as tls from 'tls'
 import { Logger, Workspace, Lsp } from '@aws/language-server-runtimes/server-interface'
 import { checkResourceAllowed, resourceUrlFromServerUrl } from '@modelcontextprotocol/sdk/shared/auth-utils.js'
 
@@ -51,8 +52,11 @@ interface Registration {
  */
 type AddressScope = 'public' | 'private' | 'loopback' | 'blocked'
 
+/** The scopes that an MCP server can have, which decide where it may send the client */
+type ServerScope = Exclude<AddressScope, 'blocked'>
+
 /** Order of the scopes that an MCP server may send the client to. A higher rank is closer to this computer. */
-const SCOPE_RANK: Record<Exclude<AddressScope, 'blocked'>, number> = { public: 0, private: 1, loopback: 2 }
+const SCOPE_RANK: Record<ServerScope, number> = { public: 0, private: 1, loopback: 2 }
 
 /** Redirects that the client follows for one discovery request */
 const MAX_DISCOVERY_REDIRECTS = 5
@@ -62,6 +66,9 @@ const PINNED_ENDPOINTS = ['authorization_endpoint', 'token_endpoint', 'registrat
 
 /** Idle time of a request connection after which the request fails */
 const REQUEST_TIMEOUT_MS = 300_000
+
+/** Time to open a connection, until the TLS handshake completes for HTTPS */
+const CONNECT_TIMEOUT_MS = 10_000
 
 /** The HTTP statuses of a redirect */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
@@ -153,6 +160,22 @@ function addressScope(address: string): AddressScope | undefined {
     return groups ? ipv6Scope(groups) : undefined
 }
 
+/** A URL host name without the brackets of an IPv6 address, without a final dot, in lower case */
+function bareHost(hostname: string): string {
+    return hostname
+        .replace(/^\[(.*)\]$/, '$1')
+        .replace(/\.$/, '')
+        .toLowerCase()
+}
+
+/** The scope of a bare host that is an IP address or a localhost name, or undefined for another host name */
+function literalScope(host: string): AddressScope | undefined {
+    if (host === 'localhost' || host.endsWith('.localhost')) {
+        return 'loopback'
+    }
+    return addressScope(host)
+}
+
 /** The scopes of resolved addresses, or undefined when none of them is an IP address */
 function scopesOf(addresses: { address: string }[]): AddressScope[] | undefined {
     const scopes = addresses.map(a => addressScope(a.address)).filter((s): s is AddressScope => s !== undefined)
@@ -178,6 +201,12 @@ export class OAuthClient {
     private static workspace: Workspace
     private static lsp: Lsp
 
+    /**
+     * The scope of the MCP server for each running getValidAccessToken call, keyed by the URL object of the call.
+     * serverScope finds it on first use and reuses it for the rest of the call.
+     */
+    private static readonly callServerScopes = new WeakMap<URL, Promise<ServerScope> | undefined>()
+
     public static initialize(ws: Workspace, logger: Logger, lsp: Lsp): void {
         this.workspace = ws
         this.logger = logger
@@ -193,6 +222,9 @@ export class OAuthClient {
         opts: { interactive?: boolean } = { interactive: false }
     ): Promise<string | undefined> {
         const interactive = opts?.interactive === true
+        // A URL object of this call only, so that every check of this call uses one scope of the MCP server
+        mcpBase = new URL(mcpBase.href)
+        this.callServerScopes.set(mcpBase, undefined)
         const key = this.computeKey(mcpBase)
         const regPath = path.join(this.cacheDir, `${key}.registration.json`)
         const tokPath = path.join(this.cacheDir, `${key}.token.json`)
@@ -941,7 +973,7 @@ export class OAuthClient {
      * `rs` or a redirect of a discovery request. A public MCP server may send the client to public addresses only,
      * an MCP server on a private network also to private addresses, and an MCP server on this computer also to
      * loopback addresses. Link-local, unspecified, multicast and reserved addresses are never allowed. Where the
-     * MCP server is comes from serverScope, which takes its address farthest from this computer.
+     * MCP server is comes from serverScope.
      *
      * A host name is checked by the addresses that it resolves to now: one blocked address blocks it, and otherwise
      * the address closest to this computer decides. A name that does not resolve is refused. A URL on the host name
@@ -969,7 +1001,7 @@ export class OAuthClient {
             throw new Error(`OAuth: ${label} has a host name that could not be resolved`)
         }
         if (targetScope !== 'blocked') {
-            const serverRank = SCOPE_RANK[await this.serverScope(rs.hostname)]
+            const serverRank = SCOPE_RANK[await this.serverScope(rs)]
             if (serverRank >= SCOPE_RANK[targetScope]) {
                 return
             }
@@ -988,16 +1020,73 @@ export class OAuthClient {
     }
 
     /**
-     * The scope of the host of the MCP server, which decides where it may send the client. The address farthest
-     * from this computer decides: a name with any public or blocked address counts as public, and so does a name
-     * that does not resolve.
+     * The scope of the MCP server at `rs`, which decides where it may send the client. For the URL object of a
+     * getValidAccessToken call it is found once and reused for the rest of the call; for another URL object it is
+     * found again at each call.
      */
-    private static async serverScope(hostname: string): Promise<Exclude<AddressScope, 'blocked'>> {
-        const scopes = (await this.hostScopes(hostname)) ?? []
-        if (scopes.length === 0 || scopes.some(s => s === 'public' || s === 'blocked')) {
-            return 'public'
+    private static serverScope(rs: URL): Promise<ServerScope> {
+        if (!this.callServerScopes.has(rs)) {
+            return this.findServerScope(rs)
         }
-        return scopes.includes('private') ? 'private' : 'loopback'
+        let scope = this.callServerScopes.get(rs)
+        if (!scope) {
+            scope = this.findServerScope(rs)
+            this.callServerScopes.set(rs, scope)
+        }
+        return scope
+    }
+
+    /**
+     * Where the MCP server at `rs` is. An IP address or a localhost name in the URL gives its own scope. Another
+     * host name gives the scope of the address that checkedServerAddress connected to over HTTPS. A host name over
+     * HTTP, a failed connection and a blocked address give public.
+     */
+    private static async findServerScope(rs: URL): Promise<ServerScope> {
+        let scope = literalScope(bareHost(rs.hostname))
+        if (scope === undefined && rs.protocol === 'https:') {
+            const address = await this.checkedServerAddress(rs)
+            scope = address === undefined ? undefined : addressScope(address)
+        }
+        return scope === undefined || scope === 'blocked' ? 'public' : scope
+    }
+
+    /**
+     * Opens one TLS connection to the host and port of the MCP server at `rs`, with SNI and a certificate check for
+     * its host name, and returns the address that the connection reached. Undefined when the lookup, the connection
+     * or the certificate check fails, or the connection does not complete within CONNECT_TIMEOUT_MS. The lookup is
+     * connectLookup, so a blocked address fails the connection. A separate method so that tests can replace it.
+     */
+    private static checkedServerAddress(rs: URL): Promise<string | undefined> {
+        const lookup = this.connectLookup(rs, 'MCP server')
+        const handed = new Set<string>()
+        // Records the addresses that the lookup hands to the socket
+        const recordingLookup: LookupFunction = (hostname, options, callback) =>
+            lookup(hostname, options, (error, address, family) => {
+                for (const a of typeof address === 'string' ? [{ address }] : (address ?? [])) {
+                    handed.add(a.address)
+                }
+                callback(error, address, family)
+            })
+        return new Promise(resolve => {
+            // The lookup gets the host name of `rs` as it is, so connectLookup treats it as the MCP server's own host
+            const socket = tls.connect({
+                host: rs.hostname,
+                port: Number(rs.port) || 443,
+                servername: bareHost(rs.hostname),
+                lookup: recordingLookup,
+            })
+            const timer = setTimeout(() => done(undefined), CONNECT_TIMEOUT_MS)
+            const done = (address: string | undefined) => {
+                clearTimeout(timer)
+                socket.destroy()
+                resolve(address)
+            }
+            socket.once('secureConnect', () => {
+                const address = socket.remoteAddress
+                done(address !== undefined && handed.has(address) ? address : undefined)
+            })
+            socket.on('error', () => done(undefined))
+        })
     }
 
     /**
@@ -1005,16 +1094,10 @@ export class OAuthClient {
      * resolves to. Undefined when the name does not resolve.
      */
     private static async hostScopes(hostname: string): Promise<AddressScope[] | undefined> {
-        const host = hostname
-            .replace(/^\[(.*)\]$/, '$1')
-            .replace(/\.$/, '')
-            .toLowerCase()
-        const literal = addressScope(host)
+        const host = bareHost(hostname)
+        const literal = literalScope(host)
         if (literal) {
             return [literal]
-        }
-        if (host === 'localhost' || host.endsWith('.localhost')) {
-            return ['loopback']
         }
         try {
             return scopesOf(await this.lookupHost(host))
@@ -1026,7 +1109,9 @@ export class OAuthClient {
     /**
      * The lookup of the connection of a request for the MCP server at `rs`. It resolves the host name once and
      * passes the addresses to the connection only if assertAllowedScopes allows them, so the request connects only
-     * to addresses that passed the check. The host name of the MCP server is not checked, as in assertAllowedTarget.
+     * to addresses that passed the check. The host name of the MCP server is not checked against the scope of the
+     * MCP server, as in assertAllowedTarget, but it fails when one of its addresses is blocked. Node calls no
+     * lookup for an IP address, so an IP address in a URL is used as it is.
      */
     private static connectLookup(rs: URL, label: string): LookupFunction {
         return (hostname, options, callback) => {
@@ -1034,6 +1119,10 @@ export class OAuthClient {
                 const addresses = await this.lookupHost(hostname)
                 if (hostname !== rs.hostname) {
                     await this.assertAllowedScopes(scopesOf(addresses), rs, label)
+                } else if (closestScope(scopesOf(addresses)) === 'blocked') {
+                    throw new Error(
+                        `OAuth: ${label} is on a link-local or reserved address, which the client does not connect to`
+                    )
                 }
                 return addresses
             }

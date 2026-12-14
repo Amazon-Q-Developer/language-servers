@@ -7,9 +7,27 @@ import { strict as assert } from 'assert'
 import { EventEmitter } from 'events'
 import * as http from 'http'
 import * as https from 'https'
+import * as net from 'net'
 import { AddressInfo } from 'net'
 import * as sinon from 'sinon'
+import * as tls from 'tls'
 import { OAuthClient } from './mcpOauthClient'
+
+/** Resolves each host name to its next list of addresses; the last list repeats */
+function resolveAs(answers: Record<string, string[][]>): sinon.SinonStub {
+    const calls: Record<string, number> = {}
+    return sinon.stub(OAuthClient as any, 'lookupHost').callsFake(async (host: unknown) => {
+        const lists = answers[String(host)]
+        if (!lists) {
+            throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' })
+        }
+        calls[String(host)] = (calls[String(host)] ?? 0) + 1
+        return lists[Math.min(calls[String(host)], lists.length) - 1].map(address => ({
+            address,
+            family: address.includes(':') ? 6 : 4,
+        }))
+    })
+}
 
 // Exercise fetchCompat itself: requests must stop at the original endpoint.
 describe('OAuthClient token requests', function () {
@@ -203,6 +221,7 @@ describe('OAuthClient token requests', function () {
     }
 
     it('does not send the refresh token to a loopback token endpoint of a public MCP server', async () => {
+        sinon.stub(OAuthClient as any, 'checkedServerAddress').resolves('93.184.216.34')
         const refresh = (OAuthClient as any).refreshGrant(
             { authorization_endpoint: 'https://auth.example.com/authorize', token_endpoint: endpointUrl },
             { client_id: 'test-client', client_secret: 'test-secret', redirect_uri: 'http://localhost:1/cb' },
@@ -271,6 +290,8 @@ describe('OAuthClient request connections', function () {
             { info: () => {}, warn: () => {} } as any,
             { window: { showDocument: sinon.stub() } } as any
         )
+        // The checked connection to the MCP server reaches a public address
+        sinon.stub(OAuthClient as any, 'checkedServerAddress').resolves('93.184.216.34')
     })
 
     afterEach(async () => {
@@ -280,22 +301,6 @@ describe('OAuthClient request connections', function () {
             server.closeAllConnections()
         })
     })
-
-    /** Resolves each host name to its next list of addresses; the last list repeats */
-    function resolveAs(answers: Record<string, string[][]>): sinon.SinonStub {
-        const calls: Record<string, number> = {}
-        return sinon.stub(OAuthClient as any, 'lookupHost').callsFake(async (host: unknown) => {
-            const lists = answers[String(host)]
-            if (!lists) {
-                throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' })
-            }
-            calls[String(host)] = (calls[String(host)] ?? 0) + 1
-            return lists[Math.min(calls[String(host)], lists.length) - 1].map(address => ({
-                address,
-                family: address.includes(':') ? 6 : 4,
-            }))
-        })
-    }
 
     function discover(url: string, rs: URL): Promise<any> {
         return (OAuthClient as any).discoveryFetch(url, rs, 'authorization server')
@@ -441,11 +446,22 @@ describe('OAuthClient request connections', function () {
             assert.deepEqual(await lookup('auth.example.com', publicServer, false), ['93.184.216.35', 4])
         })
 
-        it('does not check the host name of the MCP server', async () => {
+        it('does not check the host name of the MCP server against the scope of the MCP server', async () => {
             resolveAs({ 'mcp.example.com': [['127.0.0.1']] })
 
             assert.deepEqual(await lookup('mcp.example.com', publicServer, false), ['127.0.0.1', 4])
         })
+
+        for (const addresses of [['169.254.169.254'], ['93.184.216.34', '169.254.169.254'], ['0.0.0.0']]) {
+            it(`refuses the host name of the MCP server when it resolves to ${addresses.join(', ')}`, async () => {
+                resolveAs({ 'mcp.example.com': [addresses] })
+
+                await assert.rejects(
+                    lookup('mcp.example.com', publicServer, true),
+                    /^Error: OAuth: endpoint is on a link-local or reserved address, which the client does not connect to$/
+                )
+            })
+        }
 
         it('passes the error of a host name that does not resolve', async () => {
             resolveAs({})
@@ -458,5 +474,273 @@ describe('OAuthClient request connections', function () {
 
             await assert.rejects(lookup('mcp.example.com', publicServer, false), /ENOTFOUND mcp\.example\.com/)
         })
+    })
+})
+
+describe('OAuthClient scope of the MCP server', function () {
+    this.timeout(10_000)
+
+    const redirectUri = 'http://localhost:12345/oauth/callback'
+    let listener: net.Server
+    let port: number
+    let connections: number
+    let showDocument: sinon.SinonStub
+    let sockets: net.Socket[]
+
+    beforeEach(async () => {
+        connections = 0
+        sockets = []
+        // A plain TCP server, so a TLS handshake with it fails
+        listener = net.createServer(socket => {
+            connections++
+            sockets.push(socket)
+            socket.on('error', () => {})
+            socket.end('HTTP/1.1 400 Bad Request\r\n\r\n')
+        })
+        await new Promise<void>((resolve, reject) => {
+            listener.once('error', reject)
+            listener.listen(0, '127.0.0.1', resolve)
+        })
+        port = (listener.address() as AddressInfo).port
+        showDocument = sinon.stub().rejects(new Error('BROWSER_LAUNCHED'))
+        OAuthClient.initialize(
+            {} as any,
+            { info: () => {}, warn: () => {} } as any,
+            { window: { showDocument } } as any
+        )
+    })
+
+    afterEach(async () => {
+        sinon.restore()
+        sockets.forEach(socket => socket.destroy())
+        await new Promise<void>(resolve => listener.close(() => resolve()))
+    })
+
+    function serverScope(url: string): Promise<string> {
+        return (OAuthClient as any).serverScope(new URL(url))
+    }
+
+    describe('for a host name that resolves to a public address first and to 127.0.0.1 afterwards', () => {
+        let rs: URL
+        let fetch: sinon.SinonStub
+
+        beforeEach(async () => {
+            rs = new URL(`https://mcp.example.test:${port}/mcp`)
+            resolveAs({ 'mcp.example.test': [['93.184.216.34'], ['127.0.0.1']] })
+            // The connection of the MCP client resolved the host name first
+            await (OAuthClient as any).lookupHost('mcp.example.test')
+            fetch = sinon.stub(OAuthClient as any, 'fetchCompat')
+        })
+
+        it('does not send the refresh token to a loopback token endpoint', async () => {
+            await assert.rejects(
+                (OAuthClient as any).refreshGrant(
+                    {
+                        authorization_endpoint: 'https://auth.example.test/authorize',
+                        token_endpoint: 'http://127.0.0.1:9/token',
+                    },
+                    { client_id: 'cid', redirect_uri: redirectUri },
+                    rs,
+                    'refresh-token'
+                ),
+                /^Error: OAuth: token endpoint is on a loopback address/
+            )
+            sinon.assert.notCalled(fetch)
+            // The scope came from a TLS connection to 127.0.0.1, which failed
+            assert.equal(connections, 1)
+        })
+
+        it('does not start a sign-in with a loopback token endpoint', async () => {
+            await assert.rejects(
+                (OAuthClient as any).pkceGrant(
+                    {
+                        authorization_endpoint: 'https://auth.example.test/authorize',
+                        token_endpoint: 'http://127.0.0.1:9/token',
+                    },
+                    { client_id: 'cid', redirect_uri: redirectUri },
+                    rs,
+                    ['openid'],
+                    redirectUri,
+                    new EventEmitter()
+                ),
+                /^Error: OAuth: token endpoint is on a loopback address/
+            )
+            sinon.assert.notCalled(fetch)
+            sinon.assert.notCalled(showDocument)
+            assert.equal(connections, 1)
+        })
+
+        it('does not follow a discovery redirect to a loopback address', async () => {
+            fetch.resolves({ ok: false, status: 302, headers: { get: () => 'http://127.0.0.1:9/' } })
+
+            await assert.rejects(
+                (OAuthClient as any).discoveryFetch(`http://mcp.example.test:${port}/meta`, rs, 'resource metadata'),
+                /^Error: OAuth: resource metadata is on a loopback address/
+            )
+            sinon.assert.calledOnce(fetch)
+            assert.equal(connections, 1)
+        })
+    })
+
+    it('counts a host name as public when the TLS handshake fails', async () => {
+        resolveAs({ 'mcp.example.test': [['127.0.0.1']] })
+
+        assert.equal(await serverScope(`https://mcp.example.test:${port}/mcp`), 'public')
+        assert.equal(connections, 1)
+    })
+
+    it('counts a host name as public when its address is blocked, without a connection', async () => {
+        resolveAs({ 'mcp.example.test': [['169.254.169.254']] })
+        const connect = sinon.spy(tls, 'connect')
+
+        assert.equal(await serverScope(`https://mcp.example.test:${port}/mcp`), 'public')
+        sinon.assert.calledOnce(connect)
+        assert.equal(connections, 0)
+    })
+
+    for (const [url, scope] of [
+        ['http://127.0.0.1:3000/mcp', 'loopback'],
+        ['https://localhost:3000/mcp', 'loopback'],
+        ['http://app.localhost:3000/mcp', 'loopback'],
+        ['https://[::1]:3000/mcp', 'loopback'],
+        ['https://10.9.9.9/mcp', 'private'],
+        ['https://93.184.216.34/mcp', 'public'],
+        ['https://169.254.1.1/mcp', 'public'],
+        // A host name over http has no checked connection
+        ['http://mcp.example.test/mcp', 'public'],
+    ]) {
+        it(`gives ${url} the scope ${scope} without a connection`, async () => {
+            const lookup = resolveAs({ 'mcp.example.test': [['127.0.0.1']] })
+            const connect = sinon.spy(OAuthClient as any, 'checkedServerAddress')
+
+            assert.equal(await serverScope(url), scope)
+            sinon.assert.notCalled(connect)
+            sinon.assert.notCalled(lookup)
+        })
+    }
+
+    for (const [address, scope] of [
+        ['10.0.0.2', 'private'],
+        ['127.0.0.1', 'loopback'],
+        ['93.184.216.34', 'public'],
+        ['169.254.169.254', 'public'],
+        [undefined, 'public'],
+    ] as const) {
+        it(`gives a host name whose checked connection reached ${address ?? 'nothing'} the scope ${scope}`, async () => {
+            const connect = sinon.stub(OAuthClient as any, 'checkedServerAddress').resolves(address)
+            const rs = new URL('https://mcp.corp.example.test/mcp')
+
+            assert.equal(await (OAuthClient as any).serverScope(rs), scope)
+            sinon.assert.calledOnceWithExactly(connect, rs)
+        })
+    }
+
+    it('lets a host name whose checked connection reached a private address use private targets', async () => {
+        sinon.stub(OAuthClient as any, 'checkedServerAddress').resolves('10.0.0.2')
+        resolveAs({ 'sso.corp.example.test': [['10.0.0.3']] })
+        const rs = new URL('https://mcp.corp.example.test/mcp')
+
+        await (OAuthClient as any).assertAllowedTarget(
+            new URL('https://sso.corp.example.test/token'),
+            rs,
+            'token endpoint'
+        )
+        await assert.rejects(
+            (OAuthClient as any).assertAllowedTarget(new URL('http://127.0.0.1:9/token'), rs, 'token endpoint'),
+            /^Error: OAuth: token endpoint is on a loopback address/
+        )
+    })
+
+    describe('checkedServerAddress()', () => {
+        let socket: EventEmitter & { remoteAddress?: string; destroy: sinon.SinonStub }
+        let options: tls.ConnectionOptions | undefined
+
+        /** Replaces tls.connect: the socket runs the lookup, then emits `event` */
+        function connectWith(event: 'secureConnect' | 'error', remoteAddress?: (handed: string) => string) {
+            socket = Object.assign(new EventEmitter(), { destroy: sinon.stub() })
+            sinon.stub(tls, 'connect').callsFake(((o: tls.ConnectionOptions) => {
+                options = o
+                o.lookup!(String(o.host), {}, (error: Error | null, address: unknown) => {
+                    if (!error) {
+                        socket.remoteAddress = remoteAddress ? remoteAddress(String(address)) : String(address)
+                    }
+                    setImmediate(() => socket.emit(event, error ?? new Error('handshake failed')))
+                })
+                return socket
+            }) as any)
+        }
+
+        it('returns the address that the checked connection reached', async () => {
+            resolveAs({ 'mcp.example.test': [['10.0.0.2']] })
+            connectWith('secureConnect')
+
+            const address = await (OAuthClient as any).checkedServerAddress(new URL('https://mcp.example.test/mcp'))
+
+            assert.equal(address, '10.0.0.2')
+            assert.equal(options?.host, 'mcp.example.test')
+            assert.equal(options?.port, 443)
+            assert.equal(options?.servername, 'mcp.example.test')
+            // The certificate check is not turned off
+            assert.equal(options?.rejectUnauthorized, undefined)
+            sinon.assert.calledOnce(socket.destroy)
+        })
+
+        it('connects to the port of the MCP server URL and sends its host name without a final dot', async () => {
+            resolveAs({ 'mcp.example.test.': [['10.0.0.2']] })
+            connectWith('secureConnect')
+
+            await (OAuthClient as any).checkedServerAddress(new URL('https://mcp.example.test.:8443/mcp'))
+
+            assert.equal(options?.host, 'mcp.example.test.')
+            assert.equal(options?.port, 8443)
+            assert.equal(options?.servername, 'mcp.example.test')
+        })
+
+        it('returns nothing for an address that its lookup did not hand to the socket', async () => {
+            resolveAs({ 'mcp.example.test': [['10.0.0.2']] })
+            connectWith('secureConnect', () => '127.0.0.1')
+
+            assert.equal(
+                await (OAuthClient as any).checkedServerAddress(new URL('https://mcp.example.test/mcp')),
+                undefined
+            )
+        })
+
+        it('returns nothing when the connection fails', async () => {
+            resolveAs({ 'mcp.example.test': [['10.0.0.2']] })
+            connectWith('error')
+
+            assert.equal(
+                await (OAuthClient as any).checkedServerAddress(new URL('https://mcp.example.test/mcp')),
+                undefined
+            )
+            sinon.assert.calledOnce(socket.destroy)
+        })
+    })
+
+    it('finds the scope of the MCP server once for each getValidAccessToken call', async () => {
+        const connect = sinon.stub(OAuthClient as any, 'checkedServerAddress').resolves('10.0.0.2')
+        const callback = Object.assign(new EventEmitter(), {
+            close: (done: () => void) => done(),
+        })
+        sinon.stub(OAuthClient as any, 'read').resolves(undefined)
+        sinon.stub(OAuthClient as any, 'buildCallbackServer').resolves({ server: callback, redirectUri })
+        sinon.stub(OAuthClient as any, 'discoverAS').resolves({
+            authorization_endpoint: 'https://10.0.0.5/authorize',
+            token_endpoint: 'https://10.0.0.6/token',
+            registration_endpoint: 'https://10.0.0.7/register',
+        })
+        sinon
+            .stub(OAuthClient as any, 'fetchCompat')
+            .resolves({ ok: true, status: 201, json: async () => ({ client_id: 'cid' }) })
+        const rs = new URL('https://mcp.corp.example.test/mcp')
+
+        // The registration endpoint, the token endpoint and the authorization endpoint are private targets
+        await assert.rejects(OAuthClient.getValidAccessToken(rs, { interactive: true }), /BROWSER_LAUNCHED/)
+        sinon.assert.calledOnce(connect)
+        sinon.assert.calledOnce(showDocument)
+
+        await assert.rejects(OAuthClient.getValidAccessToken(rs, { interactive: true }), /BROWSER_LAUNCHED/)
+        sinon.assert.calledTwice(connect)
     })
 })
