@@ -541,6 +541,101 @@ describe('addServer() of a legacy server', () => {
     })
 })
 
+describe('addServer() tool entries in the agent config', () => {
+    let tmpDir: string
+    let mcpJsonPath: string
+    let agentPath: string
+
+    const readAgentConfig = () => JSON.parse(fs.readFileSync(agentPath, 'utf8'))
+
+    async function startManager(tools: string[], allowedTools: string[]): Promise<any> {
+        const wsRoot = path.join(tmpDir, 'ws')
+        const mgr: any = await McpManager.init([], {
+            ...features,
+            workspace: {
+                fs: {
+                    exists: (p: string) => Promise.resolve(fs.existsSync(p)),
+                    readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
+                    writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
+                    mkdir: (d: string, opts: any) => Promise.resolve(fs.mkdirSync(d, { recursive: opts?.recursive })),
+                    getUserHomeDir: () => path.join(tmpDir, 'home'),
+                },
+                getUserHomeDir: () => path.join(tmpDir, 'home'),
+                getAllWorkspaceFolders: () => [{ uri: pathToFileURL(wsRoot).href, name: 'ws' }],
+            },
+        } as any)
+        mgr.registryService = undefined
+        mgr.agentConfig = {
+            name: 'default',
+            description: '',
+            mcpServers: {},
+            tools: [...tools],
+            allowedTools: [...allowedTools],
+            toolsSettings: {},
+            resources: [],
+        }
+        return mgr
+    }
+
+    beforeEach(() => {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpAddToolEntries-'))
+        const amazonq = path.join(tmpDir, 'ws', '.amazonq')
+        fs.mkdirSync(path.join(amazonq, 'agents'), { recursive: true })
+        mcpJsonPath = path.join(amazonq, 'mcp.json')
+        agentPath = path.join(amazonq, 'agents', 'default.json')
+        fs.writeFileSync(mcpJsonPath, JSON.stringify({ mcpServers: {} }))
+        fs.writeFileSync(agentPath, JSON.stringify({ tools: ['@other'], allowedTools: [] }))
+        sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
+        stubInitOneServer()
+    })
+
+    afterEach(async () => {
+        sinon.restore()
+        try {
+            await McpManager.instance.close()
+        } catch {}
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
+    for (const legacy of [false, true]) {
+        const configPath = () => (legacy ? mcpJsonPath : agentPath)
+        const source = legacy ? 'an mcp.json' : 'an agent config'
+
+        it(`adds the whole-server tools entry for a server from ${source} with no tools entry`, async () => {
+            const mgr = await startManager(['@other'], [])
+
+            await mgr.addServer('y', { command: 'uvx', args: [] }, configPath(), legacy)
+
+            expect(mgr.agentConfig.tools).to.deep.equal(['@other', '@y'])
+            expect(readAgentConfig().tools).to.deep.equal(['@other', '@y'])
+            expect(readAgentConfig().allowedTools).to.deep.equal([])
+        })
+
+        it(`with keepToolEntries, saves a server from ${source} with no tool entries with none`, async () => {
+            const mgr = await startManager(['@other'], [])
+
+            await mgr.addServer('y', { command: 'uvx', args: [] }, configPath(), legacy, { keepToolEntries: true })
+
+            expect(mgr.agentConfig.tools).to.deep.equal(['@other'])
+            expect(mgr.agentConfig.allowedTools).to.deep.equal([])
+            expect(readAgentConfig().tools).to.deep.equal(['@other'])
+            expect(readAgentConfig().allowedTools).to.deep.equal([])
+            expect(mgr.getAllServerConfigs().get('y')).to.include({ command: 'uvx' })
+        })
+
+        it(`with keepToolEntries, saves the tool entries of a server from ${source} as they are`, async () => {
+            const mgr = await startManager(['@other', '@y/t1', '@y/t3'], ['@y/t1'])
+
+            await mgr.addServer('y', { command: 'uvx', args: [] }, configPath(), legacy, { keepToolEntries: true })
+
+            expect(mgr.agentConfig.tools).to.deep.equal(['@other', '@y/t1', '@y/t3'])
+            expect(mgr.agentConfig.allowedTools).to.deep.equal(['@y/t1'])
+            expect(readAgentConfig().tools).to.deep.equal(['@other', '@y/t1', '@y/t3'])
+            expect(readAgentConfig().allowedTools).to.deep.equal(['@y/t1'])
+        })
+    }
+})
+
 describe('removeServer()', () => {
     let loadStub: sinon.SinonStub
     let saveServerSpecificAgentConfigStub: sinon.SinonStub

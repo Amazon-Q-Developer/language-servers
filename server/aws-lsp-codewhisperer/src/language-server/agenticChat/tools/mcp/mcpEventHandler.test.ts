@@ -759,7 +759,13 @@ describe('McpEventHandler error handling', () => {
                 expect(result.id).to.equal('edit-mcp')
                 expect(result.header.status.title).to.equal('MCP: server is busy')
                 sinon.assert.calledTwice(addServer)
-                expect(addServer.secondCall.args).to.deep.equal(['a', { command: 'npx', args: [] }, agentPath, false])
+                expect(addServer.secondCall.args).to.deep.equal([
+                    'a',
+                    { command: 'npx', args: [] },
+                    agentPath,
+                    false,
+                    { keepToolEntries: true },
+                ])
             })
 
             it('removes nothing when the agent config where the server goes cannot be parsed', async () => {
@@ -796,6 +802,27 @@ describe('McpEventHandler error handling', () => {
             const allowedTools = ['@a/t1']
             const readAgentConfig = () => JSON.parse(fs.readFileSync(agentPath, 'utf8'))
 
+            // Writes an agent config with the given entries, loads it and opens the edit form of server a
+            async function openEditForm(toolEntries: string[], allowedEntries: string[]) {
+                const agentConfig = {
+                    name: 'default',
+                    description: '',
+                    mcpServers: { a: { command: 'npx', args: ['a'] }, other: { command: 'uvx', args: [] } },
+                    tools: toolEntries,
+                    allowedTools: allowedEntries,
+                    toolsSettings: {},
+                    resources: [],
+                }
+                fs.writeFileSync(agentPath, JSON.stringify(agentConfig, null, 2))
+                mgr = await McpManager.init([], features)
+                ;(mgr as any).mcpServers.set('a', { command: 'npx', args: ['a'], __configPath__: agentPath })
+                ;(mgr as any).serverNameMapping.set('a', 'a')
+                ;(mgr as any).agentConfig = JSON.parse(JSON.stringify(agentConfig))
+                ;(mgr as any).setState('a', McpServerStatus.ENABLED, 0)
+                addServer = sinon.stub(mgr, 'addServer').callThrough()
+                await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
+            }
+
             beforeEach(async () => {
                 tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpEditAddBack-'))
                 const home = path.join(tmpDir, 'home')
@@ -812,16 +839,6 @@ describe('McpEventHandler error handling', () => {
                 }
                 agentPath = getGlobalAgentConfigPath(home)
                 fs.mkdirSync(path.dirname(agentPath), { recursive: true })
-                const agentConfig = {
-                    name: 'default',
-                    description: '',
-                    mcpServers: { a: { command: 'npx', args: ['a'] }, other: { command: 'uvx', args: [] } },
-                    tools,
-                    allowedTools,
-                    toolsSettings: {},
-                    resources: [],
-                }
-                fs.writeFileSync(agentPath, JSON.stringify(agentConfig, null, 2))
 
                 sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
                 sinon.stub(McpManager.prototype as any, 'initOneServer').callsFake(async function (
@@ -830,15 +847,6 @@ describe('McpEventHandler error handling', () => {
                 ) {
                     this.setState(name, McpServerStatus.ENABLED, 0)
                 })
-                mgr = await McpManager.init([], features)
-                ;(mgr as any).mcpServers.set('a', { command: 'npx', args: ['a'], __configPath__: agentPath })
-                ;(mgr as any).serverNameMapping.set('a', 'a')
-                ;(mgr as any).agentConfig = JSON.parse(JSON.stringify(agentConfig))
-                ;(mgr as any).setState('a', McpServerStatus.ENABLED, 0)
-                addServer = sinon.stub(mgr, 'addServer').callThrough()
-                addServer.onFirstCall().rejects(new Error('MCP: server is busy'))
-
-                await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
             })
 
             afterEach(() => {
@@ -860,6 +868,9 @@ describe('McpEventHandler error handling', () => {
                 } as any)
 
             it('keeps the tools and allowedTools entries of the server, in memory and in the file, and shows why', async () => {
+                await openEditForm(tools, allowedTools)
+                addServer.onFirstCall().rejects(new Error('MCP: server is busy'))
+
                 const result: any = await saveA()
 
                 expect(result.id).to.equal('edit-mcp')
@@ -874,7 +885,37 @@ describe('McpEventHandler error handling', () => {
                 expect(mgr.getAllServerConfigs().get('a')).to.include({ command: 'npx' })
             })
 
+            it('puts back a server with every tool turned off with no tool entries, in memory and in the file', async () => {
+                await openEditForm(['@other'], [])
+                addServer.onFirstCall().rejects(new Error('MCP: server is busy'))
+
+                const result: any = await saveA()
+
+                expect(result.header.status.title).to.equal('MCP: server is busy')
+                sinon.assert.calledTwice(addServer)
+                expect((mgr as any).agentConfig.tools).to.deep.equal(['@other'])
+                expect((mgr as any).agentConfig.allowedTools).to.deep.equal([])
+                const saved = readAgentConfig()
+                expect(saved.tools).to.deep.equal(['@other'])
+                expect(saved.allowedTools).to.deep.equal([])
+                expect(saved.mcpServers.a).to.include({ command: 'npx' })
+                expect(mgr.getAllServerConfigs().get('a')).to.include({ command: 'npx' })
+            })
+
+            it('gives the edited server the whole-server tools entry when its Save succeeds', async () => {
+                await openEditForm(['@other'], [])
+
+                await saveA()
+
+                sinon.assert.calledOnce(addServer)
+                expect((mgr as any).agentConfig.tools).to.deep.equal(['@other', '@a'])
+                expect(readAgentConfig().tools).to.deep.equal(['@other', '@a'])
+                expect(readAgentConfig().mcpServers.a).to.include({ command: 'node' })
+            })
+
             it('leaves no entries of the server in memory when it cannot be added back either', async () => {
+                await openEditForm(tools, allowedTools)
+                addServer.onFirstCall().rejects(new Error('MCP: server is busy'))
                 addServer.onSecondCall().rejects(new Error('MCP: still busy'))
 
                 await saveA()

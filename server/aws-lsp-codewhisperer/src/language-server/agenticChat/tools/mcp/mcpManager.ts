@@ -2088,12 +2088,15 @@ export class McpManager {
      * may not be written, the read or parse error of an agent config that cannot be read, a failed write, a name of
      * an enabled server, or registry mode. A failed write undoes the earlier write (best effort) and the agent config
      * in memory. An error in starting the added server is reported as the server state.
+     * @param options.keepToolEntries save the server's tools and allowedTools entries that are in memory as they are,
+     * with no whole-server tools entry added when they hold no tools entry
      */
     public async addServer(
         serverName: string,
         cfg: MCPServerConfig,
         configPath: string,
-        isLegacyMcpServer: boolean = false
+        isLegacyMcpServer: boolean = false,
+        options: { keepToolEntries?: boolean } = {}
     ): Promise<void> {
         const sanitizedName = sanitizeName(serverName)
         // Set while the agent config in memory has changes that are not saved yet
@@ -2151,7 +2154,7 @@ export class McpManager {
                 let serverTools = this.agentConfig.tools.filter(
                     tool => tool === serverPrefix || tool.startsWith(`${serverPrefix}/`)
                 )
-                if (serverTools.length === 0) {
+                if (serverTools.length === 0 && !options.keepToolEntries) {
                     serverTools = [serverPrefix]
                 }
                 let serverAllowedTools = this.agentConfig.allowedTools.filter(
@@ -2206,7 +2209,7 @@ export class McpManager {
                 )
 
                 // Only set permissions if the server doesn't already have them
-                if (!hasServerInTools) {
+                if (!hasServerInTools && !options.keepToolEntries) {
                     // Enable the server as a whole rather than individual tools
                     this.agentConfig.tools.push(serverPrefix)
                 }
@@ -2256,8 +2259,8 @@ export class McpManager {
 
     /**
      * Returns a function that gives the agent config in memory back the entries that a server has now, by its name in
-     * its config file. A later addServer of that server saves them, and adds the whole-server tools entry only when
-     * they hold no tools entry. With no agent config the function does nothing.
+     * its config file. A later addServer of that server saves them, and adds the whole-server tools entry when they
+     * hold no tools entry unless it is given keepToolEntries. With no agent config the function does nothing.
      */
     public getAgentConfigRestorer(serverName: string): () => void {
         return this.agentConfig ? this.agentConfigRestorer(serverName) : () => {}
