@@ -1065,8 +1065,8 @@ export class OAuthClient {
 
     /**
      * The scope of the MCP server at `rs`, which decides where it may send the client. For the URL object of a
-     * getValidAccessToken call it is found once and reused for the rest of the call; for another URL object it is
-     * found again at each call.
+     * getValidAccessToken call it is found when a check first needs it, so at most once, and reused for the rest of
+     * the call; for another URL object it is found again at each call.
      */
     private static serverScope(rs: URL): Promise<ServerScope> {
         if (!this.callServerScopes.has(rs)) {

@@ -988,7 +988,8 @@ describe('OAuthClient scope of the MCP server', function () {
         })
     })
 
-    it('finds the scope of the MCP server once for each getValidAccessToken call', async () => {
+    /** Stubs a sign-in that discovers endpoints on `host`, up to the browser launch; returns the rank check stub */
+    function stubSignIn(host: string): sinon.SinonStub {
         const connect = sinon.stub(OAuthClient as any, 'checkedServerAddress').resolves('10.0.0.2')
         const callback = Object.assign(new EventEmitter(), {
             close: (done: () => void) => done(),
@@ -996,16 +997,20 @@ describe('OAuthClient scope of the MCP server', function () {
         sinon.stub(OAuthClient as any, 'read').resolves(undefined)
         sinon.stub(OAuthClient as any, 'buildCallbackServer').resolves({ server: callback, redirectUri })
         sinon.stub(OAuthClient as any, 'discoverAS').resolves({
-            authorization_endpoint: 'https://10.0.0.5/authorize',
-            token_endpoint: 'https://10.0.0.6/token',
-            registration_endpoint: 'https://10.0.0.7/register',
+            authorization_endpoint: `https://${host}/authorize`,
+            token_endpoint: `https://${host}/token`,
+            registration_endpoint: `https://${host}/register`,
         })
         sinon
             .stub(OAuthClient as any, 'fetchCompat')
             .resolves({ ok: true, status: 201, json: async () => ({ client_id: 'cid' }) })
-        const rs = new URL('https://mcp.corp.example.test/mcp')
+        return connect
+    }
 
+    it('finds and logs the scope of the MCP server at most once in each getValidAccessToken call', async () => {
         // The registration endpoint, the token endpoint and the authorization endpoint are private targets
+        const connect = stubSignIn('10.0.0.5')
+        const rs = new URL('https://mcp.corp.example.test/mcp')
         const logLine =
             'OAuth: the MCP server at https://mcp.corp.example.test counts as private, from the address of its checked TLS connection'
 
@@ -1017,6 +1022,18 @@ describe('OAuthClient scope of the MCP server', function () {
         await assert.rejects(OAuthClient.getValidAccessToken(rs, { interactive: true }), /BROWSER_LAUNCHED/)
         sinon.assert.calledTwice(connect)
         assert.deepEqual(scopeLogLines(), [logLine, logLine])
+    })
+
+    it('neither finds nor logs the scope of the MCP server in a call whose targets are all public', async () => {
+        const connect = stubSignIn('93.184.216.34')
+
+        await assert.rejects(
+            OAuthClient.getValidAccessToken(new URL('https://mcp.corp.example.test/mcp'), { interactive: true }),
+            /BROWSER_LAUNCHED/
+        )
+        sinon.assert.calledOnce(showDocument)
+        sinon.assert.notCalled(connect)
+        assert.deepEqual(scopeLogLines(), [])
     })
 })
 
