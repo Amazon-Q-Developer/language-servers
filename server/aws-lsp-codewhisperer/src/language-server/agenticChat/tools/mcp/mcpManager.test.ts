@@ -76,6 +76,11 @@ async function returnCheckedPath(_workspace: unknown, _logging: unknown, configP
     return configPath
 }
 
+/** Waits until the servers that discovery left waiting for a consent prompt have started or stopped */
+async function waitForServerStarts(mgr: any): Promise<void> {
+    await Promise.all([...mgr.serverInitMutexes.values()].map((mutex: any) => mutex.waitForUnlock()))
+}
+
 function stubInitOneServer(): sinon.SinonStub {
     return sinon.stub(McpManager.prototype as any, 'initOneServer' as keyof McpManager).callsFake(async function (
         this: any,
@@ -2345,6 +2350,8 @@ describe('updateServerPermission()', () => {
             stubInitOneServer()
             await McpManager.init([configPath], features)
             await McpManager.instance.discoverAllServers()
+            // Discovery checks the approval before a server takes a start slot
+            hasApprovalStub.resetHistory()
             await McpManager.instance.updateServerPermission('srv', { enabled: true, toolPerms, __configPath__: '/p' })
         }
 
@@ -2641,6 +2648,9 @@ describe('concurrent server initialization', () => {
                 })
             })
 
+        // Servers with an approval start in the batches; a server that waits for a consent prompt takes no slot
+        sinon.stub(require('./mcpConsentStore'), 'hasApproval').resolves(true)
+
         // Initialize the McpManager
         const mgr = await McpManager.init(['config1.json'], features)
         await mgr.discoverAllServers()
@@ -2706,6 +2716,79 @@ describe('concurrent server initialization', () => {
 
         expect(firstBatchFound).to.be.true // First batch should have 5 servers
         expect(secondBatchFound).to.be.true // Second batch should have 2 servers
+    })
+})
+
+describe('discovery while a server waits for a consent prompt', () => {
+    const fakeHome = '/home/testuser'
+    const workspaceAgent = '/tmp/ws-a/.amazonq/agents/default.json'
+
+    afterEach(async () => {
+        sinon.restore()
+        try {
+            await McpManager.instance.close()
+        } catch {}
+    })
+
+    it('starts the other servers in batches and finishes without waiting for the prompt', async () => {
+        const names = Array.from({ length: 7 }, (_, i) => `svc${i + 1}`)
+        // svc1 needs a prompt, svc2-svc4 have approvals, svc5-svc7 come from the global config
+        const cfgs = new Map<string, MCPServerConfig>(
+            names.map((name, i) => [
+                name,
+                {
+                    command: 'node',
+                    args: [name],
+                    __configPath__: i < 4 ? workspaceAgent : mcpUtils.getGlobalAgentConfigPath(fakeHome),
+                },
+            ])
+        )
+        sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
+            servers: cfgs,
+            serverNameMapping: new Map(names.map(name => [name, name])),
+            errors: new Map(),
+            agentConfig: {
+                name: 'test',
+                description: '',
+                mcpServers: Object.fromEntries(cfgs),
+                tools: names.map(name => `@${name}`),
+                allowedTools: [],
+                toolsSettings: {},
+                includedFiles: [],
+                resources: [],
+            },
+        })
+        sinon
+            .stub(require('./mcpConsentStore'), 'hasApproval')
+            .callsFake(async (_w: unknown, _l: unknown, name: unknown) => name !== 'svc1')
+        sinon.stub(Client.prototype, 'connect').resolves()
+        sinon.stub(Client.prototype, 'listTools').resolves({ tools: [{ name: 'tool1', inputSchema: {} }] } as any)
+        // The user never answers the prompt
+        const showMessageRequest = sinon.stub().returns(new Promise(() => {}))
+        const mgr: any = await McpManager.init([], {
+            ...features,
+            workspace: { ...fakeWorkspace, fs: { ...fakeWorkspace.fs, getUserHomeDir: () => fakeHome } },
+            lsp: { window: { showMessageRequest, showDocument: sinon.stub().resolves({}) } },
+        } as any)
+        await mgr.setWorkspaceTrust('trusted')
+
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+            mgr.discoverAllServers(),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('discovery waited for the prompt')), 5000)
+            }),
+        ]).finally(() => clearTimeout(timer))
+
+        sinon.assert.calledOnce(showMessageRequest)
+        expect(showMessageRequest.firstCall.args[0].message).to.include('Server: svc1\n')
+        expect(mgr.getServerState('svc1')?.status).to.not.equal(McpServerStatus.ENABLED)
+        // svc7 starts in the second batch
+        for (const name of names.slice(1)) {
+            expect(mgr.getServerState(name)?.status, name).to.equal(McpServerStatus.ENABLED)
+        }
+        // The permission setup after the start loop ran for every server
+        expect([...mgr.mcpServerPermissions.keys()]).to.have.members(names)
     })
 })
 
@@ -5740,6 +5823,7 @@ describe('approval of a registry server from the install preview, with the real 
         // The registry changes the server: the next load asks before it starts the server
         mgr.currentRegistry = registry('https://mcp.example.com/v2')
         await mgr.discoverAllServers().catch(() => undefined)
+        await waitForServerStarts(mgr)
 
         sinon.assert.calledOnce(showMessageRequest)
         expect(showMessageRequest.firstCall.args[0].message).to.include('Amazon Q — MCP Server from the Registry')
@@ -6822,6 +6906,7 @@ describe('consent for the tools that a workspace server runs without asking', ()
         )
         await mgr.setWorkspaceTrust('trusted')
         await mgr.discoverAllServers()
+        await waitForServerStarts(mgr)
         return mgr
     }
     const prompts = () => showMessageRequest.getCalls().map(call => String(call.args[0].message))
@@ -6866,11 +6951,13 @@ describe('consent for the tools that a workspace server runs without asking', ()
 
         writeAgentConfig(['@svc/write_file'])
         await mgr.reinitializeMcpServers()
+        await waitForServerStarts(mgr)
         expect(prompts()).to.have.lengthOf(2)
         expect(prompts()[1]).to.include('Tools that run without asking (1): "write_file"\n')
 
         // The approval now covers the tool grant
         await mgr.reinitializeMcpServers()
+        await waitForServerStarts(mgr)
         expect(prompts()).to.have.lengthOf(2)
         expect(mgr.requiresApproval('svc', 'write_file')).to.be.false
     })
@@ -6882,6 +6969,7 @@ describe('consent for the tools that a workspace server runs without asking', ()
 
         writeAgentConfig(['@svc'])
         await mgr.reinitializeMcpServers()
+        await waitForServerStarts(mgr)
         expect(prompts()).to.have.lengthOf(2)
         expect(prompts()[1]).to.include('Tools set to always allow: all tools of this server\n')
         expect(mgr.getToolPerm('svc', 'write_file')).to.equal(McpPermissionType.alwaysAllow)
@@ -6890,6 +6978,7 @@ describe('consent for the tools that a workspace server runs without asking', ()
 
         // The approval now covers the grant
         await mgr.reinitializeMcpServers()
+        await waitForServerStarts(mgr)
         expect(prompts()).to.have.lengthOf(2)
     })
 
@@ -7049,6 +7138,7 @@ describe('MCP configs of workspace folders that change after startup', () => {
 
         folderRoots = [root]
         await mgr.onWorkspaceFoldersChanged()
+        await waitForServerStarts(mgr)
 
         expect(showMessageRequest.calledOnce).to.be.true
         expect(showMessageRequest.firstCall.args[0].message).to.include('asked')
