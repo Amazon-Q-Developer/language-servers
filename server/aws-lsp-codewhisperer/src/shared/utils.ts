@@ -714,25 +714,55 @@ function replaceInvisibleCharacters(text: string, replacement: (char: string) =>
     )
 }
 
-/**
- * `sanitizeInput(text)` (without HTML escaping), and for each UTF-16 unit of it the offset of that unit in `text`
- */
-export function sanitizeInputWithOffsets(text: string): { sanitized: string; offsets: number[] } {
-    const offsets: number[] = []
-    let copiedUpTo = 0
-    const keep = (end: number) => {
-        for (let i = copiedUpTo; i < end; i++) {
-            offsets.push(i)
+/** True when `text` has a character that `sanitizeInput` removes */
+export function hasRemovedCharacters(text: string): boolean {
+    for (const match of text.matchAll(INVISIBLE_CHARACTERS)) {
+        if (!isPresentationSelectorOfEmoji(match[0], match.index, text)) {
+            return true
         }
     }
+    return false
+}
+
+/**
+ * `sanitizeInput(text)` (without HTML escaping), and `toOriginal`, which maps the offset of a UTF-16 unit of it to
+ * the offset of that unit in `text`
+ */
+export function sanitizeInputWithOffsets(text: string): {
+    sanitized: string
+    toOriginal: (offset: number) => number
+} {
+    // One entry per run of removed characters: its offset in the sanitized text, and the units removed up to its end
+    const runs: { at: number; removed: number }[] = []
+    let removed = 0
     const sanitized = text.replace(INVISIBLE_CHARACTERS, (char: string, offset: number, whole: string) => {
-        const kept = isPresentationSelectorOfEmoji(char, offset, whole)
-        keep(kept ? offset + char.length : offset)
-        copiedUpTo = offset + char.length
-        return kept ? char : ''
+        if (isPresentationSelectorOfEmoji(char, offset, whole)) {
+            return char
+        }
+        const at = offset - removed
+        removed += char.length
+        if (runs.length > 0 && runs[runs.length - 1].at === at) {
+            runs[runs.length - 1].removed = removed
+        } else {
+            runs.push({ at, removed })
+        }
+        return ''
     })
-    keep(text.length)
-    return { sanitized, offsets }
+    const toOriginal = (offset: number) => {
+        // The last run at or before `offset` holds the number of units removed before that unit
+        let low = 0
+        let high = runs.length
+        while (low < high) {
+            const middle = (low + high) >> 1
+            if (runs[middle].at <= offset) {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return offset + (low > 0 ? runs[low - 1].removed : 0)
+    }
+    return { sanitized, toOriginal }
 }
 
 const LINE_BREAK = /(\r\n|\r|\n)/

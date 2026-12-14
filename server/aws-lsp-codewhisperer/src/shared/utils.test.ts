@@ -29,6 +29,7 @@ import {
     restorePropertyNames,
     sanitizeInput,
     sanitizeInputWithOffsets,
+    hasRemovedCharacters,
     sanitizeRequestInput,
     restoreSanitizedLines,
     createLineRestorer,
@@ -1362,13 +1363,25 @@ describe('restorePropertyNames', () => {
 })
 
 describe('sanitizeInputWithOffsets', () => {
+    const originalOffsets = (sanitized: string, toOriginal: (offset: number) => number) =>
+        Array.from({ length: sanitized.length }, (_, i) => toOriginal(i))
+
     it('returns the sanitizeInput text and the original offset of each unit', () => {
         const input = 'a\u200Bb\u{1F600}\uFE0F\u{E0041}c'
 
-        const { sanitized, offsets } = sanitizeInputWithOffsets(input)
+        const { sanitized, toOriginal } = sanitizeInputWithOffsets(input)
 
         assert.strictEqual(sanitized, 'ab\u{1F600}\uFE0Fc')
-        assert.deepStrictEqual(offsets, [0, 2, 3, 4, 5, 8])
+        assert.deepStrictEqual(originalOffsets(sanitized, toOriginal), [0, 2, 3, 4, 5, 8])
+    })
+
+    it('maps offsets after several runs of removed characters, adjacent ones included', () => {
+        const input = '\u200B\u200Ca\u{E0041}\u00ADbc\u200Bd\uFEFF'
+
+        const { sanitized, toOriginal } = sanitizeInputWithOffsets(input)
+
+        assert.strictEqual(sanitized, 'abcd')
+        assert.deepStrictEqual(originalOffsets(sanitized, toOriginal), [2, 6, 7, 9])
     })
 
     it('returns the same text as sanitizeInput', () => {
@@ -1384,11 +1397,25 @@ describe('sanitizeInputWithOffsets', () => {
             '\u{E0001}\u{E0041}\u{E007F}\u2028\uFFFC\uFFFD',
         ]
         for (const input of inputs) {
-            const { sanitized, offsets } = sanitizeInputWithOffsets(input)
+            const { sanitized, toOriginal } = sanitizeInputWithOffsets(input)
             assert.strictEqual(sanitized, sanitizeInput(input), JSON.stringify(input))
-            assert.strictEqual(offsets.length, sanitized.length)
+            const offsets = originalOffsets(sanitized, toOriginal)
             assert.strictEqual(offsets.map(offset => input[offset]).join(''), sanitized)
+            assert.ok(
+                offsets.every((offset, i) => i === 0 || offset > offsets[i - 1]),
+                JSON.stringify(input)
+            )
+            assert.strictEqual(hasRemovedCharacters(input), sanitizeInput(input) !== input, JSON.stringify(input))
         }
+    })
+})
+
+describe('hasRemovedCharacters', () => {
+    it('is false for a kept emoji presentation selector and true for a removed one', () => {
+        assert.strictEqual(hasRemovedCharacters('plain'), false)
+        assert.strictEqual(hasRemovedCharacters('\u26A0\uFE0F'), false)
+        assert.strictEqual(hasRemovedCharacters('\u26A0\uFE0F\uFE0F'), true)
+        assert.strictEqual(hasRemovedCharacters('a\uFE0F'), true)
     })
 })
 

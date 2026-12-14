@@ -9,7 +9,7 @@ import {
 import { EmptyPathError, EmptyDiffsError, FileNotExistsError, TextNotFoundError, MultipleMatchesError } from '../errors'
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import * as os from 'os'
-import { restoreSanitizedLines, sanitizeInputWithOffsets } from '../../../shared/utils'
+import { hasRemovedCharacters, restoreSanitizedLines, sanitizeInputWithOffsets } from '../../../shared/utils'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -201,7 +201,11 @@ const findExactMatch = (fileContent: string, searchStr: string, oldStr: string):
  * Characters that sanitizeInput removes before or after the matched text are not part of the span.
  */
 const findSanitizedMatch = (fileContent: string, searchStr: string, oldStr: string): [number, number] => {
-    const { sanitized, offsets } = sanitizeInputWithOffsets(fileContent)
+    // Without such characters the text that the model reads is the file text, which has no match
+    if (!hasRemovedCharacters(fileContent)) {
+        throw new TextNotFoundError(oldStr)
+    }
+    const { sanitized, toOriginal } = sanitizeInputWithOffsets(fileContent)
     const startIndex = sanitized.indexOf(searchStr)
     if (startIndex === -1) {
         throw new TextNotFoundError(oldStr)
@@ -209,5 +213,5 @@ const findSanitizedMatch = (fileContent: string, searchStr: string, oldStr: stri
     if (sanitized.indexOf(searchStr, startIndex + 1) !== -1) {
         throw new MultipleMatchesError(oldStr)
     }
-    return [offsets[startIndex], offsets[startIndex + searchStr.length - 1] + 1]
+    return [toOriginal(startIndex), toOriginal(startIndex + searchStr.length - 1) + 1]
 }

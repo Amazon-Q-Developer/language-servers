@@ -9,6 +9,8 @@ import { StubbedInstance } from 'ts-sinon'
 import { FsReplace, ReplaceParams } from './fsReplace'
 import * as os from 'os'
 import { withCheckedFileOperations, checkedTarget } from './checkedFileFixtures.test'
+import * as sinon from 'sinon'
+import * as utils from '../../../shared/utils'
 
 describe('FsReplace Tool', function () {
     let tempFolder: testFolder.TestFolder
@@ -387,6 +389,19 @@ describe('FsReplace Tool', function () {
 
         it('throws when the text is not found with or without those characters', async function () {
             await assert.rejects(replace('a\u200Bb', 'zz', 'x'), /No occurrences of "zz" were found/)
+        })
+
+        it('builds the text without those characters only for a file that has some', async function () {
+            const view = sinon.spy(utils, 'sanitizeInputWithOffsets')
+            try {
+                await assert.rejects(replace('plain \u26A0\uFE0F text', 'zz', 'x'), /No occurrences of "zz" were found/)
+                sinon.assert.notCalled(view)
+
+                await assert.rejects(replace('a\u200Bb', 'zz', 'x'), /No occurrences of "zz" were found/)
+                sinon.assert.calledOnce(view)
+            } finally {
+                view.restore()
+            }
         })
     })
 })
