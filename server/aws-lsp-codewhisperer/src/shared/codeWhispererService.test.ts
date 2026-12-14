@@ -454,5 +454,61 @@ describe('CodeWhispererService', function () {
                 assert.ok(logged.includes('"firstSuggestionLength": 0 characters'), logged)
             })
         })
+
+        describe('createSubscriptionToken', function () {
+            function stubResponse(response: object) {
+                ;(service as any).client = {
+                    send: sandbox.stub().resolves({
+                        ...response,
+                        $metadata: { requestId: 'sub-request-id', httpStatusCode: 200 },
+                        $response: {
+                            requestId: 'sub-request-id',
+                            httpResponse: { statusCode: 200, headers: { 'x-sub-header': 'sub-header-value' } },
+                        },
+                    }),
+                }
+            }
+
+            function errorLog() {
+                return mockLogging.error
+                    .getCalls()
+                    .map((call: sinon.SinonSpyCall) => String(call.args[0]))
+                    .join('\n')
+            }
+
+            it('logs status, token presence, request ID and HTTP status but no values when the URL is missing', async function () {
+                stubResponse({ status: 'ACTIVE', token: 'sub-token-value' })
+
+                const r = await service.createSubscriptionToken({ clientToken: 'sub-client-token' } as any)
+
+                assert.strictEqual(r.token, 'sub-token-value')
+                const logged = errorLog()
+                assert.ok(!logged.includes('sub-token-value'), logged)
+                assert.ok(!logged.includes('sub-header-value'), logged)
+                assert.ok(!logged.includes('sub-client-token'), logged)
+                assert.ok(logged.includes('status: ACTIVE'), logged)
+                assert.ok(logged.includes('hasToken: true'), logged)
+                assert.ok(logged.includes('requestId: sub-request-id'), logged)
+                assert.ok(logged.includes('httpStatusCode: 200'), logged)
+            })
+
+            it('logs hasToken false when the response has no token', async function () {
+                stubResponse({ status: 'INACTIVE' })
+
+                await service.createSubscriptionToken({} as any)
+
+                const logged = errorLog()
+                assert.ok(logged.includes('status: INACTIVE'), logged)
+                assert.ok(logged.includes('hasToken: false'), logged)
+            })
+
+            it('logs nothing when the response has a verification URL', async function () {
+                stubResponse({ status: 'INACTIVE', encodedVerificationUrl: 'https://example.com/verify' })
+
+                await service.createSubscriptionToken({} as any)
+
+                assert.ok(!errorLog().includes('setpaidtier'), errorLog())
+            })
+        })
     })
 })

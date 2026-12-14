@@ -853,12 +853,12 @@ export class CodeWhispererServiceToken extends CodeWhispererServiceBase {
             try {
                 const r = await this.client.send(new CreateSubscriptionTokenCommand(this.withProfileArn(request)))
                 if (!r.encodedVerificationUrl) {
-                    this.logging.error(`setpaidtier
-    request: ${JSON.stringify(request)}
-    response: ${JSON.stringify(r as any)}
-    requestId: ${(r as any).$response?.requestId}
-    httpStatusCode: ${(r as any).$response?.httpResponse?.statusCode}
-    headers: ${JSON.stringify((r as any).$response?.httpResponse?.headers)}`)
+                    // Log only the status fields, never the request, response body, headers or token.
+                    this.logging.error(`setpaidtier: no encodedVerificationUrl
+    status: ${r.status}
+    hasToken: ${!!r.token}
+    requestId: ${r.$metadata?.requestId}
+    httpStatusCode: ${r.$metadata?.httpStatusCode}`)
                 }
                 return r
             } finally {
