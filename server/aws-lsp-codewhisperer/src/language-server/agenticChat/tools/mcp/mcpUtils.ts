@@ -1528,8 +1528,12 @@ export async function saveServerSpecificAgentConfig(
         try {
             const raw = await workspace.fs.readFile(target)
             existingConfig = JSON.parse(raw.toString())
-        } catch {
-            // If file doesn't exist, create minimal config
+        } catch (err: any) {
+            // Only a missing file starts from the default config. Any other read or parse error fails the save,
+            // so the file is not replaced.
+            if (err?.code !== 'ENOENT') {
+                throw err
+            }
             existingConfig = JSON.parse(DEFAULT_AGENT_RAW)
         }
         // A file that is not a JSON object has no lists to change, and writing it would not keep the change

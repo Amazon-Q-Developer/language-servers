@@ -2138,6 +2138,44 @@ describe('saveServerSpecificAgentConfig', () => {
         expect(content.allowedTools).to.include('@newServer/tool1')
     })
 
+    it('fails without writing when the existing file is not valid JSON', async () => {
+        const configPath = path.join(tmpDir, 'agent-config.json')
+        const original = '{ "name": "mine", "hooks": { "a": 1 }, '
+        fs.writeFileSync(configPath, original)
+
+        let error: unknown
+        try {
+            await saveServerSpecificAgentConfig(workspace, logger, 's', { command: 'c' }, ['@s'], [], configPath)
+        } catch (e) {
+            error = e
+        }
+
+        expect(error).to.be.instanceOf(SyntaxError)
+        expect(fs.readFileSync(configPath, 'utf-8')).to.equal(original)
+    })
+
+    it('fails without writing when the existing file cannot be read', async () => {
+        const configPath = path.join(tmpDir, 'agent-config.json')
+        fs.writeFileSync(configPath, JSON.stringify({ name: 'mine', resources: ['file://a'] }))
+        const readError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
+        workspace.fs.readFile = () => Promise.reject(readError)
+        const writeFile = sinon.spy(workspace.fs, 'writeFile')
+
+        let error: unknown
+        try {
+            await saveServerSpecificAgentConfig(workspace, logger, 's', { command: 'c' }, ['@s'], [], configPath)
+        } catch (e) {
+            error = e
+        }
+
+        expect(error).to.equal(readError)
+        sinon.assert.notCalled(writeFile)
+        expect(JSON.parse(fs.readFileSync(configPath, 'utf-8'))).to.deep.equal({
+            name: 'mine',
+            resources: ['file://a'],
+        })
+    })
+
     it('removes existing server tools before adding new ones', async () => {
         const configPath = path.join(tmpDir, 'agent-config.json')
 
