@@ -132,6 +132,7 @@ import {
     restorePropertyNames,
     sanitizeInput,
     sanitizeRequestInput,
+    restoreSanitizedLines,
 } from '../../shared/utils'
 import { getCodeWhispererLanguageIdFromPath } from '../../shared/languageDetection'
 import { HELP_MESSAGE, loadingMessage } from '../chat/constants'
@@ -4238,6 +4239,7 @@ export class AgenticChatController implements ChatHandlers {
         IdleWorkspaceManager.recordActivityTimestamp()
 
         const triggerContext = await this.#getInlineChatTriggerContext(params)
+        const selectedLines = await this.#getInlineChatSelectedLines(params)
 
         let response: ChatCommandOutput
         let requestInput: ChatCommandInput
@@ -4275,7 +4277,8 @@ export class AgenticChatController implements ChatHandlers {
             const result = await this.#processSendMessageResponseForInlineChat(
                 response,
                 metric,
-                params.partialResultToken
+                params.partialResultToken,
+                selectedLines
             )
 
             return result.success
@@ -4719,6 +4722,25 @@ export class AgenticChatController implements ChatHandlers {
     async #getInlineChatTriggerContext(params: InlineChatParams) {
         let triggerContext: TriggerContext = await this.#triggerContext.getNewTriggerContext(params)
         return triggerContext
+    }
+
+    /** The full lines of the first selection in the document, or undefined when they cannot be read */
+    async #getInlineChatSelectedLines(params: InlineChatParams): Promise<string | undefined> {
+        const cursor = params.cursorState?.[0]
+        if (!params.textDocument?.uri || !cursor) {
+            return undefined
+        }
+        try {
+            const document = await this.#triggerContext.getTextDocumentFromUri(params.textDocument.uri)
+            const { start, end } = 'range' in cursor ? cursor.range : { start: cursor.position, end: cursor.position }
+            return document?.getText({
+                start: { line: start.line, character: 0 },
+                end: { line: end.line + 1, character: 0 },
+            })
+        } catch (err) {
+            this.#log(`Could not read the inline chat selection: ${getErrorMsg(err as Error)}`)
+            return undefined
+        }
     }
 
     async #resolveAbsolutePath(relativePath: string): Promise<string | undefined> {
@@ -5315,10 +5337,18 @@ export class AgenticChatController implements ChatHandlers {
     async #processSendMessageResponseForInlineChat(
         response: ChatCommandOutput,
         metric: Metric<AddMessageEvent>,
-        partialResultToken?: string | number
+        partialResultToken?: string | number,
+        selectedLines?: string
     ): Promise<Result<ChatResultWithMetadata, string>> {
         const requestId = response.$metadata.requestId!
         const chatEventParser = new ChatEventParser(requestId, metric, this.#features.logging)
+        // The model reads the selection without invisible characters. Lines that it returns unchanged keep them.
+        const restoreLines = (result: Result<ChatResultWithMetadata, string>) => {
+            if (result.success && selectedLines && result.data.chatResult.body) {
+                result.data.chatResult.body = restoreSanitizedLines(result.data.chatResult.body, selectedLines)
+            }
+            return result
+        }
 
         let chatEventStream = undefined
         if ('generateAssistantResponseResponse' in response) {
@@ -5328,7 +5358,7 @@ export class AgenticChatController implements ChatHandlers {
         }
 
         for await (const chatEvent of chatEventStream!) {
-            const result = chatEventParser.processPartialEvent(chatEvent)
+            const result = restoreLines(chatEventParser.processPartialEvent(chatEvent))
 
             // terminate early when there is an error
             if (!result.success) {
@@ -5338,7 +5368,7 @@ export class AgenticChatController implements ChatHandlers {
             await this.#sendProgressToClient(result.data.chatResult, partialResultToken)
         }
 
-        return chatEventParser.getResult()
+        return restoreLines(chatEventParser.getResult())
     }
 
     /**

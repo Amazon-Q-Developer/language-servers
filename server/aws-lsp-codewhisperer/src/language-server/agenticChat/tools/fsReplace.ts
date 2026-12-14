@@ -9,6 +9,7 @@ import {
 import { EmptyPathError, EmptyDiffsError, FileNotExistsError, TextNotFoundError, MultipleMatchesError } from '../errors'
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import * as os from 'os'
+import { sanitizeInputWithOffsets } from '../../../shared/utils'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -170,23 +171,40 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         const normalizedNewStr = diff.newStr.split(/\r\n|\r|\n/).join(lineEnding)
 
         // Use string indexOf and substring for safer replacement with special characters
-        const startIndex = fileContent.indexOf(normalizedOldStr)
-
-        if (startIndex === -1) {
-            throw new TextNotFoundError(diff.oldStr)
-        }
-
-        // Check for multiple occurrences
-        const secondIndex = fileContent.indexOf(normalizedOldStr, startIndex + 1)
-        if (secondIndex !== -1) {
-            throw new MultipleMatchesError(diff.oldStr)
-        }
+        const [startIndex, endIndex] =
+            findExactMatch(fileContent, normalizedOldStr, diff.oldStr) ??
+            findSanitizedMatch(fileContent, normalizedOldStr, diff.oldStr)
 
         // Perform the replacement using string operations instead of regex
-        fileContent =
-            fileContent.substring(0, startIndex) +
-            normalizedNewStr +
-            fileContent.substring(startIndex + normalizedOldStr.length)
+        fileContent = fileContent.substring(0, startIndex) + normalizedNewStr + fileContent.substring(endIndex)
     }
     return fileContent
+}
+
+/** The start and end of the only exact match of `searchStr`, or undefined when there is none */
+const findExactMatch = (fileContent: string, searchStr: string, oldStr: string): [number, number] | undefined => {
+    const startIndex = fileContent.indexOf(searchStr)
+    if (startIndex === -1) {
+        return undefined
+    }
+    if (fileContent.indexOf(searchStr, startIndex + 1) !== -1) {
+        throw new MultipleMatchesError(oldStr)
+    }
+    return [startIndex, startIndex + searchStr.length]
+}
+
+/**
+ * The start and end in `fileContent` of the only match of `searchStr` in the text as `sanitizeInput` returns it.
+ * Characters that sanitizeInput removes before or after the matched text are not part of the span.
+ */
+const findSanitizedMatch = (fileContent: string, searchStr: string, oldStr: string): [number, number] => {
+    const { sanitized, offsets } = sanitizeInputWithOffsets(fileContent)
+    const startIndex = sanitized.indexOf(searchStr)
+    if (startIndex === -1) {
+        throw new TextNotFoundError(oldStr)
+    }
+    if (sanitized.indexOf(searchStr, startIndex + 1) !== -1) {
+        throw new MultipleMatchesError(oldStr)
+    }
+    return [offsets[startIndex], offsets[startIndex + searchStr.length - 1] + 1]
 }

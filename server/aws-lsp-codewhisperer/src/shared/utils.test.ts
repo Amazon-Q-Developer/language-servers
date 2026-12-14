@@ -28,7 +28,9 @@ import {
     getClientName,
     restorePropertyNames,
     sanitizeInput,
+    sanitizeInputWithOffsets,
     sanitizeRequestInput,
+    restoreSanitizedLines,
     isUsingIAMAuth,
     getBearerTokenFromProviderWithType,
     sanitizeLogInput,
@@ -1355,6 +1357,70 @@ describe('restorePropertyNames', () => {
         const schema = { anyOf: [...Array(200_000).fill(repeated), 1, { properties: { 'na\u200Cme': {} } }] }
 
         assert.strictEqual(restorePropertyNames(input, schema), input)
+    })
+})
+
+describe('sanitizeInputWithOffsets', () => {
+    it('returns the sanitizeInput text and the original offset of each unit', () => {
+        const input = 'a\u200Bb\u{1F600}\uFE0F\u{E0041}c'
+
+        const { sanitized, offsets } = sanitizeInputWithOffsets(input)
+
+        assert.strictEqual(sanitized, 'ab\u{1F600}\uFE0Fc')
+        assert.deepStrictEqual(offsets, [0, 2, 3, 4, 5, 8])
+    })
+
+    it('returns the same text as sanitizeInput', () => {
+        const inputs = [
+            '',
+            'plain text',
+            '\uFEFFstart',
+            'end\u200C',
+            '\u{1F469}\u200D\u{1F4BB}',
+            '1\uFE0F\u20E3 a\uFE0F',
+            '\u26A0\uFE0F\uFE0F',
+            '\u845B\u{E0100} co\u00ADop 10\u202Fkm',
+            '\u{E0001}\u{E0041}\u{E007F}\u2028\uFFFC\uFFFD',
+        ]
+        for (const input of inputs) {
+            const { sanitized, offsets } = sanitizeInputWithOffsets(input)
+            assert.strictEqual(sanitized, sanitizeInput(input), JSON.stringify(input))
+            assert.strictEqual(offsets.length, sanitized.length)
+            assert.strictEqual(offsets.map(offset => input[offset]).join(''), sanitized)
+        }
+    })
+})
+
+describe('restoreSanitizedLines', () => {
+    const original = 'const who = "\u{1F469}\u200D\u{1F4BB}"\r\nconst word = "co\u00ADop"\r\nconst n = 1\r\n'
+
+    it('restores the invisible characters of lines that are unchanged', () => {
+        const output = 'const who = "\u{1F469}\u{1F4BB}"\nconst word = "coop"\n'
+
+        assert.strictEqual(
+            restoreSanitizedLines(output, original),
+            'const who = "\u{1F469}\u200D\u{1F4BB}"\nconst word = "co\u00ADop"\n'
+        )
+    })
+
+    it('inserts nothing in changed lines and leaves lines without invisible characters as they are', () => {
+        const output = 'const who = "\u{1F469}\u{1F4BB}!"\nconst words = "coop"\nconst n = 1'
+
+        assert.strictEqual(restoreSanitizedLines(output, original), output)
+    })
+
+    it('leaves a line as it is when two different original lines have its sanitized form', () => {
+        const output = 'x = "ab"\n'
+
+        assert.strictEqual(restoreSanitizedLines(output, 'x = "a\u200Bb"\nx = "a\u200Cb"\n'), output)
+        assert.strictEqual(restoreSanitizedLines(output, 'x = "a\u200Bb"\nx = "ab"\n'), output)
+        assert.strictEqual(restoreSanitizedLines(output, 'x = "a\u200Bb"\nx = "a\u200Bb"\n'), 'x = "a\u200Bb"\n')
+    })
+
+    it('leaves blank lines as they are', () => {
+        const output = 'a\n\n  \nb'
+
+        assert.strictEqual(restoreSanitizedLines(output, 'a\n\u200B\n  \u00AD\nb'), output)
     })
 })
 

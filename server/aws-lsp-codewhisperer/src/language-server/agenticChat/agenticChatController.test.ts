@@ -2821,6 +2821,91 @@ describe('AgenticChatController', () => {
             assert.strictEqual(userInputMessage?.userInputMessageContext?.editorState?.document?.text, 'const a = 1\n')
         })
 
+        describe('lines that the model returns unchanged', () => {
+            const selectedText = 'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\nconst n = 1\nconst m = 2\n'
+
+            async function runInlineChat(chunks: string[], partialResultToken?: number) {
+                testFeatures.openDocument(
+                    TextDocument.create('file:///restore.ts', 'typescript', 1, `before\n${selectedText}after\n`)
+                )
+                generateAssistantResponseStub.callsFake(() =>
+                    Promise.resolve({
+                        $metadata: { requestId: mockMessageId },
+                        generateAssistantResponseResponse: createIterableResponse(
+                            chunks.map(content => ({ assistantResponseEvent: { content } }))
+                        ),
+                    })
+                )
+                return chatController.onInlineChatPrompt(
+                    {
+                        prompt: { prompt: 'Change m' },
+                        textDocument: { uri: 'file:///restore.ts' },
+                        cursorState: [{ range: { start: { line: 1, character: 3 }, end: { line: 4, character: 2 } } }],
+                        partialResultToken,
+                    },
+                    mockCancellationToken
+                )
+            }
+
+            it('keep their invisible characters, and changed lines get none', async () => {
+                const result = await runInlineChat([
+                    'const who = "👩💻"\nconst word = "coop"\n',
+                    'const word2 = "coop"\nconst n = 1\nconst m = 3',
+                ])
+
+                const userInputMessage = (
+                    generateAssistantResponseStub.firstCall.firstArg as GenerateAssistantResponseCommandInput
+                ).conversationState?.currentMessage?.userInputMessage
+                assert.ok(!userInputMessage?.userInputMessageContext?.editorState?.document?.text?.includes('\u00AD'))
+                assert.ok(!(result instanceof ResponseError))
+                assert.strictEqual(
+                    (result as InlineChatResult).body,
+                    'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\nconst word2 = "coop"\nconst n = 1\nconst m = 3'
+                )
+            })
+
+            it('keep their invisible characters in the partial results', async () => {
+                await runInlineChat(['const who = "👩💻"\n', 'const word = "coop"\nconst m = 3'], 1)
+
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, [
+                    'const who = "👩\u200D💻"\n',
+                    'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\nconst m = 3',
+                ])
+            })
+
+            it('leave the body unchanged when the selection cannot be read', async () => {
+                ;(testFeatures.workspace.getTextDocument as sinon.SinonStub)
+                    .onSecondCall()
+                    .rejects(new Error('read failed'))
+
+                const result = await runInlineChat(['const who = "👩💻"'])
+
+                assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"')
+            })
+
+            it('leave the body unchanged when the request has no selection', async () => {
+                testFeatures.openDocument(TextDocument.create('file:///restore.ts', 'typescript', 1, selectedText))
+                generateAssistantResponseStub.callsFake(() =>
+                    Promise.resolve({
+                        $metadata: { requestId: mockMessageId },
+                        generateAssistantResponseResponse: createIterableResponse([
+                            { assistantResponseEvent: { content: 'const who = "👩💻"' } },
+                        ]),
+                    })
+                )
+
+                const result = await chatController.onInlineChatPrompt(
+                    { prompt: { prompt: 'Change m' }, textDocument: { uri: 'file:///restore.ts' } },
+                    mockCancellationToken
+                )
+
+                assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"')
+            })
+        })
+
         describe('#extractDocumentContext', () => {
             const typescriptDocument = TextDocument.create('file:///test.ts', 'typescript', 1, 'test')
             let extractDocumentContextStub: sinon.SinonStub

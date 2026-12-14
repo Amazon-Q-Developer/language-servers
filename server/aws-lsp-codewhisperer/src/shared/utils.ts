@@ -715,6 +715,49 @@ function replaceInvisibleCharacters(text: string, replacement: (char: string) =>
 }
 
 /**
+ * `sanitizeInput(text)` (without HTML escaping), and for each UTF-16 unit of it the offset of that unit in `text`
+ */
+export function sanitizeInputWithOffsets(text: string): { sanitized: string; offsets: number[] } {
+    const offsets: number[] = []
+    let copiedUpTo = 0
+    const keep = (end: number) => {
+        for (let i = copiedUpTo; i < end; i++) {
+            offsets.push(i)
+        }
+    }
+    const sanitized = text.replace(INVISIBLE_CHARACTERS, (char: string, offset: number, whole: string) => {
+        const kept = isPresentationSelectorOfEmoji(char, offset, whole)
+        keep(kept ? offset + char.length : offset)
+        copiedUpTo = offset + char.length
+        return kept ? char : ''
+    })
+    keep(text.length)
+    return { sanitized, offsets }
+}
+
+/**
+ * Replaces each line of `output` that equals the `sanitizeInput` form of a line of `original` with that original
+ * line, when exactly one distinct line of `original` has that form and the form is not blank.
+ */
+export function restoreSanitizedLines(output: string, original: string): string {
+    const lineBreak = /(\r\n|\r|\n)/
+    // Sanitized form -> its original line, or undefined when more than one distinct line has that form
+    const originals = new Map<string, string | undefined>()
+    for (const line of original.split(lineBreak).filter((_, i) => i % 2 === 0)) {
+        const sanitized = sanitizeInput(line)
+        if (!originals.has(sanitized)) {
+            originals.set(sanitized, line)
+        } else if (originals.get(sanitized) !== line) {
+            originals.set(sanitized, undefined)
+        }
+    }
+    return output
+        .split(lineBreak)
+        .map((part, i) => (i % 2 === 0 && part.trim() !== '' ? (originals.get(part) ?? part) : part))
+        .join('')
+}
+
+/**
  * `keys` without the characters that `sanitizeInput` removes. A key that changes, and would then equal another key,
  * shows those characters as visible text such as <U+200B> instead, so that no value replaces another one.
  * If those labels still collide, every original '<' and removed character is escaped in all keys.

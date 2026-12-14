@@ -301,4 +301,76 @@ describe('FsReplace Tool', function () {
             assert.strictEqual(result, 'start\r\nprefix center suffix\r\nend')
         })
     })
+
+    describe('when the file has characters that the model does not see', function () {
+        async function replace(fileText: string, oldStr: string, newStr: string) {
+            const filePath = await tempFolder.write('invisible.txt', fileText)
+            const params: ReplaceParams = { path: filePath, diffs: [{ oldStr, newStr }] }
+            await new FsReplace(features).invoke(params, await checkedTarget(params.path))
+            return features.workspace.fs.readFile(filePath)
+        }
+
+        it('replaces text with U+FEFF inside it and keeps the U+FEFF before it', async function () {
+            const result = await replace('\uFEFFlet x = "a\uFEFFb"\nnext', 'x = "ab"', 'x = "c"')
+
+            assert.strictEqual(result, '\uFEFFlet x = "c"\nnext')
+        })
+
+        it('replaces text with an emoji that has U+200D', async function () {
+            const result = await replace(
+                'say("\u{1F469}\u200D\u{1F4BB} hi")\nend',
+                'say("\u{1F469}\u{1F4BB} hi")',
+                'say("\u{1F469}\u200D\u{1F4BB} bye")'
+            )
+
+            assert.strictEqual(result, 'say("\u{1F469}\u200D\u{1F4BB} bye")\nend')
+        })
+
+        it('replaces text with a tag character inside it', async function () {
+            const result = await replace('a\u{E0041}b c', 'ab', 'x')
+
+            assert.strictEqual(result, 'x c')
+        })
+
+        for (const [name, char] of [
+            ['U+200C', '\u200C'],
+            ['U+00AD', '\u00AD'],
+            ['an ideographic variation selector', '\u{E0100}'],
+            ['U+202F', '\u202F'],
+        ]) {
+            it(`replaces text with ${name} inside it and keeps the one after it`, async function () {
+                const result = await replace(`(\u845B${char}1)${char}2`, '(\u845B1)', '[x]')
+
+                assert.strictEqual(result, `[x]${char}2`)
+            })
+        }
+
+        it('keeps the presentation selector of an emoji in the text that it matches', async function () {
+            assert.strictEqual(await replace('\u26A0\uFE0F a\u200Bb', '\u26A0\uFE0F ab', 'ok'), 'ok')
+            await assert.rejects(replace('\u26A0\uFE0F a\u200Bb', '\u26A0 ab', 'ok'), /No occurrences of/)
+        })
+
+        it('keeps the line endings of the file', async function () {
+            const result = await replace('a\r\nb\u200Bc\r\nd', 'a\nbc', 'a\ne')
+
+            assert.strictEqual(result, 'a\r\ne\r\nd')
+        })
+
+        it('throws when the text matches more than once without those characters', async function () {
+            await assert.rejects(
+                replace('a\u200Bb a\u200Cb', 'ab', 'x'),
+                /Multiple occurrences of "ab" were found when only 1 is expected/
+            )
+        })
+
+        it('uses an exact match first', async function () {
+            const result = await replace('ab a\u200Bb', 'ab', 'x')
+
+            assert.strictEqual(result, 'x a\u200Bb')
+        })
+
+        it('throws when the text is not found with or without those characters', async function () {
+            await assert.rejects(replace('a\u200Bb', 'zz', 'x'), /No occurrences of "zz" were found/)
+        })
+    })
 })
