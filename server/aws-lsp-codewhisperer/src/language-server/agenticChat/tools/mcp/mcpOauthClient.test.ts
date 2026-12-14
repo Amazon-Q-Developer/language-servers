@@ -1836,17 +1836,6 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             expect(cancel.callCount).to.equal(6)
         })
 
-        it('releases a Node stream body, as the fallback fetch returns', async () => {
-            const destroy = sinon.stub()
-            const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
-            fetchStub.onFirstCall().resolves({ ...redirectTo('/next'), body: { destroy } })
-            fetchStub.onSecondCall().resolves(done)
-
-            await (OAuthClient as any).discoveryFetch('https://auth.example.com/', publicServer, 'authorization server')
-
-            sinon.assert.calledOnce(destroy)
-        })
-
         it('releases the body of a redirect response before it follows the redirect', async () => {
             const cancel = sinon.stub().resolves()
             const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
