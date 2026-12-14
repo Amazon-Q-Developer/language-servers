@@ -1636,7 +1636,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
                 'partly-blocked.example.com': ['93.184.216.37', '169.254.169.254'],
                 'mcp.corp.example.com': ['10.0.0.2'],
                 'sso.corp.example.com': ['10.0.0.3'],
-                'mcp.rebind.example.com': ['127.0.0.1'],
+                'mcp.changed.example.com': ['127.0.0.1'],
                 'mcp.split.example.com': ['10.0.0.4', '127.0.0.1'],
                 'mcp.metadata.example.com': ['169.254.169.254'],
             }
@@ -1744,7 +1744,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             ['https://10.9.9.9/mcp', 'https://10.0.0.5/token', true],
             ['https://169.254.1.1/mcp', 'https://10.0.0.5/token', false],
             // For a host name, the address that the checked connection reached decides, not the DNS answer
-            ['https://mcp.rebind.example.com/mcp', 'http://127.0.0.1:8080/token', false],
+            ['https://mcp.changed.example.com/mcp', 'http://127.0.0.1:8080/token', false],
             ['https://mcp.split.example.com/mcp', 'https://10.0.0.5/token', true],
             ['https://mcp.split.example.com/mcp', 'http://127.0.0.1:8080/token', false],
             ['https://mcp.metadata.example.com/mcp', 'https://10.0.0.5/token', false],
