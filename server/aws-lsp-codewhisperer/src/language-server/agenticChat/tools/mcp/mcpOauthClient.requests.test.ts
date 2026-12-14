@@ -6,13 +6,14 @@
 import { strict as assert } from 'assert'
 import { EventEmitter } from 'events'
 import * as http from 'http'
+import * as https from 'https'
 import { AddressInfo } from 'net'
 import * as sinon from 'sinon'
 import { OAuthClient } from './mcpOauthClient'
 
-// Exercise fetchCompat itself: both implementations must stop at the original endpoint.
+// Exercise fetchCompat itself, with and without a global fetch: requests must stop at the original endpoint.
 for (const implementation of ['native', 'fallback'] as const) {
-    describe(`OAuthClient token requests (${implementation} fetch)`, function () {
+    describe(`OAuthClient token requests (${implementation === 'native' ? 'with' : 'without'} global fetch)`, function () {
         this.timeout(10_000)
 
         let endpoint: http.Server
@@ -254,3 +255,219 @@ for (const implementation of ['native', 'fallback'] as const) {
         })
     })
 }
+
+describe('OAuthClient request connections', function () {
+    this.timeout(10_000)
+
+    const publicServer = new URL('https://mcp.example.com/mcp')
+    const loopbackServer = new URL('http://localhost:3000/mcp')
+    let server: http.Server
+    let port: number
+    let requests: string[]
+    let answer: (res: http.ServerResponse) => void
+
+    beforeEach(async () => {
+        requests = []
+        answer = res => res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}')
+        server = http.createServer((req, res) => {
+            requests.push(`${req.headers.host}${req.url}`)
+            req.resume()
+            answer(res)
+        })
+        await new Promise<void>((resolve, reject) => {
+            server.once('error', reject)
+            server.listen(0, '127.0.0.1', resolve)
+        })
+        port = (server.address() as AddressInfo).port
+        OAuthClient.initialize(
+            {} as any,
+            { info: () => {}, warn: () => {} } as any,
+            { window: { showDocument: sinon.stub() } } as any
+        )
+    })
+
+    afterEach(async () => {
+        sinon.restore()
+        await new Promise<void>(resolve => {
+            server.close(() => resolve())
+            server.closeAllConnections()
+        })
+    })
+
+    /** Resolves each host name to its next list of addresses; the last list repeats */
+    function resolveAs(answers: Record<string, string[][]>): sinon.SinonStub {
+        const calls: Record<string, number> = {}
+        return sinon.stub(OAuthClient as any, 'lookupHost').callsFake(async (host: unknown) => {
+            const lists = answers[String(host)]
+            if (!lists) {
+                throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${host}`), { code: 'ENOTFOUND' })
+            }
+            calls[String(host)] = (calls[String(host)] ?? 0) + 1
+            return lists[Math.min(calls[String(host)], lists.length) - 1].map(address => ({
+                address,
+                family: address.includes(':') ? 6 : 4,
+            }))
+        })
+    }
+
+    function discover(url: string, rs: URL): Promise<any> {
+        return (OAuthClient as any).discoveryFetch(url, rs, 'authorization server')
+    }
+
+    it('connects to the address that the lookup of its own connection checked', async () => {
+        const lookup = resolveAs({ 'auth.example.test': [['127.0.0.1']] })
+        answer = res => res.writeHead(200, { 'x-two': ['a', 'b'] }).end('{"ok":true}')
+
+        const response = await discover(`http://auth.example.test:${port}/meta`, loopbackServer)
+
+        assert.equal(response.ok, true)
+        assert.equal(response.status, 200)
+        assert.equal(response.headers.get('X-Two'), 'a, b')
+        assert.equal(response.headers.get('x-missing'), null)
+        assert.deepEqual(await response.json(), { ok: true })
+        assert.deepEqual(requests, [`auth.example.test:${port}/meta`])
+        // Once for the check before the request, once for the connection
+        assert.equal(lookup.withArgs('auth.example.test').callCount, 2)
+    })
+
+    for (const [later, scope] of [
+        ['127.0.0.1', 'loopback'],
+        ['10.0.0.1', 'private'],
+        ['169.254.169.254', 'link-local or reserved'],
+    ]) {
+        it(`does not connect when the connection resolves a public host name to ${later}`, async () => {
+            resolveAs({ 'mcp.example.com': [['93.184.216.34']], 'auth.example.test': [['93.184.216.35'], [later]] })
+
+            await assert.rejects(
+                discover(`http://auth.example.test:${port}/meta`, publicServer),
+                new RegExp(`^Error: OAuth: authorization server is on a ${scope} address`)
+            )
+            assert.deepEqual(requests, [])
+        })
+    }
+
+    it('does not send the refresh token when the connection resolves the token endpoint to a loopback address', async () => {
+        resolveAs({ 'mcp.example.com': [['93.184.216.34']], 'auth.example.test': [['93.184.216.35'], ['127.0.0.1']] })
+
+        await assert.rejects(
+            (OAuthClient as any).refreshGrant(
+                {
+                    authorization_endpoint: 'https://auth.example.test/authorize',
+                    token_endpoint: `https://auth.example.test:${port}/token`,
+                },
+                { client_id: 'cid', client_secret: 'secret', redirect_uri: 'http://localhost:1/cb' },
+                publicServer,
+                'refresh-token'
+            ),
+            /OAuth: token endpoint is on a loopback address/
+        )
+        assert.deepEqual(requests, [])
+    })
+
+    it('checks the connection of a redirect target', async () => {
+        resolveAs({ 'start.example.test': [['127.0.0.1']], 'hop.example.test': [['127.0.0.1'], ['169.254.169.254']] })
+        answer = res => res.writeHead(302, { location: `https://hop.example.test:${port}/next` }).end()
+
+        await assert.rejects(
+            discover(`http://start.example.test:${port}/meta`, loopbackServer),
+            /OAuth: authorization server is on a link-local or reserved address/
+        )
+        assert.deepEqual(requests, [`start.example.test:${port}/meta`])
+    })
+
+    it('fails to read a body that ends before its length', async () => {
+        resolveAs({})
+        answer = res => {
+            res.writeHead(200, { 'content-length': '100' })
+            res.write('{"partial"')
+            setImmediate(() => res.socket?.destroy())
+        }
+
+        const response = await discover(`http://127.0.0.1:${port}/meta`, loopbackServer)
+        await assert.rejects(response.text())
+    })
+
+    it('rejects a URL that is not HTTP or HTTPS', async () => {
+        await assert.rejects(
+            (OAuthClient as any).fetchCompat(
+                'ftp://auth.example.com/',
+                { redirect: 'error' },
+                publicServer,
+                'metadata'
+            ),
+            /OAuth: metadata must use HTTP or HTTPS/
+        )
+    })
+
+    it('checks the TLS certificate against the host name of the URL', async () => {
+        let captured: { url: URL; options: https.RequestOptions } | undefined
+        sinon.stub(https, 'request').callsFake(((url: URL, options: https.RequestOptions) => {
+            captured = { url, options }
+            const request = new EventEmitter() as any
+            request.end = () => setImmediate(() => request.emit('error', new Error('not sent')))
+            return request
+        }) as any)
+
+        await assert.rejects(
+            (OAuthClient as any).fetchCompat(
+                'https://auth.example.com/token',
+                { method: 'POST', redirect: 'error' },
+                publicServer,
+                'token endpoint'
+            ),
+            /not sent/
+        )
+        assert.equal(captured?.url.hostname, 'auth.example.com')
+        // Without servername or host options, TLS uses the host name of the URL; only the lookup is replaced
+        assert.equal(captured?.options.servername, undefined)
+        assert.equal(captured?.options.host, undefined)
+        assert.equal(typeof captured?.options.lookup, 'function')
+        assert.equal(captured?.options.agent, false)
+    })
+
+    describe('connectLookup()', () => {
+        function lookup(hostname: string, rs: URL, all: boolean): Promise<unknown[]> {
+            return new Promise((resolve, reject) =>
+                (OAuthClient as any).connectLookup(rs, 'endpoint')(
+                    hostname,
+                    { all },
+                    (error: Error | null, address: unknown, family?: number) =>
+                        error ? reject(error) : resolve(all ? [address] : [address, family])
+                )
+            )
+        }
+
+        it('passes every address of a public host name to the connection', async () => {
+            resolveAs({
+                'mcp.example.com': [['93.184.216.34']],
+                'auth.example.com': [['93.184.216.35', '2606:4700::1111']],
+            })
+
+            assert.deepEqual(await lookup('auth.example.com', publicServer, true), [
+                [
+                    { address: '93.184.216.35', family: 4 },
+                    { address: '2606:4700::1111', family: 6 },
+                ],
+            ])
+            assert.deepEqual(await lookup('auth.example.com', publicServer, false), ['93.184.216.35', 4])
+        })
+
+        it('does not check the host name of the MCP server', async () => {
+            resolveAs({ 'mcp.example.com': [['127.0.0.1']] })
+
+            assert.deepEqual(await lookup('mcp.example.com', publicServer, false), ['127.0.0.1', 4])
+        })
+
+        it('passes the error of a host name that does not resolve', async () => {
+            resolveAs({})
+
+            await assert.rejects(lookup('unknown.example.com', publicServer, true), /ENOTFOUND unknown\.example\.com/)
+        })
+
+        it('fails when the host name resolves to no address', async () => {
+            resolveAs({ 'mcp.example.com': [[]] })
+
+            await assert.rejects(lookup('mcp.example.com', publicServer, false), /ENOTFOUND mcp\.example\.com/)
+        })
+    })
+})
