@@ -264,8 +264,8 @@ const maxLinksToRead = 40
  * reported for a path in that folder. A mapped network drive letter is not detected as a network path.
  *
  * It walks the path one part at a time with lstat and readlink. On Windows, lstat reads a symbolic
- * link, or a junction to a drive path, without opening its target, and follows every other reparse
- * point, such as a junction to a volume GUID path or a volume mount point. It returns false at the
+ * link, or a junction to a drive path, without opening its target, and follows other reparse points,
+ * such as a junction to a volume GUID path or a volume mount point. It returns false at the
  * first part that gives ENOENT or ENOTDIR, rethrows other lstat errors and every readlink error, and
  * throws ELOOP after {@link maxLinksToRead} links.
  *
@@ -302,6 +302,7 @@ export async function linksToRemoteWindowsPath(inputPath: string, workspaceFolde
         // On Windows, readlink rewrites only `\??\X:` and `\??\UNC\` targets. Read another `\??\`
         // target as the same path with the `\\?\` prefix, and another target with one leading
         // separator, such as `\Device\Mup\host\share`, as a path below `\\?\GLOBALROOT`.
+        // This includes ordinary rooted links, such as `\x` from Node's fs.symlink('/x') or Git for Windows.
         const linkTarget = rawTarget.startsWith('\\??\\')
             ? `\\\\?\\${rawTarget.slice(4)}`
             : /^[\\/](?![\\/])/.test(rawTarget)
