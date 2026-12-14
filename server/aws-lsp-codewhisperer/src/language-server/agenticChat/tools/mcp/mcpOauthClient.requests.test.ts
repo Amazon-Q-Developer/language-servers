@@ -11,6 +11,7 @@ import * as net from 'net'
 import { AddressInfo } from 'net'
 import * as sinon from 'sinon'
 import * as tls from 'tls'
+import * as zlib from 'zlib'
 import { OAuthClient } from './mcpOauthClient'
 
 /** Resolves each host name to its next list of addresses; the last list repeats */
@@ -838,5 +839,178 @@ describe('OAuthClient connect timeout', function () {
 
         assert.equal(await address, undefined)
         await closed(socket)
+    })
+})
+
+describe('OAuthClient response bodies', function () {
+    this.timeout(10_000)
+
+    let server: http.Server
+    let port: number
+    let rs: URL
+    let answer: (req: http.IncomingMessage, res: http.ServerResponse) => void
+    let sockets: net.Socket[]
+
+    beforeEach(async () => {
+        sockets = []
+        server = http.createServer((req, res) => {
+            req.resume()
+            answer(req, res)
+        })
+        server.on('connection', socket => sockets.push(socket))
+        await new Promise<void>((resolve, reject) => {
+            server.once('error', reject)
+            server.listen(0, '127.0.0.1', resolve)
+        })
+        port = (server.address() as AddressInfo).port
+        rs = new URL(`http://127.0.0.1:${port}/mcp`)
+        OAuthClient.initialize({} as any, { info: () => {}, warn: () => {} } as any, {} as any)
+    })
+
+    afterEach(async () => {
+        sinon.restore()
+        await new Promise<void>(resolve => {
+            server.close(() => resolve())
+            server.closeAllConnections()
+        })
+    })
+
+    function get(path = '/meta'): Promise<any> {
+        return (OAuthClient as any).fetchCompat(
+            `http://127.0.0.1:${port}${path}`,
+            { redirect: 'manual' },
+            rs,
+            'metadata'
+        )
+    }
+
+    function closed(socket: net.Socket): Promise<void> {
+        return new Promise(resolve => (socket.destroyed ? resolve() : socket.once('close', () => resolve())))
+    }
+
+    const encoders: [string, (data: Buffer) => Buffer][] = [
+        ['gzip', zlib.gzipSync],
+        ['x-gzip', zlib.gzipSync],
+        ['deflate', zlib.deflateSync],
+        ['br', zlib.brotliCompressSync],
+    ]
+    for (const [encoding, encode] of encoders) {
+        it(`decodes a ${encoding} body that the server sends although the request asks for identity`, async () => {
+            let accepted: string | undefined
+            answer = (req, res) => {
+                accepted = req.headers['accept-encoding']
+                res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': encoding })
+                res.end(encode(Buffer.from('{"issuer":"https://auth.example.com"}')))
+            }
+
+            const response = await get()
+
+            assert.equal(accepted, 'identity')
+            assert.deepEqual(await response.json(), { issuer: 'https://auth.example.com' })
+        })
+    }
+
+    it('rejects a body with a content encoding that it cannot decode', async () => {
+        answer = (_req, res) => res.writeHead(200, { 'content-encoding': 'compress' }).end('data')
+
+        const response = await get()
+
+        await assert.rejects(
+            response.text(),
+            /^Error: OAuth: the response has the content encoding compress, which is not supported$/
+        )
+    })
+
+    it('rejects a gzip body that cannot be decoded and closes the connection', async () => {
+        answer = (_req, res) => {
+            res.writeHead(200, { 'content-encoding': 'gzip' })
+            // Not gzip data, and the body never ends
+            res.write('{"issuer":"https://auth.example.com"}')
+        }
+
+        const response = await get()
+
+        await assert.rejects(response.json(), /^Error: OAuth: the gzip response body could not be decoded$/)
+        await closed(sockets[0])
+    })
+
+    it('reads a body of exactly 1 MiB', async () => {
+        answer = (_req, res) => res.writeHead(200).end(Buffer.alloc(1024 * 1024, 'a'))
+
+        const response = await get()
+
+        assert.equal((await response.text()).length, 1024 * 1024)
+    })
+
+    it('rejects a body larger than 1 MiB and closes the connection', async () => {
+        answer = (_req, res) => {
+            res.writeHead(200)
+            // More than the limit, and the body never ends
+            for (let i = 0; i < 20; i++) {
+                res.write(Buffer.alloc(64 * 1024, 'a'))
+            }
+        }
+
+        const response = await get()
+
+        await assert.rejects(response.text(), /^Error: OAuth: the response body is larger than 1 MiB$/)
+        await closed(sockets[0])
+    })
+
+    it('limits the decoded size of a compressed body', async () => {
+        const compressed = zlib.gzipSync(Buffer.alloc(2 * 1024 * 1024))
+        answer = (_req, res) => res.writeHead(200, { 'content-encoding': 'gzip' }).end(compressed)
+
+        const response = await get()
+
+        assert.ok(compressed.length < 1024 * 1024)
+        await assert.rejects(response.text(), /^Error: OAuth: the response body is larger than 1 MiB$/)
+        await closed(sockets[0])
+    })
+
+    it('limits the error text of a failed JSON request to 300 characters', async () => {
+        answer = (_req, res) => res.writeHead(500).end('x'.repeat(1000))
+
+        await assert.rejects(
+            (OAuthClient as any).json(`http://127.0.0.1:${port}/register`, rs, 'registration endpoint', {
+                method: 'POST',
+            }),
+            (error: Error) => error.message === `HTTP 500@http://127.0.0.1:${port}/register — ${'x'.repeat(300)}`
+        )
+    })
+
+    it('releases the connection of a protected resource metadata response that is not OK', async () => {
+        // Each answer is a 404 whose body never ends
+        answer = (_req, res) => {
+            res.writeHead(404)
+            res.write('not found')
+        }
+
+        const prm = await (OAuthClient as any).discoverProtectedResourceMetadata(rs)
+
+        assert.equal(prm, undefined)
+        // The path-aware URL and the root URL
+        assert.equal(sockets.length, 2)
+        await Promise.all(sockets.map(closed))
+    })
+
+    it('releases the connection of the HEAD response that discovery reads the headers of', async () => {
+        let head: net.Socket | undefined
+        answer = (req, res) => {
+            if (req.method === 'HEAD') {
+                // The headers arrive, and the response never ends
+                head = req.socket
+                res.writeHead(401, { 'www-authenticate': 'Bearer' })
+                res.flushHeaders()
+            } else {
+                res.writeHead(404).end()
+            }
+        }
+
+        const meta = await (OAuthClient as any).discoverAS(rs)
+
+        assert.equal(meta.token_endpoint, `http://127.0.0.1:${port}/mcp/access_token`)
+        assert.ok(head)
+        await closed(head)
     })
 })

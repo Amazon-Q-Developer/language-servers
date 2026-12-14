@@ -12,6 +12,8 @@ import * as https from 'https'
 import { isIPv4, isIPv6, LookupFunction } from 'net'
 import * as os from 'os'
 import * as tls from 'tls'
+import * as zlib from 'zlib'
+import { Readable } from 'stream'
 import { Logger, Workspace, Lsp } from '@aws/language-server-runtimes/server-interface'
 import { checkResourceAllowed, resourceUrlFromServerUrl } from '@modelcontextprotocol/sdk/shared/auth-utils.js'
 
@@ -69,6 +71,9 @@ const REQUEST_TIMEOUT_MS = 300_000
 
 /** Time to open a connection, until the TLS handshake completes for HTTPS */
 const CONNECT_TIMEOUT_MS = 10_000
+
+/** The largest response body, after decoding, that the client reads */
+const MAX_BODY_BYTES = 1024 * 1024
 
 /** The HTTP statuses of a redirect */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
@@ -174,6 +179,31 @@ function literalScope(host: string): AddressScope | undefined {
         return 'loopback'
     }
     return addressScope(host)
+}
+
+/**
+ * The body of a response, decoded by its content encoding, and the encoding that was decoded, if any. Throws for an
+ * encoding that the client cannot decode.
+ */
+function decodedBody(response: http.IncomingMessage): { body: Readable; decoded?: string } {
+    const encoding = String(response.headers['content-encoding'] ?? '')
+        .trim()
+        .toLowerCase()
+    const decoder =
+        encoding === 'gzip' || encoding === 'x-gzip'
+            ? zlib.createGunzip()
+            : encoding === 'deflate'
+              ? zlib.createInflate()
+              : encoding === 'br'
+                ? zlib.createBrotliDecompress()
+                : undefined
+    if (decoder) {
+        return { body: response.pipe(decoder), decoded: encoding }
+    }
+    if (encoding === '' || encoding === 'identity') {
+        return { body: response }
+    }
+    throw new Error(`OAuth: the response has the content encoding ${encoding.slice(0, 50)}, which is not supported`)
 }
 
 /** The scopes of resolved addresses, or undefined when none of them is an IP address */
@@ -466,6 +496,7 @@ export class OAuthClient {
         try {
             const h = await this.discoveryFetch(rs.toString(), rs, 'MCP server', { method: 'HEAD' })
             const header = h.headers.get('www-authenticate') || ''
+            await h.body?.cancel()
             const m = /resource_metadata=(?:"([^"]+)"|([^,\s]+))/i.exec(header)
             if (m) {
                 const metaUrl = new URL(m[1] || m[2], rs)
@@ -516,6 +547,7 @@ export class OAuthClient {
                     headers: { 'MCP-Protocol-Version': '2025-03-26' },
                 })
                 if (!resp.ok) {
+                    await resp.body?.cancel()
                     continue
                 }
                 prm = await resp.json()
@@ -832,7 +864,7 @@ export class OAuthClient {
         }
         if (!r.ok) {
             const txt = await r.text().catch(() => '')
-            throw new Error(`HTTP ${r.status}@${url} — ${txt}`)
+            throw new Error(`HTTP ${r.status}@${url} — ${txt?.slice(0, 300)}`)
         }
         return (await r.json()) as T
     }
@@ -1167,10 +1199,9 @@ export class OAuthClient {
             if (!location) {
                 return response
             }
-            // Release the connection of the redirect response: a body with cancel(), or a Node stream
+            // Release the connection of the redirect response
             try {
-                const body: any = response.body
-                await (typeof body?.cancel === 'function' ? body.cancel() : body?.destroy?.())
+                await response.body?.cancel()
             } catch {
                 // The body is not needed
             }
@@ -1280,13 +1311,41 @@ export class OAuthClient {
         })
     }
 
-    /** The body of a response as UTF-8 text */
+    /**
+     * The body of a response as UTF-8 text, decoded by its content encoding. Fails, and closes the response, when the
+     * body cannot be decoded or the decoded body is larger than MAX_BODY_BYTES.
+     */
     private static readBody(response: http.IncomingMessage): Promise<string> {
         return new Promise((resolve, reject) => {
-            const chunks: Buffer[] = []
-            response.on('data', (chunk: Buffer) => chunks.push(chunk))
-            response.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+            const fail = (error: Error) => {
+                response.destroy()
+                reject(error)
+            }
             response.on('error', reject)
+            let decoding: ReturnType<typeof decodedBody>
+            try {
+                decoding = decodedBody(response)
+            } catch (e) {
+                fail(e as Error)
+                return
+            }
+            const { body, decoded } = decoding
+            const chunks: Buffer[] = []
+            let size = 0
+            body.on('data', (chunk: Buffer) => {
+                size += chunk.length
+                if (size > MAX_BODY_BYTES) {
+                    body.destroy()
+                    fail(new Error('OAuth: the response body is larger than 1 MiB'))
+                } else {
+                    chunks.push(chunk)
+                }
+            })
+            body.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+            if (decoded) {
+                body.on('error', () => fail(new Error(`OAuth: the ${decoded} response body could not be decoded`)))
+            }
+            // A response that closes before its body is complete without an error, for example after body.cancel()
             response.on('close', () => {
                 if (!response.complete) {
                     reject(new Error('OAuth: the response ended before its body was complete'))
