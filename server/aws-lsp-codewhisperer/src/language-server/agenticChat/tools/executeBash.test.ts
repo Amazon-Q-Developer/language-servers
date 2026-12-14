@@ -2094,7 +2094,14 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
     })
 
     describe('linksToRemoteWindowsPath', () => {
-        for (const target of [remoteTarget, '//host.invalid/share/x', '\\\\?\\UNC\\host.invalid\\share\\x']) {
+        for (const target of [
+            remoteTarget,
+            '//host.invalid/share/x',
+            '\\\\?\\UNC\\host.invalid\\share\\x',
+            '\\??\\GLOBALROOT\\Device\\Mup\\host.invalid\\share\\x',
+            '\\\\host.invalid',
+            '//host.invalid',
+        ]) {
             it(`returns true for a link to ${JSON.stringify(target)} without opening the target`, async () => {
                 fs.symlinkSync(target, path.join(ws, 'target-link'))
                 const hostPaths = spyOnHostPaths()
@@ -2132,6 +2139,12 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
                 await linksToRemoteWindowsPath(path.join(ws, 'root-link', 'proj', 'notes.txt'), folders),
                 false
             )
+        })
+
+        it('returns false for a link to a \\??\\ path in a workspace folder with the \\\\?\\ prefix', async () => {
+            fs.symlinkSync('\\??\\GLOBALROOT\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'ntlink'))
+            const folders = [ws, '\\\\?\\GLOBALROOT\\Device\\Mup\\host.invalid\\share']
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'ntlink'), folders), false)
         })
 
         it('returns true for a path outside the workspace folder below the share root that a link points to', async () => {
@@ -2208,6 +2221,15 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
         it('requires acceptance for an argument below a chain of two links to a UNC path', async () => {
             const hostPaths = spyOnHostPaths()
             const result = await requiresAcceptance(windowsExecuteBash, 'type first/notes.txt', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for an argument below a link to a \\??\\ path, without opening the target', async () => {
+            fs.symlinkSync('\\??\\GLOBALROOT\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'ntlink'))
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type ntlink/x', ws)
             assert.equal(result.requiresAcceptance, true)
             assert.equal(result.warning, outOfWorkspaceWarningmessage)
             assert.deepStrictEqual(hostPaths(), [])
