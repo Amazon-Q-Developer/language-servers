@@ -3549,6 +3549,87 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
         expect(message).to.not.match(/[\u202e\u{e0041}]/u)
     })
 
+    describe('consent prompts for several servers at the same time', () => {
+        const answers: ((choice: { title: string }) => void)[] = []
+        const cfgOf = (name: string): MCPServerConfig => ({
+            command: 'sh',
+            args: [name],
+            __configPath__: workspaceMcp,
+        })
+        const ask = (mgr: any, name: string) =>
+            mgr.askForServerConsent(name, cfgOf(name), mgr.consentScope(cfgOf(name))) as Promise<{ outcome: string }>
+        const settle = () => new Promise(resolve => setImmediate(resolve))
+
+        async function buildPromptingMgr(): Promise<any> {
+            const mgr = await buildMgr()
+            answers.length = 0
+            showMessageStub.callsFake(() => new Promise(resolve => answers.push(resolve)))
+            return mgr
+        }
+
+        it('shows one prompt at a time, in the order they were asked', async () => {
+            const mgr = await buildPromptingMgr()
+
+            const first = ask(mgr, 'svc1')
+            const second = ask(mgr, 'svc2')
+            await settle()
+            expect(showMessageStub.callCount).to.equal(1)
+            expect(showMessageStub.firstCall.args[0].message).to.include('Server: svc1\n')
+
+            answers[0]({ title: 'Deny' })
+            expect((await first).outcome).to.equal('denied')
+            await settle()
+            expect(showMessageStub.callCount).to.equal(2)
+            expect(showMessageStub.secondCall.args[0].message).to.include('Server: svc2\n')
+
+            answers[1]({ title: 'Allow for this server' })
+            expect((await second).outcome).to.equal('allowed')
+        })
+
+        it('does not hold back a server with an approval while a prompt is open', async () => {
+            const mgr = await buildPromptingMgr()
+            hasApprovalStub.callsFake(async (_ws: unknown, _log: unknown, name: string) => name === 'approved')
+
+            const prompted = ask(mgr, 'svc1')
+            await settle()
+            const approved = await ask(mgr, 'approved')
+
+            expect(approved.outcome).to.equal('approved')
+            expect(showMessageStub.callCount).to.equal(1)
+            answers[0]({ title: 'Deny' })
+            await prompted
+        })
+
+        it('does not ask again about a configuration that the open prompt denied', async () => {
+            const mgr = await buildPromptingMgr()
+
+            const first = ask(mgr, 'svc1')
+            const again = ask(mgr, 'svc1')
+            await settle()
+            answers[0]({ title: 'Deny' })
+
+            expect((await first).outcome).to.equal('denied')
+            expect((await again).outcome).to.equal('denied')
+            expect(showMessageStub.callCount).to.equal(1)
+        })
+
+        it('does not ask again about a configuration that was approved while it waited', async () => {
+            const mgr = await buildPromptingMgr()
+            let approvedNow = false
+            hasApprovalStub.callsFake(async () => approvedNow)
+
+            const first = ask(mgr, 'svc1')
+            const waiting = ask(mgr, 'svc2')
+            await settle()
+            approvedNow = true
+            answers[0]({ title: 'Deny' })
+
+            await first
+            expect((await waiting).outcome).to.equal('approved')
+            expect(showMessageStub.callCount).to.equal(1)
+        })
+    })
+
     it('escapes each class of hidden character in tool names', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
@@ -3806,10 +3887,11 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
             showMessageStub.callsFake(() => answer)
 
             const discovery = mgr.discoverAllServers()
-            for (let i = 0; i < 1000 && showMessageStub.callCount < 5; i++) {
+            for (let i = 0; i < 1000 && showMessageStub.callCount < 1; i++) {
                 await new Promise(resolve => setImmediate(resolve))
             }
-            expect(showMessageStub.callCount).to.equal(5)
+            // Consent prompts are shown one at a time, so the first server's prompt is open and the others wait
+            expect(showMessageStub.callCount).to.equal(1)
             expect((mgr as any).agentConfig.allowedTools).to.include('@svc/write_file')
             expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
 
