@@ -107,6 +107,7 @@ export const lineCount: number = 1024
 export const destructiveCommandWarningMessage = 'WARNING: Potentially destructive command detected:\n\n'
 export const mutateCommandWarningMessage = 'Mutation command:\n\n'
 export const outOfWorkspaceWarningmessage = 'Execution out of workspace scope:\n\n'
+export const downloadAndPipeWarningMessage = 'WARNING: Downloading and piping to shell execution is dangerous:\n\n'
 export const credentialFileWarningMessage =
     'WARNING: Command involves credential files that require secure permissions:\n\n'
 export const binaryFileWarningMessage = 'WARNING: Command involves binary files that require secure permissions:\n\n'
@@ -443,14 +444,11 @@ export class ExecuteBash {
                 getWorkspaceFolderPaths(this.workspace)
             )
             // The two cwd returns below run before the loop over the commands, so they give the highest
-            // category of all the commands and, for a destructive or mutate command, its warning.
-            const commandCategory = ExecuteBash.highestCategory(allCommands)
-            const commandWarning =
-                commandCategory === CommandCategory.Destructive
-                    ? destructiveCommandWarningMessage
-                    : commandCategory === CommandCategory.Mutate
-                      ? mutateCommandWarningMessage
-                      : undefined
+            // category of all the commands and the warning of the first command with that category.
+            const { category: commandCategory, warning: commandWarning } = ExecuteBash.highestCategory(
+                allCommands,
+                params.command
+            )
             // On Windows, do not check a UNC or device cwd outside the workspace on disk (see
             // isRemoteWindowsPath), or a cwd with a link to one: the checks below would make Windows
             // connect to its host.
@@ -512,10 +510,10 @@ export class ExecuteBash {
                 const category = commandCategories.get(command)
 
                 // Special case: curl/wget with pipes should be treated as destructive (curl | bash pattern)
-                if ((command === 'curl' || command === 'wget') && params.command.includes('|')) {
+                if (ExecuteBash.isDownloadAndPipe(cmdArgs, params.command)) {
                     return {
                         requiresAcceptance: true,
-                        warning: 'WARNING: Downloading and piping to shell execution is dangerous:\n\n',
+                        warning: downloadAndPipeWarningMessage,
                         commandCategory: CommandCategory.Destructive,
                     }
                 }
@@ -586,12 +584,35 @@ export class ExecuteBash {
         }
     }
 
-    /** The highest category of the commands; a command that is not in commandCategories counts as ReadOnly */
-    private static highestCategory(commands: string[][]): CommandCategory {
-        return commands.reduce(
-            (highest, cmdArgs) => Math.max(highest, commandCategories.get(cmdArgs[0]) ?? CommandCategory.ReadOnly),
-            CommandCategory.ReadOnly
-        )
+    /** True for a curl or wget command when the raw command contains `|` */
+    private static isDownloadAndPipe(cmdArgs: string[], rawCommand: string): boolean {
+        return (cmdArgs[0] === 'curl' || cmdArgs[0] === 'wget') && rawCommand.includes('|')
+    }
+
+    /**
+     * The highest category of the commands and the warning of the first command with it (none for ReadOnly).
+     * A command that isDownloadAndPipe accepts is Destructive; one not in commandCategories is ReadOnly.
+     */
+    private static highestCategory(
+        commands: string[][],
+        rawCommand: string
+    ): { category: CommandCategory; warning?: string } {
+        let highest: { category: CommandCategory; warning?: string } = { category: CommandCategory.ReadOnly }
+        for (const cmdArgs of commands) {
+            const downloadAndPipe = ExecuteBash.isDownloadAndPipe(cmdArgs, rawCommand)
+            const category = downloadAndPipe
+                ? CommandCategory.Destructive
+                : (commandCategories.get(cmdArgs[0]) ?? CommandCategory.ReadOnly)
+            if (category > highest.category) {
+                const warning = downloadAndPipe
+                    ? downloadAndPipeWarningMessage
+                    : category === CommandCategory.Destructive
+                      ? destructiveCommandWarningMessage
+                      : mutateCommandWarningMessage
+                highest = { category, warning }
+            }
+        }
+        return highest
     }
 
     /**
