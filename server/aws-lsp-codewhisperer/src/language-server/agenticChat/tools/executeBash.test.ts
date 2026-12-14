@@ -1864,8 +1864,9 @@ describe('isRemoteWindowsPath (UNC and device paths that are not checked on disk
 
 describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
     // These forms change the approval decision only on Windows, where cmd.exe runs the raw command.
-    // IS_WINDOWS_PLATFORM is fixed at module load, so this suite runs on a Windows host only; the
-    // detection functions are covered on every platform by the suites above. Each case calls
+    // IS_WINDOWS_PLATFORM is read when executeBash loads, and this suite uses the module as loaded, so
+    // it is skipped on other hosts. The detection functions are covered on every platform by the
+    // suites above, and the link checks by the suite below. Each case calls
     // requiresAcceptance only, and no command runs. The workspace is a real temporary folder and the
     // cwd is the workspace, so the control cases run without approval: a prompt in another case
     // comes from its path, not from a workspace or cwd that the check cannot find.
@@ -1886,14 +1887,20 @@ describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
     // Spies on the file system calls of the check. The returned function lists the paths that start
     // with two slashes or backslashes, which a file system call would open on another host. It fails
     // when the spies saw no call at all, so the test cannot pass with spies that the check does not use.
+    // A method that a test already stubbed is used as its own spy.
     const spyOnRemotePaths = (): (() => string[]) => {
+        const spyOn = <T extends object>(target: T, method: keyof T & string): sinon.SinonSpy =>
+            'getCalls' in (target[method] as object)
+                ? (target[method] as unknown as sinon.SinonSpy)
+                : sinon.spy(target, method as any)
         const spies = [
-            sinon.spy(fs.promises, 'lstat'),
-            sinon.spy(fs.promises, 'readlink'),
-            sinon.spy(fs.promises, 'realpath'),
-            sinon.spy(fs, 'existsSync'),
-            sinon.spy(fs, 'statSync'),
-            sinon.spy(fs, 'lstatSync'),
+            spyOn(fs.promises, 'lstat'),
+            spyOn(fs.promises, 'stat'),
+            spyOn(fs.promises, 'readlink'),
+            spyOn(fs.promises, 'realpath'),
+            spyOn(fs, 'existsSync'),
+            spyOn(fs, 'statSync'),
+            spyOn(fs, 'lstatSync'),
         ]
         return () => {
             const calledPaths = spies.flatMap(spy => spy.getCalls().map(call => String(call.args[0])))
@@ -2040,6 +2047,31 @@ describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
             assert.equal(result.approvalPaths, undefined, cwd)
         }
         assert.deepEqual(remotePaths(), [])
+    })
+
+    it('reports a junction whose target reads as a UNC path, without opening the target', async () => {
+        const junction = path.join(ws, 'junction')
+        fs.symlinkSync(outside, junction, 'junction')
+        const readlink = fs.promises.readlink
+        sinon
+            .stub(fs.promises, 'readlink')
+            .callsFake(((target: fs.PathLike, ...rest: any[]) =>
+                String(target) === junction
+                    ? Promise.resolve('\\\\host.invalid\\share')
+                    : (readlink as any)(target, ...rest)) as any)
+        const remotePaths = spyOnRemotePaths()
+        assert.equal(await linksToRemoteWindowsPath(path.join(junction, 'data.txt'), [ws]), true)
+        assert.deepEqual(remotePaths(), [])
+    })
+
+    it('does not report a chain of junctions to a local folder', async () => {
+        fs.writeFileSync(path.join(outside, 'data.txt'), 'synthetic fixture only')
+        fs.symlinkSync(outside, path.join(ws, 'second'), 'junction')
+        fs.symlinkSync(path.join(ws, 'second'), path.join(ws, 'first'), 'junction')
+        const readlinkSpy = sinon.spy(fs.promises, 'readlink')
+        assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'first', 'data.txt'), [ws]), false)
+        // lstat reports each junction as a link, so the walk reads both
+        assert.equal(readlinkSpy.callCount, 2)
     })
 })
 
@@ -2233,6 +2265,85 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             assert.equal(result.requiresAcceptance, true)
             assert.equal(result.warning, outOfWorkspaceWarningmessage)
             assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for a cwd below a chain of two links to a UNC path, without opening the target', async () => {
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'dir', path.join(ws, 'first', 'sub'))
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.equal(result.approvalPaths, undefined)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for a word after a comma that is a link to a UNC path', async () => {
+            // cmd.exe reads `notes.txt` and `share-link` as two words
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type notes.txt,share-link', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance when the walk throws ELOOP for links that point to each other', async () => {
+            fs.symlinkSync('loop-b', path.join(ws, 'loop-a'))
+            fs.symlinkSync('loop-a', path.join(ws, 'loop-b'))
+            const cases: Array<[string, string]> = [
+                ['type loop-a', ws],
+                ['dir', path.join(ws, 'loop-a')],
+            ]
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+            }
+        })
+
+        it('requires acceptance when the walk throws ELOOP for a chain of 41 links in the workspace', async () => {
+            fs.mkdirSync(path.join(ws, 'app'))
+            for (let index = 0; index <= 40; index++) {
+                fs.symlinkSync(index < 40 ? `file-${index + 1}` : 'notes.txt', path.join(ws, `file-${index}`))
+                fs.symlinkSync(index < 40 ? `dir-${index + 1}` : 'app', path.join(ws, `dir-${index}`))
+            }
+            const cases: Array<[string, string]> = [
+                ['type file-0', ws],
+                ['dir', path.join(ws, 'dir-0')],
+            ]
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+            }
+            // Control: the module as loaded on this host does not run the walk
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(ExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, false, `${command} in ${cwd}`)
+            }
+        })
+
+        it('requires acceptance when lstat in the walk fails with EACCES', async () => {
+            // Only the walk calls lstat on a folder above the argument or the cwd
+            fs.mkdirSync(path.join(ws, 'app', 'sub'), { recursive: true })
+            fs.writeFileSync(path.join(ws, 'app', 'notes.txt'), 'synthetic fixture only')
+            const lstat = fs.promises.lstat
+            const deniedPath = path.join(ws, 'app')
+            sinon
+                .stub(fs.promises, 'lstat')
+                .callsFake(((target: fs.PathLike, ...rest: any[]) =>
+                    String(target) === deniedPath
+                        ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
+                        : (lstat as any)(target, ...rest)) as any)
+            const cases: Array<[string, string]> = [
+                ['type app/notes.txt', ws],
+                ['dir', path.join(ws, 'app', 'sub')],
+            ]
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+            }
+            // Control: the module as loaded on this host does not run the walk
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(ExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, false, `${command} in ${cwd}`)
+            }
         })
 
         it('does not require acceptance for a link to a file in the workspace (control)', async () => {
