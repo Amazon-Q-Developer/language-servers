@@ -421,25 +421,25 @@ describe('CodeWhispererService', function () {
             }
 
             it('logs the length of the first suggestion, not its text', async function () {
-                const suggestion = 'const token = "lsfix-suggestion-secret"'
+                const suggestion = 'const token = "suggestion-marker-value"'
                 const { result, logged } = await generateAndReadLog({
                     completions: [{ content: suggestion, references: [] }],
                 })
 
                 assert.strictEqual(result.suggestions[0].content, suggestion)
                 assert.ok(logged.includes(`"firstSuggestionLength": ${suggestion.length} characters`), logged)
-                assert.ok(!logged.includes('lsfix-suggestion-secret'), logged)
+                assert.ok(!logged.includes('suggestion-marker-value'), logged)
             })
 
             it('logs the length of the first edit suggestion, not its text', async function () {
-                const suggestion = 'const token = "lsfix-edit-secret"'
+                const suggestion = 'const token = "edit-marker-value"'
                 const { result, logged } = await generateAndReadLog({
                     predictions: [{ edit: { content: suggestion, references: [] } }],
                 })
 
                 assert.strictEqual(result.suggestions[0].content, suggestion)
                 assert.ok(logged.includes(`"firstSuggestionLength": ${suggestion.length} characters`), logged)
-                assert.ok(!logged.includes('lsfix-edit-secret'), logged)
+                assert.ok(!logged.includes('edit-marker-value'), logged)
             })
 
             it('logs that there is no suggestion when the response has none', async function () {

@@ -46,7 +46,7 @@ describe('ArtifactManager', () => {
             )
         })
 
-        it('processes a new directory with a workspace folder whose URI has an uppercase drive letter', async () => {
+        it('processes a new directory under a workspace folder whose URI has a drive letter, relative to that folder', async () => {
             const driveFolder: WorkspaceFolder = { uri: 'file:///C:/work/proj', name: 'proj' }
 
             await artifactManager.addNewDirectories([URI.parse('file:///C:/work/proj/lib')], driveFolder)
