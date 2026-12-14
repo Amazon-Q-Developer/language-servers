@@ -97,7 +97,7 @@ export class ArtifactManager {
     /**
      * Processes the files of each directory in `newDirectories` as part of `workspaceFolder`, the workspace folder that
      * the file event handler found for them. Each directory's result replaces the previous one, so the result is that
-     * of the last directory. Every caller passes one directory.
+     * of the last directory that was processed without an error. Every caller passes one directory.
      */
     async addNewDirectories(newDirectories: URI[], workspaceFolder: WorkspaceFolder): Promise<FileMetadata[]> {
         let zipFileMetadata: FileMetadata[] = []

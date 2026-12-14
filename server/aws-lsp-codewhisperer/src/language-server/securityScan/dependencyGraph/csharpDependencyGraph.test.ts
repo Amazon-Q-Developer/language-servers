@@ -420,8 +420,8 @@ namespace Amazon.Toolkit.Demo {
             assert.deepStrictEqual(csharpDependencyGraph.readImports(content), ['Foo.Bar'])
         })
 
-        // Each case must finish within the limit. Each line takes well under a millisecond, so the limit only has to
-        // catch a regression, not measure speed.
+        // Each line takes well under a millisecond. The 500 ms limit fails a slowdown that still finishes; a match with
+        // exponential cost blocks the event loop, so the run hangs instead of failing at the limit.
         const largeInputs: { name: string; content: string }[] = [
             { name: 'a long name', content: `using ${'A'.repeat(40)}` },
             { name: 'a long aliased name', content: `using Alias = ${'A'.repeat(40)}` },

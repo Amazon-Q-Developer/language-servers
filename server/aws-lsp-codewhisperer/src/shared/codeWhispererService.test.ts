@@ -476,7 +476,7 @@ describe('CodeWhispererService', function () {
                     .join('\n')
             }
 
-            it('logs status, token presence, request ID and HTTP status but no values when the URL is missing', async function () {
+            it('logs status, token presence, request ID and HTTP status but not the token, header value or client token when the URL is missing', async function () {
                 stubResponse({ status: 'ACTIVE', token: 'sub-token-value' })
 
                 const r = await service.createSubscriptionToken({ clientToken: 'sub-client-token' } as any)

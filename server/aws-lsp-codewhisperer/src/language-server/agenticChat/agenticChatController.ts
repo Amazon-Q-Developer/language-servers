@@ -5342,7 +5342,8 @@ export class AgenticChatController implements ChatHandlers {
     ): Promise<Result<ChatResultWithMetadata, string>> {
         const requestId = response.$metadata.requestId!
         const chatEventParser = new ChatEventParser(requestId, metric, this.#features.logging)
-        // The model reads the selection without invisible characters. Lines that it returns unchanged keep them.
+        // The model reads the selection without invisible characters.
+        // createLineRestorer says which lines get them back.
         const restorer = selectedLines ? createLineRestorer(selectedLines) : undefined
         const restoreLines = (result: Result<ChatResultWithMetadata, string>, partial: boolean) => {
             const chatResult = result.success ? result.data.chatResult : undefined

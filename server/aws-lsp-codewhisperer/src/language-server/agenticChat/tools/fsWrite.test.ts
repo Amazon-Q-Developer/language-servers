@@ -254,7 +254,7 @@ describe('FsWrite Tool', function () {
                 assert.strictEqual(await fs.readFile(filePath, 'utf-8'), modelView)
             })
 
-            it('fails and writes nothing for any other read error', async function () {
+            it('fails and writes nothing for an EACCES read error', async function () {
                 const { error, writeFile } = await createOnWin32(
                     sinon.stub().rejects(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }))
                 )
