@@ -212,6 +212,85 @@ describe('FsWrite Tool', function () {
             }
         })
 
+        describe('when a target without a checked identity exists at the check and a later call fails', function () {
+            const enoent = () => Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' })
+
+            async function createOnWin32(
+                readFile: sinon.SinonStub,
+                writeFile: sinon.SinonSpy = sinon.spy(features.workspace.fs.writeFile)
+            ) {
+                const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+                Object.defineProperty(process, 'platform', { value: 'win32' })
+                const filePath = path.join(tempFolder.path, 'gone.txt')
+                const fsWrite = new FsWrite({
+                    ...features,
+                    workspace: {
+                        ...features.workspace,
+                        fs: { ...features.workspace.fs, exists: sinon.stub().resolves(true), readFile, writeFile },
+                    },
+                } as unknown as TestFeatures)
+                let error: NodeJS.ErrnoException | undefined
+                try {
+                    await fsWrite.invoke(
+                        { command: 'create', fileText: modelView, path: filePath },
+                        { path: filePath, state: 'unverified' }
+                    )
+                } catch (e) {
+                    error = e as NodeJS.ErrnoException
+                } finally {
+                    Object.defineProperty(process, 'platform', platform)
+                }
+                return { error, writeFile, filePath }
+            }
+
+            it('creates the file as given when it is gone', async function () {
+                const { error, writeFile, filePath } = await createOnWin32(sinon.stub().rejects(enoent()))
+
+                assert.strictEqual(error, undefined)
+                sinon.assert.calledOnceWithExactly(writeFile, filePath, modelView)
+                assert.strictEqual(await fs.readFile(filePath, 'utf-8'), modelView)
+            })
+
+            it('fails and writes nothing for any other read error', async function () {
+                const { error, writeFile } = await createOnWin32(
+                    sinon.stub().rejects(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }))
+                )
+
+                assert.strictEqual(error?.code, 'EACCES')
+                sinon.assert.notCalled(writeFile)
+            })
+
+            it('fails without a second write when the write itself finds no file', async function () {
+                const { error, writeFile } = await createOnWin32(
+                    sinon.stub().resolves('who = "a"\n'),
+                    sinon.stub().rejects(enoent())
+                )
+
+                assert.strictEqual(error?.code, 'ENOENT')
+                sinon.assert.calledOnce(writeFile)
+            })
+        })
+
+        it('fails without a second write when a checked existing file is gone at the write', async function () {
+            // Windows targets have no checked identity
+            if (process.platform === 'win32') {
+                return this.skip()
+            }
+            const filePath = await tempFolder.write('gone.txt', existing)
+            const target = await resolveCanonicalPath(filePath)
+            const update = sinon.stub().rejects(Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' }))
+            const checkedFiles = { ...features.workspace.fs.checkedFiles!, update }
+            const fsWrite = new FsWrite({
+                ...features,
+                workspace: { ...features.workspace, fs: { ...features.workspace.fs, checkedFiles } },
+            } as unknown as TestFeatures)
+
+            await assert.rejects(fsWrite.invoke({ command: 'create', fileText: modelView, path: filePath }, target), {
+                code: 'ENOENT',
+            })
+            sinon.assert.calledOnce(update)
+        })
+
         it('writes a new file as given', async function () {
             const filePath = path.join(tempFolder.path, 'new.txt')
 

@@ -139,13 +139,25 @@ export class FsWrite {
                 ? await this.workspace.fs.exists(targetPath.path)
                 : targetPath.state === 'existing'
         // The model reads the file without invisible characters. Lines that it writes unchanged keep them.
-        const outcome = await updateCheckedFile(
-            this.workspace,
-            targetPath,
-            existing => (fileExists ? restoreSanitizedLines(content, existing) : content),
-            { create: true, readExisting: fileExists },
-            this.logging
-        )
+        let readDone = false
+        const write = (readExisting: boolean) =>
+            updateCheckedFile(
+                this.workspace,
+                targetPath,
+                existing => {
+                    readDone = true
+                    return readExisting ? restoreSanitizedLines(content, existing) : content
+                },
+                { create: true, readExisting },
+                this.logging
+            )
+        const outcome = await write(fileExists).catch(error => {
+            // An unverified target that is gone when it is read is written as a new file
+            if (targetPath.state !== 'unverified' || readDone || (error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+                throw error
+            }
+            return write(false)
+        })
 
         // Add created file to @Files list
         void LocalProjectContextController.getInstance().then(controller => {
