@@ -75,14 +75,29 @@ export class McpEventHandler {
     #debounceTimer: NodeJS.Timeout | null = null
     #lastProgrammaticState: boolean = false
     /**
-     * A rename on the edit form, which renames the server in memory at once: the name before it and the name after
-     * it. Only the save of that edit uses it, as the name of the server to remove, and the edit form of another
-     * server forgets it.
+     * A rename on the edit form that is not saved yet: the name that the server is stored under, and the name on the
+     * form. Nothing is renamed until Save. The edit form of another server forgets it.
      */
     #renameInEdit: { from: string; to: string } | undefined
     #converter: McpServerConfigConverter = new McpServerConfigConverter()
     /** The registry server configuration that the install preview showed. Install installs only this configuration. */
     #previewedRegistryInstall: { serverName: string; version: string; fingerprint: string } | undefined
+
+    /** The name that the server on the edit form named `formName` is stored under */
+    #storedServerName(formName: string): string {
+        return this.#renameInEdit?.to === formName ? this.#renameInEdit.from : formName
+    }
+
+    /**
+     * Whether `name` names a stored server other than the one on the edit form, as written or after sanitizing,
+     * because servers are stored under their sanitized names
+     */
+    #isOtherServerName(name: string, servers: Map<string, MCPServerConfig>, editedServerName?: string): boolean {
+        const edited =
+            editedServerName === undefined ? [] : [editedServerName, this.#storedServerName(editedServerName)]
+        const collides = (candidate: string) => !edited.includes(candidate) && servers.has(candidate)
+        return collides(name) || collides(sanitizeName(name))
+    }
 
     #releaseProgrammaticAfterDebounce(padMs = 500) {
         setTimeout(() => {
@@ -533,7 +548,8 @@ export class McpEventHandler {
 
         if (existingValues.name) {
             const serverName = existingValues.name
-            const sanitizedServerName = sanitizeName(serverName)
+            const sanitizedServerName =
+                this.#renameInEdit?.to === serverName ? this.#renameInEdit.from : sanitizeName(serverName)
             let serverConfig
             try {
                 serverConfig = McpManager.instance.getAllServerConfigs().get(sanitizedServerName)
@@ -749,22 +765,30 @@ export class McpEventHandler {
             errors.push('Server name cannot be empty')
         } else {
             if (checkExistingServerName) {
-                let existingServers, serverState
+                let existingServers: Map<string, MCPServerConfig>
                 try {
                     existingServers = McpManager.instance.getAllServerConfigs()
-                    serverState = McpManager.instance.getServerState(values.name)
                 } catch (error) {
                     this.#features.logging.debug(`McpManager not initialized for validation: ${error}`)
                     existingServers = new Map()
-                    serverState = undefined
                 }
 
-                if (
-                    existingServers.has(values.name) &&
-                    values.name !== originalServerName &&
-                    serverState?.status === McpServerStatus.ENABLED
-                ) {
-                    errors.push(`Server name "${values.name}" already exists`)
+                if (originalServerName !== undefined) {
+                    // A rename must not replace another server, in any state, as on a transport change
+                    if (this.#isOtherServerName(values.name, existingServers, originalServerName)) {
+                        errors.push(`Server name "${values.name}" already exists`)
+                    }
+                } else {
+                    // A new server may take the name of a server that is not enabled, such as one that failed to
+                    // start when it was added and that the user saves again
+                    const taken = [values.name, sanitizeName(values.name)].some(
+                        name =>
+                            existingServers.has(name) &&
+                            McpManager.instance.getServerState(name)?.status === McpServerStatus.ENABLED
+                    )
+                    if (taken) {
+                        errors.push(`Server name "${values.name}" already exists`)
+                    }
                 }
             }
         }
@@ -855,7 +879,10 @@ export class McpEventHandler {
         const originalServerName = this.#currentEditingServerName
         let isEditMode = false
         try {
-            isEditMode = !!(originalServerName && McpManager.instance.getAllServerConfigs().has(originalServerName))
+            isEditMode = !!(
+                originalServerName &&
+                McpManager.instance.getAllServerConfigs().has(this.#storedServerName(originalServerName))
+            )
         } catch (error) {
             this.#features.logging.debug(`McpManager not initialized for isEditMode check: ${error}`)
         }
@@ -966,8 +993,7 @@ export class McpEventHandler {
         try {
             if (isEditMode && originalServerName) {
                 // Only a rename on this edit form names another server to remove
-                const serverToRemove =
-                    this.#renameInEdit?.to === originalServerName ? this.#renameInEdit.from : originalServerName
+                const serverToRemove = this.#storedServerName(originalServerName)
                 let serverConfig
                 try {
                     serverConfig = McpManager.instance.getAllServerConfigs().get(serverToRemove)
@@ -1308,7 +1334,7 @@ export class McpEventHandler {
 
         let config
         try {
-            config = McpManager.instance.getAllServerConfigs().get(serverName)
+            config = McpManager.instance.getAllServerConfigs().get(this.#storedServerName(serverName))
         } catch (error) {
             this.#features.logging.error(`McpManager not initialized for getAllServerConfigs: ${error}`)
             return {
@@ -1623,12 +1649,10 @@ export class McpEventHandler {
             fieldsToDelete.forEach(field => delete optionsValues[field])
         }
 
-        // Handle server name change in edit mode
+        // Handle server name change in edit mode. Save renames the server; until then only the form has the name.
         if (editingServerName && title && editingServerName !== title) {
             const servers = McpManager.instance.getAllServerConfigs()
-            // Servers are stored under their sanitized names, so a name can collide in either spelling
-            const collides = (name: string) => name !== editingServerName && servers.has(name)
-            if (collides(title) || collides(sanitizeName(title))) {
+            if (this.#isOtherServerName(title, servers, editingServerName)) {
                 // The rename would replace that server: stay on the edit form of this server and say why
                 params.id = 'edit-mcp'
                 return this.#handleEditMcpServer(
@@ -1636,15 +1660,8 @@ export class McpEventHandler {
                     `Server name "${title}" already exists`
                 )
             }
-            const existingConfig = servers.get(editingServerName)
-
-            if (existingConfig) {
-                const updatedServers = new Map(servers)
-                updatedServers.delete(editingServerName)
-                updatedServers.set(title, existingConfig)
-                await McpManager.instance.updateServerMap(updatedServers)
-            }
-            this.#renameInEdit = { from: editingServerName, to: title }
+            const storedName = this.#storedServerName(editingServerName)
+            this.#renameInEdit = title === storedName ? undefined : { from: storedName, to: title }
         }
 
         params.id = editingServerName ? 'edit-mcp' : 'add-new-mcp'
