@@ -290,10 +290,18 @@ export async function linksToRemoteWindowsPath(inputPath: string, workspaceFolde
         if (++linksRead > maxLinksToRead) {
             throw Object.assign(new Error(`Too many levels of symbolic links: ${inputPath}`), { code: 'ELOOP' })
         }
-        const linkTarget = await fsPromises.readlink(next)
+        const rawTarget = await fsPromises.readlink(next)
+        // On Windows, readlink rewrites only `\??\X:` and `\??\UNC\` targets. Read another `\??\`
+        // target as the same path with the `\\?\` prefix.
+        const linkTarget = rawTarget.startsWith('\\??\\') ? `\\\\?\\${rawTarget.slice(4)}` : rawTarget
         // Test the target with the rest of the path, so that a link to a share root above a workspace
         // folder is not reported for a path in that folder
-        if (isRemoteWindowsPath(win32.resolve(current, linkTarget, ...remaining), workspaceFolders)) {
+        const fullPath = win32.resolve(current, linkTarget, ...remaining)
+        if (isRemoteWindowsPath(fullPath, workspaceFolders)) {
+            return true
+        }
+        // A target with two leading separators that resolves to a local path, such as `\\host`
+        if (/^[\\/]{2}/.test(linkTarget) && !/^[\\/]{2}/.test(fullPath)) {
             return true
         }
         const target = pathParts(resolve(current, linkTarget))
