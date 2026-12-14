@@ -126,6 +126,15 @@ const PACKAGE_INDEX_ENV_VARS = new Set(
     ].map(name => name.toLowerCase())
 )
 
+/**
+ * The package index variables that the tools read as a list of URLs, with the separator of the list: pip splits
+ * PIP_EXTRA_INDEX_URL at whitespace, uv splits UV_EXTRA_INDEX_URL at spaces. The others hold one URL.
+ */
+const PACKAGE_INDEX_LIST_SEPARATORS = new Map<string, RegExp>([
+    ['pip_extra_index_url', /\s+/],
+    ['uv_extra_index_url', / +/],
+])
+
 // How long a background registry sync waits for an answer to a version-change prompt before it keeps the approved
 // configuration and moves on, so an unanswered prompt cannot stall the rest of the sync.
 const REGISTRY_SYNC_CONSENT_TIMEOUT_MS = 60000
@@ -182,11 +191,13 @@ interface ConsentPreview {
     hidesCredential: boolean
     /** It hides the authority of a URL that holds a backslash */
     hidesAuthority: boolean
+    /** It shows a package index URL that holds a tab or line break, or text that is not a URL */
+    isNotOneUrl?: boolean
 }
 
 /** Whether a preview hides text that the prompt cannot show, so that the prompt cannot offer to allow it */
 function isAmbiguous(preview: ConsentPreview): boolean {
-    return preview.hidesCredential || preview.hidesAuthority
+    return preview.hidesCredential || preview.hidesAuthority || !!preview.isNotOneUrl
 }
 
 /** Every URL in a text with its user name and password replaced by {@link CREDENTIALS_MARKER} */
@@ -207,9 +218,19 @@ function hideUrlCredentials(text: string): ConsentPreview {
 
 /** A URL with its user name and password replaced by a marker, or a placeholder when the text is not a URL */
 function urlWithoutCredentials(text: string): ConsentPreview {
+    const written = URL_AUTHORITY.exec(text)
+    // URL parsers drop a tab or line break from inside a URL, so the URL that runs is not the text that the prompt
+    // shows. Such a URL is shown without its authority.
+    if (/[\t\n\r]/.test(text)) {
+        return {
+            text: written ? `${written[1]}${CREDENTIALS_MARKER}${written[3]}` : '(not a URL)',
+            hidesCredential: false,
+            hidesAuthority: false,
+            isNotOneUrl: true,
+        }
+    }
     // The URL parser below ends the host at a '\', and pip (urllib.parse.urlsplit) does not, so the two can read
     // different hosts. Such a URL is shown without its authority and cannot be allowed.
-    const written = URL_AUTHORITY.exec(text)
     if (written && written[2].includes('\\')) {
         return { text: `${written[1]}${CREDENTIALS_MARKER}${written[3]}`, hidesCredential: false, hidesAuthority: true }
     }
@@ -217,7 +238,7 @@ function urlWithoutCredentials(text: string): ConsentPreview {
     try {
         url = new URL(text)
     } catch {
-        return { text: '(not a URL)', hidesCredential: false, hidesAuthority: false }
+        return { text: '(not a URL)', hidesCredential: false, hidesAuthority: false, isNotOneUrl: true }
     }
     // Both halves are read before either is cleared, and in their escaped form, so isPlainCredential sees the
     // percent escapes that the URL parser preserved
@@ -1227,21 +1248,22 @@ export class McpManager {
                 : `Environment variables: (none)\n`
         const headerLine =
             headerNames.length > 0 ? `Headers: ${formatConsentPreview(headerNames.join(', '), truncate)}\n` : ''
-        // The exception is a package index, whose URL is shown without a user name or password. A variable such as
-        // PIP_EXTRA_INDEX_URL can hold a whitespace-separated list of URLs, so strip the credentials from every URL
-        // in the value, not only the first.
+        // The exception is a package index, whose URL is shown without a user name or password. A variable that the
+        // tools read as a list (PACKAGE_INDEX_LIST_SEPARATORS) is split into its URLs; any other is one URL.
         const packageIndexes = Object.entries(env).filter(
             ([name, value]) => PACKAGE_INDEX_ENV_VARS.has(name.toLowerCase()) && !!value
         )
-        const indexValueWithoutCredentials = (value: string): ConsentPreview => {
-            const urls = value.split(/\s+/).filter(Boolean).map(urlWithoutCredentials)
+        const indexValueWithoutCredentials = (name: string, value: string): ConsentPreview => {
+            const separator = PACKAGE_INDEX_LIST_SEPARATORS.get(name.toLowerCase())
+            const urls = (separator ? value.split(separator).filter(Boolean) : [value]).map(urlWithoutCredentials)
             return {
                 text: urls.map(url => url.text).join(' '),
                 hidesCredential: urls.some(url => url.hidesCredential),
                 hidesAuthority: urls.some(url => url.hidesAuthority),
+                isNotOneUrl: urls.some(url => url.isNotOneUrl),
             }
         }
-        const packageIndexPreviews = packageIndexes.map(([, value]) => indexValueWithoutCredentials(value))
+        const packageIndexPreviews = packageIndexes.map(([name, value]) => indexValueWithoutCredentials(name, value))
         // The environment variables that the user added to a registry server (__additionalEnv__) win over the
         // registry's, so they are the source of a value that they set
         const userEnv = cfg.__additionalEnv__ ?? {}
@@ -1263,6 +1285,7 @@ export class McpManager {
         const isPreviewAmbiguous = previews.some(isAmbiguous)
         const hidesCredential = previews.some(preview => preview.hidesCredential)
         const hidesAuthority = previews.some(preview => preview.hidesAuthority)
+        const isNotOneUrl = previews.some(preview => preview.isNotOneUrl)
         const ambiguousLine = isPreviewAmbiguous
             ? `\n` +
               (hidesCredential
@@ -1273,6 +1296,11 @@ export class McpManager {
                   ? `A URL above has a backslash in its user name, password, host or port, which this prompt ` +
                     `cannot show exactly, so that part of the URL is shown as '${CREDENTIALS_MARKER}'. `
                   : '') +
+              (isNotOneUrl
+                  ? `A package index above holds a tab or line break inside a URL, or text that is not a URL, ` +
+                    `which this prompt cannot show exactly, so such a URL is shown without its user name, ` +
+                    `password, host and port. `
+                  : '') +
               `The command that runs would therefore differ from the command above, so this server cannot be ` +
               `allowed here.\n` +
               (cfg.__registryServer__ !== true
@@ -1282,6 +1310,10 @@ export class McpManager {
                     (hidesAuthority
                         ? `Remove the backslash from the user name, password, host or port of the URL in the ` +
                           `configuration file and save it again. `
+                        : '') +
+                    (isNotOneUrl
+                        ? `Set each package index in the configuration file to a URL with no tab or line break, ` +
+                          `or to a list of such URLs where the variable holds a list, and save it again. `
                         : '') +
                     `A package index set through an environment variable is checked the same way.\n`
                   : (isRegistryValueAmbiguous
