@@ -389,6 +389,7 @@ describe('addServer()', () => {
         loadStub = stubAgentConfig()
         initOneStub = stubInitOneServer()
         saveServerSpecificAgentConfigStub = sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+        sinon.stub(mcpUtils, 'checkAgentConfigWrite').callsFake(returnCheckedPath)
     })
 
     afterEach(async () => {
@@ -516,9 +517,15 @@ describe('addServer() of a legacy server', () => {
             const mgr = await McpManager.init([], linkedFeatures)
             ;(mgr as any).registryService = undefined
 
-            // addServer checks nothing itself, so the check in the mcp.json write refuses it
-            await mgr.addServer('newS', { command: 'c', __configPath__: mcpPath } as MCPServerConfig, mcpPath, true)
+            let error: unknown
+            try {
+                await mgr.addServer('newS', { command: 'c', __configPath__: mcpPath } as MCPServerConfig, mcpPath, true)
+            } catch (e) {
+                error = e
+            }
 
+            expect(error).to.be.instanceOf(mcpUtils.ConfigWriteRefusedError)
+            expect(mgr.getServerState('newS')).to.be.undefined
             expect(fs.readFileSync(target, 'utf-8')).to.equal(original)
             expect(mgr.getAllServerConfigs().has('newS')).to.be.false
             sinon.assert.notCalled(saveStub)
@@ -1047,6 +1054,7 @@ describe('updateServer()', () => {
     beforeEach(() => {
         initOneStub = stubInitOneServer()
         saveServerSpecificAgentConfigStub = sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+        sinon.stub(mcpUtils, 'checkAgentConfigWrite').callsFake(returnCheckedPath)
     })
 
     afterEach(async () => {
@@ -1137,6 +1145,223 @@ describe('updateServer()', () => {
         expect(saveServerSpecificAgentConfigStub.calledOnce).to.be.true
         expect(initOneStub.called).to.be.true
         expect(initOneStub.firstCall.args[0]).to.equal('srv')
+    })
+})
+
+describe('server changes with a config write that is refused or fails', () => {
+    const reason = 'The agent config "a.json" was not saved because it is outside the workspace folder'
+    let initOneStub: sinon.SinonStub
+    let saveStub: sinon.SinonStub
+    let checkAgentConfigWriteStub: sinon.SinonStub
+    let checkMcpConfigWriteStub: sinon.SinonStub
+    let writeFileSpy: sinon.SinonSpy
+
+    beforeEach(() => {
+        initOneStub = stubInitOneServer()
+        saveStub = sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+        checkAgentConfigWriteStub = sinon.stub(mcpUtils, 'checkAgentConfigWrite').callsFake(returnCheckedPath)
+        checkMcpConfigWriteStub = sinon.stub(mcpUtils, 'checkMcpConfigWrite').callsFake(returnCheckedPath)
+        writeFileSpy = sinon.spy(fakeWorkspace.fs, 'writeFile')
+    })
+
+    afterEach(async () => {
+        sinon.restore()
+        try {
+            await McpManager.instance.close()
+        } catch {}
+    })
+
+    /** A manager with the running server 'srv' from x.json, and the status changes after this */
+    async function startManager() {
+        const cfg: MCPServerConfig = { command: 'c', args: [], timeout: 1, disabled: false, __configPath__: 'x.json' }
+        sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
+            servers: new Map([['srv', cfg]]),
+            serverNameMapping: new Map([['srv', 'srv']]),
+            errors: new Map(),
+            agentConfig: {
+                name: 'test-agent',
+                description: 'Test agent',
+                mcpServers: { srv: { command: 'c', args: [], timeout: 1 } },
+                tools: ['@srv'],
+                allowedTools: ['@srv/tool1'],
+                toolsSettings: {},
+                includedFiles: [],
+                resources: [],
+            },
+        })
+        await McpManager.init(['x.json'], features)
+        const mgr = McpManager.instance
+        await mgr.discoverAllServers()
+        ;(mgr as any).registryService = undefined
+        const statusEvents: { server: string; status: McpServerStatus }[] = []
+        mgr.events.on(MCP_SERVER_STATUS_CHANGED, (server, state) => statusEvents.push({ server, status: state.status }))
+        initOneStub.resetHistory()
+        writeFileSpy.resetHistory()
+        return { mgr, cfg, statusEvents, agentConfigBefore: JSON.parse(JSON.stringify((mgr as any).agentConfig)) }
+    }
+
+    async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+        try {
+            await promise
+        } catch (error) {
+            return error
+        }
+        throw new Error('Expected the promise to reject')
+    }
+
+    function refuse(stub: sinon.SinonStub, configPath: string): void {
+        stub.withArgs(sinon.match.any, sinon.match.any, configPath).rejects(
+            new mcpUtils.ConfigWriteRefusedError(reason)
+        )
+    }
+
+    describe('addServer()', () => {
+        it('throws a refused agent config write and changes nothing', async () => {
+            const { mgr, statusEvents, agentConfigBefore } = await startManager()
+            refuse(checkAgentConfigWriteStub, 'a.json')
+
+            const error = await rejectionOf(mgr.addServer('newS', { command: 'n' }, 'a.json'))
+
+            expect(error).to.be.instanceOf(mcpUtils.ConfigWriteRefusedError)
+            expect((error as Error).message).to.equal(reason)
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+            expect(mgr.getAllServerConfigs().has('newS')).to.be.false
+            expect(mgr.getServerState('newS')).to.be.undefined
+            expect(statusEvents).to.deep.equal([])
+            sinon.assert.notCalled(saveStub)
+            sinon.assert.notCalled(initOneStub)
+        })
+
+        it('checks the agent config of a legacy server before it writes the mcp.json', async () => {
+            const { mgr, statusEvents, agentConfigBefore } = await startManager()
+            const mcpPath = path.join('ws', '.amazonq', 'mcp.json')
+            refuse(checkAgentConfigWriteStub, mcpUtils.getAgentConfigPathForMcpConfig(mcpPath))
+
+            const error = await rejectionOf(mgr.addServer('newS', { command: 'n' }, mcpPath, true))
+
+            expect(error).to.be.instanceOf(mcpUtils.ConfigWriteRefusedError)
+            sinon.assert.calledWith(checkMcpConfigWriteStub, sinon.match.any, sinon.match.any, mcpPath)
+            sinon.assert.notCalled(writeFileSpy)
+            sinon.assert.notCalled(saveStub)
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+            expect(mgr.getServerState('newS')).to.be.undefined
+            expect(statusEvents).to.deep.equal([])
+        })
+
+        it('throws a refused mcp.json write of a legacy server and changes nothing', async () => {
+            const { mgr, agentConfigBefore } = await startManager()
+            const mcpPath = path.join('ws', '.amazonq', 'mcp.json')
+            refuse(checkMcpConfigWriteStub, mcpPath)
+
+            const error = await rejectionOf(mgr.addServer('newS', { command: 'n' }, mcpPath, true))
+
+            expect(error).to.be.instanceOf(mcpUtils.ConfigWriteRefusedError)
+            sinon.assert.notCalled(checkAgentConfigWriteStub)
+            sinon.assert.notCalled(writeFileSpy)
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+            expect(mgr.getServerState('newS')).to.be.undefined
+        })
+
+        it('restores the agent config in memory when the save is refused after the check', async () => {
+            const { mgr, statusEvents, agentConfigBefore } = await startManager()
+            saveStub.rejects(new mcpUtils.ConfigWriteRefusedError(reason))
+
+            const error = await rejectionOf(mgr.addServer('newS', { command: 'n' }, 'a.json'))
+
+            expect(error).to.be.instanceOf(mcpUtils.ConfigWriteRefusedError)
+            sinon.assert.calledOnce(saveStub)
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+            expect(mgr.getServerState('newS')).to.be.undefined
+            expect(statusEvents).to.deep.equal([])
+        })
+    })
+
+    describe('updateServer()', () => {
+        it('throws a refused agent config write and leaves the server, its config and its state', async () => {
+            const { mgr, cfg, statusEvents, agentConfigBefore } = await startManager()
+            refuse(checkAgentConfigWriteStub, 'a.json')
+            const client = (mgr as any).clients.get('srv')
+            const closeSpy = sinon.spy(client, 'close')
+
+            const error = await rejectionOf(mgr.updateServer('srv', { timeout: 999 }, 'a.json'))
+
+            expect(error).to.be.instanceOf(mcpUtils.ConfigWriteRefusedError)
+            expect((error as Error).message).to.equal(reason)
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+            expect(mgr.getAllServerConfigs().get('srv')).to.equal(cfg)
+            expect(mgr.getServerState('srv')).to.include({ status: McpServerStatus.ENABLED, toolsCount: 1 })
+            expect(statusEvents).to.deep.equal([])
+            sinon.assert.notCalled(saveStub)
+            sinon.assert.notCalled(closeSpy)
+        })
+
+        it('restores the agent config in memory and shows the server as failed when the save fails', async () => {
+            const { mgr, agentConfigBefore } = await startManager()
+            saveStub.rejects(new Error('disk full'))
+
+            await mgr.updateServer('srv', { timeout: 999 }, 'a.json')
+
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+            expect(mgr.getServerState('srv')).to.include({ status: McpServerStatus.FAILED, lastError: 'disk full' })
+        })
+    })
+
+    describe('addRegistryServer()', () => {
+        it('throws a refused agent config write and changes nothing', async () => {
+            const { mgr, statusEvents, agentConfigBefore } = await startManager()
+            refuse(checkAgentConfigWriteStub, 'a.json')
+
+            const error = await rejectionOf(
+                mgr.addRegistryServer('reg', { command: 'n' }, 'a.json', undefined, { K: 'v' }, ['@reg/t'])
+            )
+
+            expect(error).to.be.instanceOf(mcpUtils.ConfigWriteRefusedError)
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+            expect(mgr.getAllServerConfigs().has('reg')).to.be.false
+            expect(mgr.getServerState('reg')).to.be.undefined
+            expect(statusEvents).to.deep.equal([])
+            sinon.assert.notCalled(saveStub)
+            sinon.assert.notCalled(initOneStub)
+        })
+
+        it('restores the agent config in memory when the save fails', async () => {
+            const { mgr, agentConfigBefore } = await startManager()
+            saveStub.rejects(new Error('disk full'))
+
+            const error = await rejectionOf(
+                mgr.addRegistryServer('reg', { command: 'n' }, 'a.json', undefined, {}, ['@reg/t'])
+            )
+
+            expect((error as Error).message).to.equal('disk full')
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+            expect(mgr.getAllServerConfigs().has('reg')).to.be.false
+            sinon.assert.notCalled(initOneStub)
+        })
+    })
+
+    describe('removeServerFromConfigFile()', () => {
+        it('leaves the agent config and the server when the write is refused', async () => {
+            const { mgr, cfg, statusEvents, agentConfigBefore } = await startManager()
+            refuse(checkAgentConfigWriteStub, 'x.json')
+
+            await mgr.removeServerFromConfigFile('srv')
+
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+            expect(mgr.getAllServerConfigs().get('srv')).to.equal(cfg)
+            expect(mgr.getServerState('srv')?.status).to.equal(McpServerStatus.ENABLED)
+            expect(statusEvents).to.deep.equal([])
+            sinon.assert.notCalled(saveStub)
+        })
+
+        it('restores the agent config in memory when the save fails', async () => {
+            const { mgr, agentConfigBefore } = await startManager()
+            saveStub.rejects(new Error('disk full'))
+
+            await mgr.removeServerFromConfigFile('srv')
+
+            sinon.assert.calledOnce(saveStub)
+            expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
+        })
     })
 })
 
@@ -2889,6 +3114,7 @@ describe('addRegistryServer with additional headers/env', () => {
         loadStub = stubAgentConfig()
         initOneStub = stubInitOneServer()
         saveServerSpecificAgentConfigStub = sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+        sinon.stub(mcpUtils, 'checkAgentConfigWrite').callsFake(returnCheckedPath)
     })
 
     afterEach(async () => {

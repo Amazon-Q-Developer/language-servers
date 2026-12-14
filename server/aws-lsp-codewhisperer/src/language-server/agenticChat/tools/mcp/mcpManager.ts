@@ -1686,6 +1686,7 @@ export class McpManager {
 
     /**
      * Add a registry server: persist config, register in memory, and initialize.
+     * @throws ConfigWriteRefusedError if the agent config at `configPath` may not be written, before anything changes
      */
     public async addRegistryServer(
         serverName: string,
@@ -1725,33 +1726,40 @@ export class McpManager {
         if (additionalEnv && Object.keys(additionalEnv).length > 0) {
             registryServerConfig.env = additionalEnv
         }
-        this.agentConfig.mcpServers[serverName] = registryServerConfig
+        await checkAgentConfigWrite(this.features.workspace, this.features.logging, configPath)
 
         const serverPrefix = `@${serverName}`
         // A plain install enables the whole server; a registry reinstall passes the exact tool entries the user
         // had, so a tool the user turned off stays off.
         const toolsToRegister = serverTools ?? [serverPrefix]
-        for (const tool of toolsToRegister) {
-            if (!this.agentConfig.tools.includes(tool)) {
-                this.agentConfig.tools.push(tool)
+        const restoreAgentConfig = this.agentConfigRestorer()
+        try {
+            this.agentConfig.mcpServers[serverName] = registryServerConfig
+            for (const tool of toolsToRegister) {
+                if (!this.agentConfig.tools.includes(tool)) {
+                    this.agentConfig.tools.push(tool)
+                }
             }
-        }
-        // Re-apply any tools the caller preserved as "always allow" for this server (a plain install passes none).
-        for (const tool of allowedTools) {
-            if (!this.agentConfig.allowedTools.includes(tool)) {
-                this.agentConfig.allowedTools.push(tool)
+            // Re-apply any tools the caller preserved as "always allow" for this server (a plain install passes none).
+            for (const tool of allowedTools) {
+                if (!this.agentConfig.allowedTools.includes(tool)) {
+                    this.agentConfig.allowedTools.push(tool)
+                }
             }
-        }
 
-        await saveServerSpecificAgentConfig(
-            this.features.workspace,
-            this.features.logging,
-            serverName,
-            registryServerConfig,
-            toolsToRegister,
-            allowedTools,
-            configPath
-        )
+            await saveServerSpecificAgentConfig(
+                this.features.workspace,
+                this.features.logging,
+                serverName,
+                registryServerConfig,
+                toolsToRegister,
+                allowedTools,
+                configPath
+            )
+        } catch (err) {
+            restoreAgentConfig()
+            throw err
+        }
 
         // Store additional headers/env separately and merge for runtime
         const newCfg: MCPServerConfig = { ...cfg, __configPath__: configPath, __registryServer__: true }
@@ -1801,6 +1809,8 @@ export class McpManager {
 
     /**
      * Add a new server: persist config, register in memory, and initialize.
+     * @throws ConfigWriteRefusedError if a config file that the add writes may not be written, before anything
+     * changes. Other errors are reported as the server state.
      */
     public async addServer(
         serverName: string,
@@ -1808,6 +1818,8 @@ export class McpManager {
         configPath: string,
         isLegacyMcpServer: boolean = false
     ): Promise<void> {
+        // Set while the agent config in memory has changes that are not saved yet
+        let restoreAgentConfig: (() => void) | undefined
         try {
             // Reject manual server addition when registry is active
             if (this.isRegistryModeActive()) {
@@ -1823,6 +1835,17 @@ export class McpManager {
             ) {
                 throw new Error(`MCP: server '${sanitizedName}' already exists`)
             }
+
+            // Check every config file that the add writes before anything changes
+            if (isLegacyMcpServer) {
+                await checkMcpConfigWrite(this.features.workspace, this.features.logging, configPath)
+            }
+            await checkAgentConfigWrite(
+                this.features.workspace,
+                this.features.logging,
+                isLegacyMcpServer ? getAgentConfigPathForMcpConfig(configPath) : configPath
+            )
+            restoreAgentConfig = this.agentConfigRestorer()
 
             if (isLegacyMcpServer) {
                 // Handle legacy MCP config file
@@ -1927,6 +1950,7 @@ export class McpManager {
                     configPath
                 )
             }
+            restoreAgentConfig = undefined
 
             const newCfg: MCPServerConfig = { ...cfg, __configPath__: configPath }
             this.mcpServers.set(sanitizedName, newCfg)
@@ -1935,11 +1959,29 @@ export class McpManager {
             // Add server tools to tools list after initialization
             await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive)
         } catch (err) {
+            restoreAgentConfig?.()
             this.features.logging.error(
                 `Failed to add MCP server '${serverName}': ${err instanceof Error ? err.message : String(err)}`
             )
+            if (err instanceof ConfigWriteRefusedError) {
+                // The server was not added, so it has no state to fail
+                throw err
+            }
             this.handleError(serverName, err)
             return
+        }
+    }
+
+    /** Returns a function that gives the agent config back the mcpServers, tools and allowedTools that it has now */
+    private agentConfigRestorer(): () => void {
+        const config = this.agentConfig
+        const mcpServers = { ...config.mcpServers }
+        const tools = [...config.tools]
+        const allowedTools = [...config.allowedTools]
+        return () => {
+            config.mcpServers = mcpServers
+            config.tools = tools
+            config.allowedTools = allowedTools
         }
     }
 
@@ -2048,12 +2090,16 @@ export class McpManager {
 
     /**
      * Update a server: persist changes, teardown old client/tools, and re-init if enabled.
+     * @throws ConfigWriteRefusedError if the agent config at `agentPath` may not be written, before anything changes.
+     * The server keeps its state. Other errors are reported as the server state.
      */
     public async updateServer(
         serverName: string,
         configUpdates: Partial<Omit<MCPServerConfig, '__configPath__'>>,
         agentPath: string
     ): Promise<void> {
+        // Set while the agent config in memory has changes that are not saved yet
+        let restoreAgentConfig: (() => void) | undefined
         try {
             const oldCfg = this.mcpServers.get(serverName)
             if (!oldCfg) {
@@ -2064,6 +2110,8 @@ export class McpManager {
 
             // Update agent config
             if (this.agentConfig && unsanitizedServerName) {
+                await checkAgentConfigWrite(this.features.workspace, this.features.logging, agentPath)
+                restoreAgentConfig = this.agentConfigRestorer()
                 const existingConfig = this.agentConfig.mcpServers[unsanitizedServerName]
                 const updatedConfig = { ...(isMCPServerConfig(existingConfig) ? existingConfig : {}) }
                 if (configUpdates.url !== undefined) updatedConfig.url = configUpdates.url
@@ -2115,6 +2163,7 @@ export class McpManager {
                     serverAllowedTools,
                     agentPath
                 )
+                restoreAgentConfig = undefined
             }
 
             const newCfg: MCPServerConfig = {
@@ -2139,6 +2188,11 @@ export class McpManager {
                 await this.initOneServer(serverName, newCfg, AuthIntent.Interactive)
             }
         } catch (err) {
+            restoreAgentConfig?.()
+            if (err instanceof ConfigWriteRefusedError) {
+                // Not a failure of the server, which keeps its state
+                throw err
+            }
             this.handleError(serverName, err)
             return
         }
@@ -2647,6 +2701,8 @@ export class McpManager {
      * This is used when there's a server status error during initialization.
      */
     public async removeServerFromConfigFile(serverName: string): Promise<void> {
+        // Set while the agent config in memory has changes that are not saved yet
+        let restoreAgentConfig: (() => void) | undefined
         try {
             const sanitized = sanitizeName(serverName)
             const cfg = this.mcpServers.get(sanitized)
@@ -2661,6 +2717,8 @@ export class McpManager {
 
             // Remove from agent config
             if (unsanitizedName && this.agentConfig) {
+                await checkAgentConfigWrite(this.features.workspace, this.features.logging, cfg.__configPath__)
+                restoreAgentConfig = this.agentConfigRestorer()
                 // Remove server from mcpServers
                 delete this.agentConfig.mcpServers[unsanitizedName]
 
@@ -2702,6 +2760,7 @@ export class McpManager {
                 )
             }
         } catch (err) {
+            restoreAgentConfig?.()
             this.features.logging.error(`Error removing server '${serverName}' from agent config file: ${err}`)
         }
     }
