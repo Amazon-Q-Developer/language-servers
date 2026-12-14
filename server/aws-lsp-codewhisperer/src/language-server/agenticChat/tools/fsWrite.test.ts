@@ -173,7 +173,10 @@ describe('FsWrite Tool', function () {
                 (error: Error) =>
                     error instanceof FileDiffersOnlyByHiddenCharactersError &&
                     error.message.includes('only by characters that are not shown') &&
-                    error.message.includes('fsReplace')
+                    error.message.includes('exactly one distinct line of the file') &&
+                    error.message.includes('fsReplace') &&
+                    error.customerMessage ===
+                        'The file differs only by characters that are not shown, so no change was made.'
             )
             assert.strictEqual(await features.workspace.fs.readFile(filePath), existing)
         })

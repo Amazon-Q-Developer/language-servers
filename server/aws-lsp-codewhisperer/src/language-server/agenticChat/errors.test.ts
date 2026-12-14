@@ -89,8 +89,12 @@ describe('errors', () => {
             const hidden = createFileOperationError(new Error(new FileDiffersOnlyByHiddenCharactersError().message))
             assert.ok(hidden instanceof FileDiffersOnlyByHiddenCharactersError)
             assert.strictEqual(
+                hidden.message,
+                'The file differs from fileText only by characters that are not shown, so fsWrite made no change. fsWrite puts them back only on a line of fileText that is not blank and that equals the shown form of exactly one distinct line of the file. To remove them, use fsReplace with an oldStr that includes them, or a shell command.'
+            )
+            assert.strictEqual(
                 hidden.customerMessage,
-                'The file differs only by characters that are not shown. fsWrite keeps them on unchanged lines and made no change. An fsReplace whose oldStr includes them, or a shell command, removes them.'
+                'The file differs only by characters that are not shown, so no change was made.'
             )
 
             const error4 = createFileOperationError(new Error('Content to append must not be empty'))
