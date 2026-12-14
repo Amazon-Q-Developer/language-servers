@@ -1143,6 +1143,43 @@ export class McpEventHandler {
     }
 
     /**
+     * Adds a registry server that an edit removed back to the agent config it came from, with its own environment
+     * variables and headers and the tools and allowedTools entries it had, after the edited server could not be
+     * added. Best effort: a failure is logged. The server asks for consent again, because the removal removed its
+     * approval.
+     */
+    async #addRemovedRegistryServerBack(
+        serverName: string,
+        cfg: MCPServerConfig,
+        entries: { tools: string[]; allowedTools: string[] }
+    ): Promise<void> {
+        const {
+            __configPath__: configPath,
+            __additionalEnv__: additionalEnv,
+            __additionalHeaders__: additionalHeaders,
+            ...fields
+        } = cfg
+        if (!configPath) {
+            return
+        }
+        try {
+            await McpManager.instance.addRegistryServer(
+                serverName,
+                fields,
+                configPath,
+                additionalHeaders,
+                additionalEnv,
+                entries.allowedTools,
+                entries.tools
+            )
+        } catch (error) {
+            this.#features.logging.error(
+                `Failed to add back MCP registry server '${serverName}' after a failed edit: ${error}`
+            )
+        }
+    }
+
+    /**
      * Handles opening an MCP server details view
      */
     async #handleOpenMcpServer(params: McpServerClickParams) {
@@ -2439,16 +2476,34 @@ export class McpEventHandler {
         this.#isProgrammaticChange = true
 
         try {
-            // The updated server must be savable where it goes before the old one is removed
+            // The agent config where the updated server goes must be writable, readable and parsable before the old
+            // server is removed
             await checkAgentConfigWrite(this.#features.workspace, this.#features.logging, agentPath)
-            await McpManager.instance.removeServer(sanitizedServerName)
-            await McpManager.instance.addRegistryServer(
-                sanitizedServerName,
-                config,
-                agentPath,
-                additionalHeaders,
-                additionalEnv
+            await readAgentConfigToChange(
+                this.#features.workspace,
+                normalizePathFromUri(agentPath, this.#features.logging)
             )
+            // Taken before the removal removes them
+            const oldConfig = McpManager.instance.getAllServerConfigs().get(sanitizedServerName)
+            const oldEntries = McpManager.instance.getServerToolEntries(
+                McpManager.instance.getConfiguredServerName(sanitizedServerName)
+            )
+            await McpManager.instance.removeServer(sanitizedServerName)
+            try {
+                await McpManager.instance.addRegistryServer(
+                    sanitizedServerName,
+                    config,
+                    agentPath,
+                    additionalHeaders,
+                    additionalEnv
+                )
+            } catch (error) {
+                // The edit was not saved: add the old server back
+                if (oldConfig) {
+                    await this.#addRemovedRegistryServerBack(sanitizedServerName, oldConfig, oldEntries)
+                }
+                throw error
+            }
             this.#releaseProgrammaticAfterDebounce()
             return this.#handleOpenMcpServer({ id: 'open-mcp-server', title: sanitizedServerName })
         } catch (error) {
@@ -2639,8 +2694,12 @@ export class McpEventHandler {
         this.#isProgrammaticChange = true
 
         try {
-            // An install that cannot be saved records no approval
+            // An install whose agent config may not be written, or cannot be read or parsed, records no approval
             await checkAgentConfigWrite(this.#features.workspace, this.#features.logging, agentPath)
+            await readAgentConfigToChange(
+                this.#features.workspace,
+                normalizePathFromUri(agentPath, this.#features.logging)
+            )
             // The user approved this configuration in the preview. Later changes in the registry need approval again
             // before the server starts.
             await McpManager.instance.recordRegistryServerApproval(serverName, config, agentPath)
