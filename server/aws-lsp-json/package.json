@@ -42,7 +42,7 @@
         "endOfLine": "lf"
     },
     "devDependencies": {
-        "c8": "^10.1.2",
+        "c8": "^12.0.0",
         "ts-mocha": "^11.1.0"
     }
 }
