@@ -176,10 +176,9 @@ export function hasWindowsUncPath(command: string): boolean {
  *
  * Only a leading backslash is matched. requiresAcceptance checks a path with a backslash inside a
  * word (`sub\file`) as cmd.exe reads it (see {@link windowsCommandWords}). A `..\` traversal is
- * left to the traversal checks: the `\..`
- * pre-check catches `..\..\`, and the checks of the words that cmd.exe reads catch a single-hop
- * `..\name`. The function is platform-independent so it can be unit-tested on any host; the caller
- * applies it only on Windows.
+ * left to the traversal checks: the `\..` pre-check catches `..\..\`, and the checks of the words
+ * that cmd.exe reads catch a single-hop `..\name`. The function is platform-independent so it can
+ * be unit-tested on any host; the caller applies it only on Windows.
  */
 export function hasWindowsRootedPath(command: string): boolean {
     return /(?:^|[\s"'=,;(){}<>|&])\\/.test(command)
@@ -264,9 +263,10 @@ const maxLinksToRead = 40
  * reported for a path in that folder. A mapped network drive letter is not detected as a network path.
  *
  * It walks the path one part at a time with lstat and readlink. On Windows, lstat reads a symbolic
- * link, or a junction to a drive path, without opening its target, and follows some other reparse
- * points, such as a volume mount point. It returns false at the first part that gives ENOENT or ENOTDIR,
- * rethrows other errors, and throws ELOOP after {@link maxLinksToRead} links.
+ * link, or a junction to a drive path, without opening its target, and follows every other reparse
+ * point, such as a junction to a volume GUID path or a volume mount point. It returns false at the
+ * first part that gives ENOENT or ENOTDIR, rethrows other lstat errors and every readlink error, and
+ * throws ELOOP after {@link maxLinksToRead} links.
  *
  * The walk splits and joins paths with the host's path rules and tests link targets with Windows
  * path rules. It is meant for Windows; the caller applies it only on Windows.
@@ -713,9 +713,8 @@ export class ExecuteBash {
      * On Windows, the approval that the words of the raw command need, or undefined when every word
      * passes the path checks. cmd.exe reads the words that {@link windowsCommandWords} returns. Only a
      * word that is not also a shlex token goes through the path checks, because the loop over the
-     * tokens already
-     * checked the others. A word with a segment that ends in a period or a space always needs
-     * approval (see {@link hasWindowsTrailingDotOrSpace}).
+     * tokens already checked the others. A word with a segment that ends in a period or a space always
+     * needs approval (see {@link hasWindowsTrailingDotOrSpace}).
      */
     private async windowsWordsApproval(
         command: string,
