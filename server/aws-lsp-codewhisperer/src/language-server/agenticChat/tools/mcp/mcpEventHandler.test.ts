@@ -653,42 +653,79 @@ describe('McpEventHandler error handling', () => {
             })
         })
 
-        it('stays on the edit form with the reason and writes nothing when the old server cannot be removed', async () => {
-            // A rename together with a transport change renames the server in memory before the save, so the save
-            // cannot remove the server under its old name
-            sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
+        describe('a rename together with a transport change on the edit form', () => {
             const agentPath = '/fake/home/.aws/amazonq/agents/default.json'
-            const save = sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
-            sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
-            const mgr = await McpManager.init([], features)
-            ;(mgr as any).mcpServers.set('a', { command: 'npx', args: [], __configPath__: agentPath })
-            ;(mgr as any).serverNameMapping.set('a', 'a')
-            ;(mgr as any).setState('a', McpServerStatus.ENABLED, 0)
-            const addServer = sinon.spy(mgr, 'addServer')
+            let save: sinon.SinonStub
+            let mgr: McpManager
 
-            await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
-            await eventHandler.onMcpServerClick({
-                id: 'change-transport',
-                title: 'b',
-                optionsValues: { name: 'b', transport: 'http', url: 'https://example.com/mcp' },
-            } as any)
-            const result: any = await eventHandler.onMcpServerClick({
-                id: 'save-mcp',
-                optionsValues: {
-                    name: 'b',
-                    transport: 'http',
-                    url: 'https://example.com/mcp',
-                    timeout: '60',
-                    scope: 'global',
-                },
-            } as any)
+            beforeEach(async () => {
+                sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
+                save = sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+                sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
+                sinon.stub(McpManager.prototype as any, 'initOneServer').callsFake(async function (
+                    this: any,
+                    name: any
+                ) {
+                    this.setState(name, McpServerStatus.ENABLED, 0)
+                })
+                mgr = await McpManager.init([], features)
+                ;(mgr as any).mcpServers.set('a', { command: 'npx', args: [], __configPath__: agentPath })
+                ;(mgr as any).serverNameMapping.set('a', 'a')
+                ;(mgr as any).agentConfig = {
+                    name: 'test-agent',
+                    description: '',
+                    mcpServers: { a: { command: 'npx', args: [] } },
+                    tools: ['@a'],
+                    allowedTools: [],
+                    toolsSettings: {},
+                    resources: [],
+                }
+                ;(mgr as any).setState('a', McpServerStatus.ENABLED, 0)
 
-            expect(result.id).to.equal('edit-mcp')
-            expect(result.header.status).to.include({ icon: 'cancel-circle', status: 'error' })
-            expect(result.header.status.title).to.include("'a'")
-            sinon.assert.notCalled(addServer)
-            sinon.assert.notCalled(save)
-            sinon.assert.notCalled(features.workspace.fs.writeFile)
+                await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
+                await eventHandler.onMcpServerClick({
+                    id: 'change-transport',
+                    title: 'b',
+                    optionsValues: { name: 'b', transport: 'http', url: 'https://example.com/mcp' },
+                } as any)
+            })
+
+            it('renames nothing before Save', () => {
+                expect([...mgr.getAllServerConfigs().keys()]).to.deep.equal(['a'])
+                sinon.assert.notCalled(save)
+            })
+
+            it('saves the server once under the new name with the new transport', async () => {
+                const result: any = await eventHandler.onMcpServerClick({
+                    id: 'save-mcp',
+                    optionsValues: {
+                        name: 'b',
+                        transport: 'http',
+                        url: 'https://example.com/mcp',
+                        timeout: '60',
+                        scope: 'global',
+                    },
+                } as any)
+
+                expect(result.id).to.not.equal('edit-mcp')
+                expect([...mgr.getAllServerConfigs().keys()]).to.deep.equal(['b'])
+                expect(mgr.getAllServerConfigs().get('b')).to.include({ url: 'https://example.com/mcp' })
+                expect(mgr.getAllServerConfigs().get('b')?.command).to.be.undefined
+                expect(Object.keys((mgr as any).agentConfig.mcpServers)).to.deep.equal(['b'])
+                // The old name is removed from the agent config, and the new one is saved
+                expect(save.getCalls().map(call => [call.args[2], call.args[3] === null])).to.deep.equal([
+                    ['a', true],
+                    ['b', false],
+                ])
+            })
+
+            it('leaves the server under its old name after Cancel', async () => {
+                await eventHandler.onListMcpServers({})
+
+                expect([...mgr.getAllServerConfigs().keys()]).to.deep.equal(['a'])
+                expect(Object.keys((mgr as any).agentConfig.mcpServers)).to.deep.equal(['a'])
+                sinon.assert.notCalled(save)
+            })
         })
 
         describe('server changes that a config file refuses', () => {
@@ -830,20 +867,14 @@ describe('McpEventHandler error handling', () => {
             }
 
             beforeEach(async () => {
-                // The servers are only renamed in the map that getAllServerConfigs returns, so these tests check only
-                // which server a save asks to remove
+                // These tests check only which server a save asks to remove
                 const configs = new Map<string, MCPServerConfig>([
                     ['a', { command: 'npx', disabled: false }],
                     ['c', { command: 'npx', disabled: false }],
                 ])
                 await setupServers(configs, {
                     a: McpServerStatus.ENABLED,
-                    b: McpServerStatus.ENABLED,
                     c: McpServerStatus.ENABLED,
-                })
-                sinon.stub(McpManager.instance, 'updateServerMap').callsFake(servers => {
-                    configs.clear()
-                    servers.forEach((config, name) => configs.set(name, config))
                 })
                 sinon.stub(McpManager.instance, 'addServer').resolves()
             })
@@ -882,16 +913,18 @@ describe('McpEventHandler error handling', () => {
                 })
             }
 
-            it('is forgotten when the edit form of another server opens, so a later edit of b does not remove a', async () => {
+            it('is forgotten when the edit form of another server opens, so a later save of b does not remove a', async () => {
                 sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
                 const removeServer = sinon.stub(McpManager.instance, 'removeServer').resolves()
                 await renameAToB()
                 await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'c' })
 
-                await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'b' })
+                const form: any = await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'b' })
                 await saveForm('b')
 
-                sinon.assert.calledOnceWithExactly(removeServer, 'b')
+                // The rename was not saved, so there is no server b to edit
+                expect(form.header.status.title).to.equal('Server "b" not found')
+                sinon.assert.notCalled(removeServer)
             })
         })
 
@@ -955,17 +988,103 @@ describe('McpEventHandler error handling', () => {
                 await setupServers(new Map<string, MCPServerConfig>([['myserver', serverA]]), {
                     myserver: McpServerStatus.ENABLED,
                 })
-                const updateServerMap = sinon.stub(McpManager.instance, 'updateServerMap')
+                sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
+                const removeServer = sinon.stub(McpManager.instance, 'removeServer').resolves()
+                const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
 
                 await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'myserver' })
-                await eventHandler.onMcpServerClick({
+                const form: any = await eventHandler.onMcpServerClick({
                     id: 'change-transport',
                     title: 'my server',
                     optionsValues: { name: 'my server', transport: 'http', url: 'https://example.com/mcp' },
                 } as any)
+                await eventHandler.onMcpServerClick({
+                    id: 'save-mcp',
+                    optionsValues: {
+                        name: 'my server',
+                        transport: 'http',
+                        url: 'https://example.com/mcp',
+                        timeout: '60',
+                    },
+                } as any)
 
-                sinon.assert.calledOnce(updateServerMap)
-                expect([...updateServerMap.firstCall.args[0].keys()]).to.deep.equal(['my server'])
+                expect(form.header.status).to.deep.equal({})
+                sinon.assert.calledOnceWithExactly(removeServer, 'myserver')
+                sinon.assert.calledOnce(addServer)
+                expect(addServer.firstCall.args[0]).to.equal('my server')
+            })
+
+            describe('by Save alone', () => {
+                const saveAs = (name: string) =>
+                    eventHandler.onMcpServerClick({
+                        id: 'save-mcp',
+                        optionsValues: { name, transport: 'stdio', command: 'npx', timeout: '60', scope: 'global' },
+                    } as any)
+
+                for (const [target, stored, status] of [
+                    ['b', 'b', McpServerStatus.DISABLED],
+                    ['b', 'b', McpServerStatus.FAILED],
+                    ['my server', 'myserver', McpServerStatus.ENABLED],
+                ] as const) {
+                    it(`refuses "${target}" when the server "${stored}" is ${status}`, async () => {
+                        const configs = new Map<string, MCPServerConfig>([
+                            ['a', serverA],
+                            [stored, { command: 'uvx', disabled: status === McpServerStatus.DISABLED }],
+                        ])
+                        await setupServers(configs, { a: McpServerStatus.ENABLED, [stored]: status })
+                        const removeServer = sinon.stub(McpManager.instance, 'removeServer').resolves()
+                        const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
+                        await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
+
+                        const result: any = await saveAs(target)
+
+                        expect(result.id).to.equal('edit-mcp')
+                        expect(result.header.status.title).to.equal(`Server name "${target}" already exists`)
+                        sinon.assert.notCalled(removeServer)
+                        sinon.assert.notCalled(addServer)
+                    })
+                }
+
+                it('saves a server that keeps its name', async () => {
+                    await setupServers(new Map([['a', serverA]]), { a: McpServerStatus.ENABLED })
+                    sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
+                    const removeServer = sinon.stub(McpManager.instance, 'removeServer').resolves()
+                    const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
+                    await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
+
+                    await saveAs('a')
+
+                    sinon.assert.calledOnceWithExactly(removeServer, 'a')
+                    sinon.assert.calledOnce(addServer)
+                })
+            })
+
+            describe('a new server on the add form', () => {
+                const addAs = (name: string) =>
+                    eventHandler.onMcpServerClick({
+                        id: 'save-mcp',
+                        optionsValues: { name, transport: 'stdio', command: 'npx', timeout: '60', scope: 'global' },
+                    } as any)
+
+                it('is refused under a name that sanitizes to the name of an enabled server', async () => {
+                    await setupServers(new Map([['myserver', serverA]]), { myserver: McpServerStatus.ENABLED })
+                    const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
+
+                    const result: any = await addAs('my server')
+
+                    expect(result.header.status.title).to.equal('Server name "my server" already exists')
+                    sinon.assert.notCalled(addServer)
+                })
+
+                it('may take the name of a server that failed to start, as before', async () => {
+                    await setupServers(new Map([['a', serverA]]), { a: McpServerStatus.FAILED })
+                    sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
+                    const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
+
+                    await addAs('a')
+
+                    sinon.assert.calledOnce(addServer)
+                })
             })
 
             it('then saves nothing under that name, and removes nothing', async () => {
