@@ -6,6 +6,7 @@ import {
     EmptyAppendContentError,
     EmptyDiffsError,
     EmptyPathError,
+    FileDiffersOnlyByHiddenCharactersError,
     FileExistsWithSameContentError,
     FileNotExistsError,
     FileOperationError,
@@ -84,6 +85,13 @@ describe('errors', () => {
 
             const error3 = createFileOperationError(new Error('The file already exists with the same content'))
             assert.ok(error3 instanceof FileExistsWithSameContentError)
+
+            const hidden = createFileOperationError(new Error(new FileDiffersOnlyByHiddenCharactersError().message))
+            assert.ok(hidden instanceof FileDiffersOnlyByHiddenCharactersError)
+            assert.strictEqual(
+                hidden.customerMessage,
+                'The file differs only by characters that are not shown. fsWrite keeps them on unchanged lines and made no change. An fsReplace whose oldStr includes them, or a shell command, removes them.'
+            )
 
             const error4 = createFileOperationError(new Error('Content to append must not be empty'))
             assert.ok(error4 instanceof EmptyAppendContentError)

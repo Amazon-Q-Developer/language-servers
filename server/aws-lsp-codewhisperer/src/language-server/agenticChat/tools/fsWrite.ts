@@ -6,7 +6,13 @@ import {
     InvokeOutput,
     requiresPathAcceptance,
 } from './toolShared'
-import { EmptyPathError, MissingContentError, FileExistsWithSameContentError, EmptyAppendContentError } from '../errors'
+import {
+    EmptyPathError,
+    MissingContentError,
+    FileExistsWithSameContentError,
+    FileDiffersOnlyByHiddenCharactersError,
+    EmptyAppendContentError,
+} from '../errors'
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import { LocalProjectContextController } from '../../../shared/localProjectContextController'
 import { URI } from 'vscode-uri'
@@ -64,9 +70,12 @@ export class FsWrite {
                         : targetPath.state === 'existing'
                 if (fileExists) {
                     const oldContent = await readCheckedFile(this.workspace, targetPath, this.logging)
-                    // The model reads the file without invisible characters, so that form is the same content too
-                    if (oldContent === params.fileText || sanitizeInput(oldContent) === params.fileText) {
+                    if (oldContent === params.fileText) {
                         throw new FileExistsWithSameContentError()
+                    }
+                    // The model reads the file without invisible characters, and the write would keep them
+                    if (sanitizeInput(oldContent) === params.fileText) {
+                        throw new FileDiffersOnlyByHiddenCharactersError()
                     }
                 }
                 break

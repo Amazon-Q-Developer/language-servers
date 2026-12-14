@@ -141,6 +141,15 @@ export class FileExistsWithSameContentError extends FileOperationError {
     }
 }
 
+export class FileDiffersOnlyByHiddenCharactersError extends FileOperationError {
+    constructor() {
+        super(
+            'The file differs from fileText only by characters that are not shown. fsWrite keeps them on lines that it leaves unchanged, so it made no change. To remove them, use fsReplace with an oldStr that includes them, or a shell command.',
+            'The file differs only by characters that are not shown. fsWrite keeps them on unchanged lines and made no change. An fsReplace whose oldStr includes them, or a shell command, removes them.'
+        )
+    }
+}
+
 export class EmptyAppendContentError extends FileOperationError {
     constructor() {
         super('Content to append must not be empty', 'No content provided to append.')
@@ -228,6 +237,9 @@ export function createFileOperationError(error: Error): FileOperationError {
     }
     if (message === 'The file already exists with the same content') {
         return new FileExistsWithSameContentError()
+    }
+    if (message === new FileDiffersOnlyByHiddenCharactersError().message) {
+        return new FileDiffersOnlyByHiddenCharactersError()
     }
     if (message === 'Content to append must not be empty') {
         return new EmptyAppendContentError()

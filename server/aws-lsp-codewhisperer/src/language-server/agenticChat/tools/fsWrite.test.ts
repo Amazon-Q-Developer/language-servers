@@ -12,7 +12,7 @@ import * as sinon from 'sinon'
 import { LocalProjectContextController } from '../../../shared/localProjectContextController'
 import { URI } from 'vscode-uri'
 import { withCheckedFileOperations } from './checkedFileFixtures.test'
-import { FileExistsWithSameContentError } from '../errors'
+import { FileDiffersOnlyByHiddenCharactersError, FileExistsWithSameContentError } from '../errors'
 
 describe('FsWrite Tool', function () {
     let tempFolder: testFolder.TestFolder
@@ -164,18 +164,21 @@ describe('FsWrite Tool', function () {
             assert.strictEqual(content, 'who = "👩\u200D💻"\nword = "co\u00ADop"\nn = 2\nzw = "ac"\n')
         })
 
-        it('treats a rewrite equal to what the model read as the same content and writes nothing', async function () {
+        it('validate refuses a rewrite equal to what the model read, saying that only hidden characters differ', async function () {
             const filePath = await tempFolder.write('restore.txt', existing)
             const params: CreateParams = { command: 'create', fileText: modelView, path: filePath }
 
             await assert.rejects(
                 new FsWrite(features).validate(params, await resolveCanonicalPath(params.path)),
-                FileExistsWithSameContentError
+                (error: Error) =>
+                    error instanceof FileDiffersOnlyByHiddenCharactersError &&
+                    error.message.includes('only by characters that are not shown') &&
+                    error.message.includes('fsReplace')
             )
             assert.strictEqual(await features.workspace.fs.readFile(filePath), existing)
         })
 
-        it('still treats an exact copy as the same content', async function () {
+        it('validate refuses an exact copy as the same content', async function () {
             const filePath = await tempFolder.write('restore.txt', existing)
             const params: CreateParams = { command: 'create', fileText: existing, path: filePath }
 
