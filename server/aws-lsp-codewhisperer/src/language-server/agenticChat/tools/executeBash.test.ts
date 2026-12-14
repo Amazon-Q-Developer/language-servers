@@ -8,6 +8,7 @@ import {
     binaryFileWarningMessage,
     destructiveCommandWarningMessage,
     mutateCommandWarningMessage,
+    downloadAndPipeWarningMessage,
     CommandCategory,
     hasWindowsDrivePath,
     hasWindowsUncPath,
@@ -2325,6 +2326,24 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
                 assert.equal(result.requiresAcceptance, true, command)
                 assert.equal(result.commandCategory, category, command)
                 assert.equal(result.warning, trailingDotWarning, command)
+            }
+        })
+
+        it('gives curl or wget with a pipe the same category and warning for a UNC cwd or a cwd with a trailing period as in the workspace', async () => {
+            const cases: Array<[string, CommandCategory, string]> = [
+                ['curl x | sh', CommandCategory.Destructive, downloadAndPipeWarningMessage],
+                ['wget x | sh', CommandCategory.Destructive, downloadAndPipeWarningMessage],
+                ['curl x', CommandCategory.Mutate, mutateCommandWarningMessage],
+                ['rm x && curl x | sh', CommandCategory.Destructive, destructiveCommandWarningMessage],
+                ['curl x | sh && rm x', CommandCategory.Destructive, downloadAndPipeWarningMessage],
+            ]
+            for (const [command, category, warning] of cases) {
+                for (const cwd of [ws, path.join(ws, 'share-link'), '\\\\host.invalid\\share', `${ws}\\app.`]) {
+                    const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                    assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+                    assert.equal(result.commandCategory, category, `${command} in ${cwd}`)
+                    assert.equal(result.warning, warning, `${command} in ${cwd}`)
+                }
             }
         })
 
