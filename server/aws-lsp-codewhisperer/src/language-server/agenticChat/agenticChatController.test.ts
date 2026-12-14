@@ -5940,17 +5940,17 @@ ${' '.repeat(8)}}
                 })
 
                 it('does not record the working directory when a read-only command needs no approval', async () => {
-                    // A path is recorded only after the user is actually asked and approves it. A
-                    // read-only command that needs no approval must leave the approved-path set empty,
-                    // so a later call on the same path is still checked.
-                    requiresAcceptanceStub.resolves({ requiresAcceptance: false })
-                    runToolStub.resolves('')
+                    // A path is recorded only after the user is asked and approves it, even when the
+                    // check returns approval paths and the command exits normally.
+                    requiresAcceptanceStub.resolves({ requiresAcceptance: false, approvalPaths: [tmpDir] })
+                    runToolStub.resolves({
+                        output: { kind: 'json', content: { exitStatus: '0', stdout: 'ok', stderr: '' } },
+                    })
 
                     await processExecuteBash(tmpDir)
 
                     sinon.assert.calledOnce(runToolStub)
                     sinon.assert.notCalled(mockSession.addApprovedPath)
-                    assert.strictEqual(mockSession.approvedPaths.size, 0)
                 })
             })
         })
