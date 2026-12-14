@@ -6328,6 +6328,45 @@ describe('workspace trust for stdio MCP servers', () => {
         expect(maxActive).to.equal(5)
     })
 
+    it('starts the other held servers in batches and returns while a consent prompt is unanswered', async () => {
+        const mgr = await buildMgr('restricted')
+        // Discovery of no servers sets up the tool permissions that a started server reads
+        await mgr.discoverAllServers()
+        const names = ['s1', 's2', 's3', 's4', 's5', 's6', 's7']
+        const workspaceCfg = (name: string): MCPServerConfig => ({
+            command: 'node',
+            args: [`./${name}.js`],
+            __configPath__: workspaceMcp,
+        })
+        for (const name of names) {
+            await start(mgr, name, workspaceCfg(name))
+        }
+        expect(names.every(name => mgr.serversAwaitingTrust.has(name))).to.be.true
+        // s1 needs a consent prompt that is never answered; s2-s7 have approvals
+        sinon
+            .stub(require('./mcpConsentStore'), 'hasApproval')
+            .callsFake(async (_w: unknown, _l: unknown, name: unknown) => name !== 's1')
+        showMessageStub.returns(new Promise(() => {}))
+        connectStub.resolves()
+        sinon.stub(Client.prototype, 'listTools').resolves({ tools: [{ name: 'tool1', inputSchema: {} }] } as any)
+
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+            mgr.setWorkspaceTrust('trusted'),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('the trust answer waited for the prompt')), 5000)
+            }),
+        ]).finally(() => clearTimeout(timer))
+
+        sinon.assert.calledOnce(showMessageStub)
+        expect(showMessageStub.firstCall.args[0].message).to.include('Server: s1\n')
+        expect(mgr.getServerState('s1')?.status).to.not.equal(McpServerStatus.ENABLED)
+        // s7 starts in the second batch
+        for (const name of names.slice(1)) {
+            expect(mgr.getServerState(name)?.status, name).to.equal(McpServerStatus.ENABLED)
+        }
+    })
+
     it('starts a held server once when two trust triggers arrive together', async () => {
         const mgr = await buildMgr('restricted')
         await start(mgr)
