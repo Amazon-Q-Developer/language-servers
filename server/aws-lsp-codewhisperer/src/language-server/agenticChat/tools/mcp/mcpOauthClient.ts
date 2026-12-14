@@ -184,6 +184,12 @@ function literalScope(host: string): AddressScope | undefined {
     return addressScope(host)
 }
 
+/** The origin and path of a URL for a log line, without a user name, password, query or fragment */
+function urlForLog(url: string | URL): string {
+    const parsed = new URL(String(url))
+    return parsed.origin + parsed.pathname
+}
+
 /**
  * The body of a response, decoded by its content encoding, and the encoding that was decoded, if any. Throws for an
  * encoding that the client cannot decode.
@@ -509,7 +515,9 @@ export class OAuthClient {
                 }
                 const raw = await this.json<any>(metaUrl.toString(), rs, 'resource metadata')
                 if (!this.resourceMatches(raw?.resource, rs)) {
-                    throw new Error(`the resource of the resource metadata at ${metaUrl} is not ${rs.href}`)
+                    throw new Error(
+                        `the resource of the resource metadata at ${urlForLog(metaUrl)} is not the MCP server URL`
+                    )
                 }
                 return await this.fetchASFromResourceMeta(raw, metaUrl.toString(), rs)
             }
@@ -560,7 +568,7 @@ export class OAuthClient {
             if (this.resourceMatches(prm?.resource, rs)) {
                 return prm
             }
-            this.logger.info(`OAuth: ignoring the resource metadata at ${url}: its resource is not ${rs.href}`)
+            this.logger.info(`OAuth: ignoring the resource metadata at ${url}: its resource is not the MCP server URL`)
         }
         return undefined
     }
@@ -644,7 +652,9 @@ export class OAuthClient {
         if (this.issuerMatches(meta?.issuer, issuer)) {
             return meta
         }
-        this.logger.info(`OAuth: ignoring the authorization server metadata at ${url}: its issuer is not ${issuer}`)
+        this.logger.info(
+            `OAuth: ignoring the authorization server metadata at ${url}: its issuer is not ${urlForLog(issuer)}`
+        )
         return undefined
     }
 
@@ -867,7 +877,7 @@ export class OAuthClient {
         }
         if (!r.ok) {
             const txt = await r.text().catch(() => '')
-            throw new Error(`HTTP ${r.status}@${url} — ${txt?.slice(0, 300)}`)
+            throw new Error(`HTTP ${r.status}@${urlForLog(url)} — ${txt?.slice(0, 300)}`)
         }
         return (await r.json()) as T
     }

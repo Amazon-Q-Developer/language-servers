@@ -2197,7 +2197,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 expect(result).to.deep.equal(accepted ? prm : undefined)
                 expect(
                     info.calledWith(
-                        `OAuth: ignoring the resource metadata at ${pathAwarePrm}: its resource is not ${server.href}`
+                        `OAuth: ignoring the resource metadata at ${pathAwarePrm}: its resource is not the MCP server URL`
                     )
                 ).to.equal(!accepted)
             })
@@ -2256,10 +2256,63 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 )
                 expect(
                     info.calledWith(
-                        `OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at ${link} is not ${server.href}`
+                        `OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at ${link} is not the MCP server URL`
                     )
                 ).to.equal(!used)
             }
+        })
+    })
+
+    describe('log lines of discovery for an MCP server URL with a user name, a password and a query', () => {
+        const serverWithCredentials = new URL('https://alice:s3cret@mcp.example.com/mcp?api_key=k123')
+        const metadataOf = (resource: string) => ({ resource, authorization_servers: ['https://as.example.com'] })
+        let warn: sinon.SinonSpy
+
+        beforeEach(() => {
+            warn = sinon.spy(fakeLogger as any, 'warn')
+        })
+
+        /** Every log line, checked for the parts of the MCP server URL that are not its origin and path */
+        function logLines(): string[] {
+            const lines = [...info.getCalls(), ...warn.getCalls()].map(call => String(call.args[0]))
+            for (const line of lines) {
+                expect(line).to.not.match(/alice|s3cret|api_key|k123/)
+            }
+            return lines
+        }
+
+        it('logs a resource metadata link of the WWW-Authenticate header without them', async () => {
+            // The relative link resolves against the MCP server URL, so it carries the user name and password
+            serve(
+                {
+                    [pathAwarePrm]: metadataOf('https://other.example.com/mcp'),
+                    'https://alice:s3cret@mcp.example.com/prm': metadataOf('https://other.example.com/mcp'),
+                    'https://mcp.example.com/.well-known/oauth-authorization-server': {
+                        issuer: 'https://other.example.com',
+                        authorization_endpoint: 'https://mcp.example.com/authorize',
+                        token_endpoint: 'https://mcp.example.com/token',
+                    },
+                },
+                { 'www-authenticate': 'Bearer resource_metadata="/prm"' }
+            )
+
+            await (OAuthClient as any).discoverAS(serverWithCredentials)
+
+            expect(logLines()).to.include.members([
+                `OAuth: ignoring the resource metadata at ${pathAwarePrm}: its resource is not the MCP server URL`,
+                'OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at https://mcp.example.com/prm is not the MCP server URL',
+                'OAuth: ignoring the authorization server metadata at https://mcp.example.com/.well-known/oauth-authorization-server: its issuer is not https://mcp.example.com/',
+            ])
+        })
+
+        it('logs a failed request for a resource metadata link without them', async () => {
+            serve({}, { 'www-authenticate': 'Bearer resource_metadata="/prm"' })
+
+            await (OAuthClient as any).discoverAS(serverWithCredentials)
+
+            expect(logLines()).to.include(
+                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com/prm — '
+            )
         })
     })
 
