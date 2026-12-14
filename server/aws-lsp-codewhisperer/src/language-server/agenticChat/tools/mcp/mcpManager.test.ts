@@ -3746,6 +3746,22 @@ describe('consent gate for workspace-scoped MCP servers', () => {
             expect(showMessageStub.callCount).to.equal(1)
         })
 
+        it('waits for a prompt of the same configuration that is already open, without the queue', async () => {
+            const mgr = await buildPromptingMgr()
+            const first = ask(mgr, 'svc1')
+            await settle()
+            const takeQueue = sinon.spy(mgr, 'takeConsentPromptQueue')
+
+            const again = ask(mgr, 'svc1')
+            await settle()
+            answers[0]({ title: 'Allow for this server' })
+
+            expect((await again).outcome).to.equal('allowed')
+            expect((await first).outcome).to.equal('allowed')
+            expect(showMessageStub.callCount).to.equal(1)
+            sinon.assert.notCalled(takeQueue)
+        })
+
         it('does not ask again about a configuration that the user allowed before its approval was recorded', async () => {
             const mgr = await buildPromptingMgr()
 
