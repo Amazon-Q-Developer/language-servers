@@ -1853,6 +1853,9 @@ describe('isRemoteWindowsPath (UNC and device paths that are not checked on disk
         [share, [share], false],
         ['\\\\fileserver\\projects\\other\\notes.txt', [share], true],
         [`${share}\\..\\other\\notes.txt`, [share], true],
+        [`${share}\\..\\other`, [share], true],
+        ['\\\\fileserver\\projects', [share], true], // the folder above the workspace folder
+        [`${share}\\..cache\\x`, [share], false], // a folder name that starts with two periods
         ['\\\\host.invalid\\projects\\app\\notes.txt', [share], true], // same folder names, other host
     ]
     for (const [windowsPath, folders, expected] of cases) {
