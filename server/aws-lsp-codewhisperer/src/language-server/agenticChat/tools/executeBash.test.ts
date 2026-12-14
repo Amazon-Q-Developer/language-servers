@@ -2412,6 +2412,31 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             assert.equal(result.requiresAcceptance, false)
         })
 
+        it('requires acceptance for a word with a trailing period, an unclosed double quote, or such a cwd', async () => {
+            fs.writeFileSync(path.join(ws, '.env'), 'synthetic fixture only')
+            // shlex reads `'a"b'` as one token, and only cmd.exe reads the unclosed double quote
+            for (const command of ['type .env.', 'type "x', `type 'a"b'`]) {
+                assert.equal(
+                    (await requiresAcceptance(windowsExecuteBash, command, ws)).requiresAcceptance,
+                    true,
+                    command
+                )
+            }
+            // On this host, `app.` is a folder in the workspace, and `${ws}\app.` is a folder name outside it
+            fs.mkdirSync(path.join(ws, 'app.'))
+            for (const cwd of [`${ws}\\app.`, path.join(ws, 'app.')]) {
+                const result = await requiresAcceptance(windowsExecuteBash, 'dir', cwd)
+                assert.equal(result.requiresAcceptance, true, cwd)
+                assert.equal(result.approvalPaths, undefined, cwd)
+            }
+            // Control: the same commands on the module as loaded on this host
+            for (const command of ['type .env.', `type 'a"b'`]) {
+                assert.equal((await requiresAcceptance(ExecuteBash, command, ws)).requiresAcceptance, false, command)
+            }
+            const cwd = path.join(ws, 'app.')
+            assert.equal((await requiresAcceptance(ExecuteBash, 'dir', cwd)).requiresAcceptance, false, cwd)
+        })
+
         it('keeps the result on other platforms for a link to a UNC path string', async () => {
             // On Linux and macOS the target string is a relative name in the workspace folder.
             const result = await requiresAcceptance(ExecuteBash, 'type share-link', ws)
