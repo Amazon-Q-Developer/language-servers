@@ -1129,11 +1129,13 @@ export class McpEventHandler {
         if (!configPath) {
             return
         }
-        // addServer saves the entries that are in memory, so they go back before it runs
+        // addServer saves the entries that are in memory as they are, so they go back before it runs
         const undoRestore = McpManager.instance.getAgentConfigRestorer(serverName)
         restoreEntries()
         try {
-            await McpManager.instance.addServer(serverName, fields, configPath, configPath.endsWith('mcp.json'))
+            await McpManager.instance.addServer(serverName, fields, configPath, configPath.endsWith('mcp.json'), {
+                keepToolEntries: true,
+            })
         } catch (error) {
             undoRestore()
             this.#features.logging.error(`Failed to add back MCP server '${serverName}' after a failed edit: ${error}`)
