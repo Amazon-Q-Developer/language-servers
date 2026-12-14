@@ -66,6 +66,9 @@ A link named like a credential or an executable that points to an ordinary file 
 The additional relative-path detector requires a working directory and excludes flag-like tokens.
 It recognizes an argument when the argument contains a separator, has an extension, or names an existing filesystem entry.
 It uses `lstat` for the existence check, so dangling symlinks count as entries.
+A command without a working directory, or with an empty one, requires approval.
+Such a command runs in the language server's working directory, which the argument checks cannot resolve against.
+An approval of that prompt does not allow later commands.
 
 An ordinary file inside the workspace remains allowed. A link to an outside target requires approval.
 The existing command-category checks still require approval for mutation and destructive commands.
@@ -194,7 +197,6 @@ Run platform CI before merging. A Linux run does not establish Windows or macOS 
 
 ## Scope and limitations
 
-- The tool schema requires `cwd`, but the TypeScript interface permits its omission. Bare relative arguments without `cwd` retain their previous behavior.
 - Nonexistent names without separators or extensions are treated as text. Flag-like tokens are not handled as bare relative paths.
 - The shell parser and command classification are unchanged. This patch does not claim complete validation of shell expansion or command-specific option syntax.
 - Filesystem checks describe the state at approval time. They do not prevent a path from changing before execution.
