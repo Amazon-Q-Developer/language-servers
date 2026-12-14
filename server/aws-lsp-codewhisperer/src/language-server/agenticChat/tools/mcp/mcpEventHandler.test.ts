@@ -928,6 +928,145 @@ describe('McpEventHandler error handling', () => {
             })
         })
 
+        describe('a registry edit Save that cannot be saved, with the agent configs on disk', () => {
+            let tmpDir: string
+            let globalAgentPath: string
+            let workspaceAgentPath: string
+            let mgr: McpManager
+            let addRegistryServer: sinon.SinonStub
+            const fileEntry = { type: 'registry', env: { API_KEY: 'key-1' } }
+            const readGlobalAgentConfig = () => JSON.parse(fs.readFileSync(globalAgentPath, 'utf8'))
+
+            beforeEach(async () => {
+                tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpRegistryEdit-'))
+                const home = path.join(tmpDir, 'home')
+                const workspaceDir = path.join(tmpDir, 'repo')
+                features.workspace = {
+                    fs: {
+                        exists: (p: string) => Promise.resolve(fs.existsSync(p)),
+                        readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
+                        writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
+                        mkdir: (d: string, opts: any) =>
+                            Promise.resolve(fs.mkdirSync(d, { recursive: opts?.recursive })),
+                        getUserHomeDir: () => home,
+                    },
+                    getAllWorkspaceFolders: () => [{ uri: workspaceDir, name: 'repo' }],
+                }
+                globalAgentPath = getGlobalAgentConfigPath(home)
+                workspaceAgentPath = path.join(workspaceDir, '.amazonq', 'agents', 'default.json')
+                fs.mkdirSync(path.dirname(globalAgentPath), { recursive: true })
+                fs.mkdirSync(path.dirname(workspaceAgentPath), { recursive: true })
+                const agentConfig = {
+                    name: 'default',
+                    description: '',
+                    mcpServers: { srv: fileEntry, other: { command: 'uvx', args: [] } },
+                    tools: ['@srv/t1', '@other'],
+                    allowedTools: ['@srv/t1'],
+                    toolsSettings: {},
+                    resources: [],
+                }
+                fs.writeFileSync(globalAgentPath, JSON.stringify(agentConfig, null, 2))
+
+                sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
+                sinon.stub(McpManager.prototype as any, 'initOneServer').callsFake(async function (
+                    this: any,
+                    name: any
+                ) {
+                    this.setState(name, McpServerStatus.ENABLED, 0)
+                })
+                mgr = await McpManager.init([], features)
+                ;(mgr as any).mcpServers.set('srv', {
+                    command: 'npx',
+                    args: ['-y', '@example/srv@1.0.0'],
+                    __configPath__: globalAgentPath,
+                    __registryServer__: true,
+                    __additionalEnv__: { API_KEY: 'key-1' },
+                    __cachedVersion__: '1.0.0',
+                })
+                ;(mgr as any).serverNameMapping.set('srv', 'srv')
+                ;(mgr as any).agentConfig = JSON.parse(JSON.stringify(agentConfig))
+                ;(mgr as any).setState('srv', McpServerStatus.ENABLED, 0)
+                sinon.stub(mgr, 'getRegistryService').returns({
+                    isRegistryActive: () => true,
+                    getServerByName: () => ({
+                        name: 'srv',
+                        version: '1.0.0',
+                        packages: [{ registryType: 'npm', identifier: '@example/srv', transport: { type: 'stdio' } }],
+                    }),
+                } as any)
+                addRegistryServer = sinon.stub(mgr, 'addRegistryServer').callThrough()
+            })
+
+            afterEach(() => {
+                fs.rmSync(tmpDir, { recursive: true, force: true })
+            })
+
+            const saveSrv = (scope: string) =>
+                eventHandler.onMcpServerClick({
+                    id: 'save-mcp',
+                    title: 'srv',
+                    optionsValues: {
+                        name: 'srv',
+                        timeout: '60',
+                        scope,
+                        additional_env_variables: [{ env_var_name: 'API_KEY', env_var_value: 'key-2' }],
+                    },
+                } as any)
+
+            it('keeps the server in its file and in memory, ENABLED, when the agent config of the new scope does not parse', async () => {
+                fs.writeFileSync(workspaceAgentPath, '{"tools": [')
+                const removeServer = sinon.spy(mgr, 'removeServer')
+
+                const result: any = await saveSrv('workspace')
+
+                expect(result.header.status.title).to.match(/JSON/)
+                sinon.assert.notCalled(removeServer)
+                sinon.assert.notCalled(addRegistryServer)
+                expect(readGlobalAgentConfig().mcpServers.srv).to.deep.equal(fileEntry)
+                expect(readGlobalAgentConfig().tools).to.deep.equal(['@srv/t1', '@other'])
+                expect(mgr.getAllServerConfigs().get('srv')?.__additionalEnv__).to.deep.equal({ API_KEY: 'key-1' })
+                expect(mgr.getServerState('srv')?.status).to.equal(McpServerStatus.ENABLED)
+                expect(fs.readFileSync(workspaceAgentPath, 'utf8')).to.equal('{"tools": [')
+            })
+
+            it('puts the old server back in its file with its entries when the add after the removal fails', async () => {
+                addRegistryServer.onFirstCall().rejects(new Error('MCP: server is busy'))
+
+                const result: any = await saveSrv('global')
+
+                expect(result.header.status.title).to.equal('MCP: server is busy')
+                sinon.assert.calledTwice(addRegistryServer)
+                expect(addRegistryServer.secondCall.args.slice(2)).to.deep.equal([
+                    globalAgentPath,
+                    undefined,
+                    { API_KEY: 'key-1' },
+                    ['@srv/t1'],
+                    ['@srv/t1'],
+                ])
+                const saved = readGlobalAgentConfig()
+                expect(saved.mcpServers.srv).to.deep.equal(fileEntry)
+                expect(saved.tools).to.have.members(['@srv/t1', '@other'])
+                expect(saved.allowedTools).to.deep.equal(['@srv/t1'])
+                const restored = mgr.getAllServerConfigs().get('srv')
+                expect(restored).to.include({ command: 'npx', __registryServer__: true, __cachedVersion__: '1.0.0' })
+                expect(restored?.__additionalEnv__).to.deep.equal({ API_KEY: 'key-1' })
+            })
+
+            it('logs the failure when the old server cannot be put back either', async () => {
+                addRegistryServer.onFirstCall().rejects(new Error('MCP: server is busy'))
+                addRegistryServer.onSecondCall().rejects(new Error('MCP: still busy'))
+
+                await saveSrv('global')
+
+                sinon.assert.calledTwice(addRegistryServer)
+                expect(mgr.getAllServerConfigs().has('srv')).to.be.false
+                sinon.assert.calledWithMatch(
+                    features.logging.error,
+                    "Failed to add back MCP registry server 'srv' after a failed edit: Error: MCP: still busy"
+                )
+            })
+        })
+
         describe('server changes that a config file refuses', () => {
             const reason = 'The agent config was not saved because it is outside the workspace folder'
             let showMessage: sinon.SinonStub
@@ -1983,6 +2122,19 @@ describe('McpEventHandler error handling', () => {
             } finally {
                 delete features.lsp.window
             }
+        })
+
+        it('records no approval and installs nothing when the agent config does not parse', async () => {
+            const agentPath = getGlobalAgentConfigPath('/fake/home')
+            features.workspace.fs.readFile.withArgs(agentPath).resolves(Buffer.from('{"tools": ['))
+            await preview('docs-server 1.2.3')
+
+            const result = await confirm('docs-server')
+
+            sinon.assert.notCalled(recordApproval)
+            sinon.assert.notCalled(addRegistryServer)
+            expect(result.header.title).to.not.equal('docs-server')
+            sinon.assert.calledWith(features.workspace.fs.readFile, agentPath)
         })
 
         it('does not install the server when its approval cannot be recorded', async () => {

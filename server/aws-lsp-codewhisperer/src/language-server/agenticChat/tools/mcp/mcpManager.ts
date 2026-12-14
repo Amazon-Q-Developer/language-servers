@@ -2303,6 +2303,15 @@ export class McpManager {
         return this.agentConfig ? this.agentConfigRestorer(serverName) : () => {}
     }
 
+    /** The tools and allowedTools entries of a server in the agent config in memory, by its name in its config file */
+    public getServerToolEntries(serverName: string): { tools: string[]; allowedTools: string[] } {
+        const isServerEntry = (tool: string) => isPermissionForServer(tool, serverName)
+        return {
+            tools: this.agentConfig?.tools.filter(isServerEntry) ?? [],
+            allowedTools: this.agentConfig?.allowedTools.filter(isServerEntry) ?? [],
+        }
+    }
+
     /**
      * Returns a function that gives the agent config back the entries of one server that it has now: its mcpServers
      * entry and its tools and allowedTools entries. The entries of other servers stay as they are then.
