@@ -421,11 +421,11 @@ describe('OAuthClient request connections', function () {
     })
 
     describe('connectLookup()', () => {
-        function lookup(hostname: string, rs: URL, all: boolean): Promise<unknown[]> {
+        function lookup(hostname: string, rs: URL, all: boolean, family?: number | string): Promise<unknown[]> {
             return new Promise((resolve, reject) =>
                 (OAuthClient as any).connectLookup(rs, 'endpoint')(
                     hostname,
-                    { all },
+                    { all, family },
                     (error: Error | null, address: unknown, family?: number) =>
                         error ? reject(error) : resolve(all ? [address] : [address, family])
                 )
@@ -445,6 +445,52 @@ describe('OAuthClient request connections', function () {
                 ],
             ])
             assert.deepEqual(await lookup('auth.example.com', publicServer, false), ['93.184.216.35', 4])
+        })
+
+        for (const [family, expected] of [
+            [4, { address: '93.184.216.35', family: 4 }],
+            ['IPv4', { address: '93.184.216.35', family: 4 }],
+            [6, { address: '2606:4700::1111', family: 6 }],
+            ['IPv6', { address: '2606:4700::1111', family: 6 }],
+        ] as const) {
+            it(`passes only the addresses of family ${family} to the connection`, async () => {
+                resolveAs({
+                    'mcp.example.com': [['93.184.216.34']],
+                    'auth.example.com': [['93.184.216.35', '2606:4700::1111']],
+                })
+
+                assert.deepEqual(await lookup('auth.example.com', publicServer, true, family), [[expected]])
+                assert.deepEqual(await lookup('auth.example.com', publicServer, false, family), [
+                    expected.address,
+                    expected.family,
+                ])
+            })
+        }
+
+        it('passes every address when the family is 0', async () => {
+            resolveAs({ 'auth.example.com': [['93.184.216.35', '2606:4700::1111']] })
+
+            assert.deepEqual(await lookup('auth.example.com', publicServer, true, 0), [
+                [
+                    { address: '93.184.216.35', family: 4 },
+                    { address: '2606:4700::1111', family: 6 },
+                ],
+            ])
+        })
+
+        it('fails when the host name has no address of the family', async () => {
+            resolveAs({ 'auth.example.com': [['93.184.216.35']] })
+
+            await assert.rejects(lookup('auth.example.com', publicServer, true, 6), /ENOTFOUND auth\.example\.com/)
+        })
+
+        it('checks the addresses of every family, also when the connection uses one', async () => {
+            resolveAs({ 'auth.example.com': [['127.0.0.1', '2606:4700::1111']] })
+
+            await assert.rejects(
+                lookup('auth.example.com', publicServer, true, 6),
+                /^Error: OAuth: endpoint is on a loopback address/
+            )
         })
 
         it('does not check the host name of the MCP server against the scope of the MCP server', async () => {
