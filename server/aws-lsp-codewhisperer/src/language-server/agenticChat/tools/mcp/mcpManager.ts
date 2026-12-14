@@ -175,26 +175,34 @@ function isPlainCredential(credentials: string): boolean {
     }
 }
 
-/** A consent preview text, and whether it hides text that may not be a credential */
+/** A consent preview text, and what it hides that the prompt cannot show */
 interface ConsentPreview {
     text: string
-    ambiguous: boolean
+    /** It hides a user name and password that may not be a plain credential */
+    hidesCredential: boolean
+    /** It hides the authority of a URL that holds a backslash */
+    hidesAuthority: boolean
+}
+
+/** Whether a preview hides text that the prompt cannot show, so that the prompt cannot offer to allow it */
+function isAmbiguous(preview: ConsentPreview): boolean {
+    return preview.hidesCredential || preview.hidesAuthority
 }
 
 /** Every URL in a text with its user name and password replaced by {@link CREDENTIALS_MARKER} */
 function hideUrlCredentials(text: string): ConsentPreview {
-    let ambiguous = false
+    let hidesCredential = false
     const hidden = text.replace(URL_CREDENTIALS, (match, scheme: string, credentials: string) => {
         // 'scheme://@host' carries no credential, so it hides nothing and stays as it is
         if (credentials.length === 0) {
             return match
         }
         if (!isPlainCredential(credentials)) {
-            ambiguous = true
+            hidesCredential = true
         }
         return `${scheme}${CREDENTIALS_MARKER}@`
     })
-    return { text: hidden, ambiguous }
+    return { text: hidden, hidesCredential, hidesAuthority: false }
 }
 
 /** A URL with its user name and password replaced by a marker, or a placeholder when the text is not a URL */
@@ -203,24 +211,24 @@ function urlWithoutCredentials(text: string): ConsentPreview {
     // different hosts. Such a URL is shown without its authority and cannot be allowed.
     const written = URL_AUTHORITY.exec(text)
     if (written && written[2].includes('\\')) {
-        return { text: `${written[1]}${CREDENTIALS_MARKER}${written[3]}`, ambiguous: true }
+        return { text: `${written[1]}${CREDENTIALS_MARKER}${written[3]}`, hidesCredential: false, hidesAuthority: true }
     }
     let url: URL
     try {
         url = new URL(text)
     } catch {
-        return { text: '(not a URL)', ambiguous: false }
+        return { text: '(not a URL)', hidesCredential: false, hidesAuthority: false }
     }
     // Both halves are read before either is cleared, and in their escaped form, so isPlainCredential sees the
     // percent escapes that the URL parser preserved
     const credentials = url.password ? `${url.username}:${url.password}` : url.username
     if (credentials.length === 0) {
-        return { text: url.toString(), ambiguous: false }
+        return { text: url.toString(), hidesCredential: false, hidesAuthority: false }
     }
-    const ambiguous = !isPlainCredential(credentials)
+    const hidesCredential = !isPlainCredential(credentials)
     url.password = ''
     url.username = CREDENTIALS_MARKER
-    return { text: url.toString(), ambiguous }
+    return { text: url.toString(), hidesCredential, hidesAuthority: false }
 }
 
 /** A value from a config file in quotes, with the characters that showHiddenCharacters escapes escaped */
@@ -1227,7 +1235,11 @@ export class McpManager {
         )
         const indexValueWithoutCredentials = (value: string): ConsentPreview => {
             const urls = value.split(/\s+/).filter(Boolean).map(urlWithoutCredentials)
-            return { text: urls.map(url => url.text).join(' '), ambiguous: urls.some(url => url.ambiguous) }
+            return {
+                text: urls.map(url => url.text).join(' '),
+                hidesCredential: urls.some(url => url.hidesCredential),
+                hidesAuthority: urls.some(url => url.hidesAuthority),
+            }
         }
         const packageIndexPreviews = packageIndexes.map(([, value]) => indexValueWithoutCredentials(value))
         // The environment variables that the user added to a registry server (__additionalEnv__) win over the
@@ -1235,26 +1247,43 @@ export class McpManager {
         const userEnv = cfg.__additionalEnv__ ?? {}
         const isUserEnv = (name: string) => Object.prototype.hasOwnProperty.call(userEnv, name)
         const isUserIndexAmbiguous = packageIndexes.some(
-            ([name], i) => isUserEnv(name) && packageIndexPreviews[i].ambiguous
+            ([name], i) => isUserEnv(name) && isAmbiguous(packageIndexPreviews[i])
         )
         const isRegistryValueAmbiguous =
-            commandPreview.ambiguous ||
-            packageIndexes.some(([name], i) => !isUserEnv(name) && packageIndexPreviews[i].ambiguous)
+            isAmbiguous(commandPreview) ||
+            packageIndexes.some(([name], i) => !isUserEnv(name) && isAmbiguous(packageIndexPreviews[i]))
         const packageIndexLine =
             packageIndexPreviews.length > 0
                 ? `Package index: ${formatConsentPreview(packageIndexPreviews.map(preview => preview.text).join(', '), truncate)}\n`
                 : ''
-        // A preview that hides text which may not be a credential cannot be approved: the command that would
-        // run is not the command the prompt shows. The prompt drops its Allow action and only reports the
-        // server, so the answer can only be a refusal.
-        const isPreviewAmbiguous = commandPreview.ambiguous || packageIndexPreviews.some(p => p.ambiguous)
+        // A preview that hides text which it cannot show cannot be approved: the command that would run is not
+        // the command the prompt shows. The prompt drops its Allow action and only reports the server, so the
+        // answer can only be a refusal.
+        const previews = [commandPreview, ...packageIndexPreviews]
+        const isPreviewAmbiguous = previews.some(isAmbiguous)
+        const hidesCredential = previews.some(preview => preview.hidesCredential)
+        const hidesAuthority = previews.some(preview => preview.hidesAuthority)
         const ambiguousLine = isPreviewAmbiguous
-            ? `\nA URL above holds text in place of its user name and password that this prompt cannot show, ` +
-              `such as the shell syntax '$(…)', '\${…}' or a quoted word. The command that runs would ` +
-              `therefore differ from the command above, so this server cannot be allowed here.\n` +
+            ? `\n` +
+              (hidesCredential
+                  ? `A URL above holds text in place of its user name and password that this prompt cannot show, ` +
+                    `such as the shell syntax '$(…)', '\${…}' or a quoted word. `
+                  : '') +
+              (hidesAuthority
+                  ? `A URL above has a backslash in its user name, password, host or port, which this prompt ` +
+                    `cannot show exactly, so that part of the URL is shown as '${CREDENTIALS_MARKER}'. `
+                  : '') +
+              `The command that runs would therefore differ from the command above, so this server cannot be ` +
+              `allowed here.\n` +
               (cfg.__registryServer__ !== true
-                  ? `Remove the credential from the URL in the configuration file and save it again. A package ` +
-                    `index set through an environment variable is checked the same way.\n`
+                  ? (hidesCredential
+                        ? `Remove the credential from the URL in the configuration file and save it again. `
+                        : '') +
+                    (hidesAuthority
+                        ? `Remove the backslash from the user name, password, host or port of the URL in the ` +
+                          `configuration file and save it again. `
+                        : '') +
+                    `A package index set through an environment variable is checked the same way.\n`
                   : (isRegistryValueAmbiguous
                         ? `This value comes from your MCP registry, so it cannot be corrected from here. ` +
                           `Report it to whoever publishes the server, or install the server from a configuration ` +
@@ -1351,7 +1380,7 @@ export class McpManager {
                 // missing part of itself.
                 this.features.logging.warn(
                     `MCP: refused an allow answer for ${scope.kind} server '${serverName}' because its command ` +
-                        `preview hides text that may not be a credential`
+                        `preview hides text that it cannot show`
                 )
                 this.rememberConsentAnswer(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants), false)
                 return { outcome: 'denied', toolGrants }
