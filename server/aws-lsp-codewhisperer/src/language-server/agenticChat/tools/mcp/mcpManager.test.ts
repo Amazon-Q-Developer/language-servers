@@ -7471,3 +7471,172 @@ describe('tool descriptions from an MCP server', () => {
         expect(tool?.description).to.equal('Reads notes \u26A0\uFE0F')
     })
 })
+
+describe('changes of a server from an mcp.json whose agent config is invalid or fails to save', () => {
+    let tmpDir: string
+    let mcpJsonPath: string
+    let agentPath: string
+    let mcpJsonBefore: string
+    let client: Client
+    let close: sinon.SinonStub
+
+    const writeFiles = (agentConfigText: string) => {
+        const amazonq = path.join(tmpDir, 'ws', '.amazonq')
+        fs.mkdirSync(path.join(amazonq, 'agents'), { recursive: true })
+        mcpJsonPath = path.join(amazonq, 'mcp.json')
+        agentPath = path.join(amazonq, 'agents', 'default.json')
+        // Written as mutateConfigFile writes it, so an undone change gives the same bytes
+        mcpJsonBefore = JSON.stringify({ mcpServers: { x: { command: 'npx', args: ['x'] } } }, null, 2)
+        fs.writeFileSync(mcpJsonPath, mcpJsonBefore)
+        fs.writeFileSync(agentPath, agentConfigText)
+    }
+
+    async function startManager(): Promise<any> {
+        const wsRoot = path.join(tmpDir, 'ws')
+        const mgr: any = await McpManager.init([], {
+            ...features,
+            workspace: {
+                fs: {
+                    exists: (p: string) => Promise.resolve(fs.existsSync(p)),
+                    readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
+                    writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
+                    mkdir: (d: string, opts: any) => Promise.resolve(fs.mkdirSync(d, { recursive: opts?.recursive })),
+                    getUserHomeDir: () => path.join(tmpDir, 'home'),
+                },
+                getUserHomeDir: () => path.join(tmpDir, 'home'),
+                getAllWorkspaceFolders: () => [{ uri: pathToFileURL(wsRoot).href, name: 'ws' }],
+            },
+        } as any)
+        client = new Client({ name: 'c', version: 'v' })
+        close = sinon.stub(client, 'close').resolves()
+        mgr.clients.set('x', client)
+        mgr.mcpServers.set('x', { command: 'npx', args: ['x'], __configPath__: mcpJsonPath })
+        mgr.serverNameMapping.set('x', 'x')
+        mgr.agentConfig = {
+            name: 'default',
+            description: '',
+            mcpServers: {},
+            tools: ['@x', '@other'],
+            allowedTools: ['@x/tool'],
+            toolsSettings: {},
+            resources: [],
+        }
+        mgr.mcpServerPermissions.set('x', { enabled: true, toolPerms: {} })
+        mgr.setState('x', McpServerStatus.ENABLED, 1)
+        return mgr
+    }
+
+    const rejectionOf = (promise: Promise<unknown>) =>
+        promise.then(
+            () => undefined,
+            (e: Error) => e
+        )
+
+    const expectUnchanged = (mgr: any) => {
+        expect(fs.readFileSync(mcpJsonPath, 'utf8')).to.equal(mcpJsonBefore)
+        expect(mgr.getServerState('x')?.status).to.equal(McpServerStatus.ENABLED)
+        expect(mgr.clients.get('x')).to.equal(client)
+        sinon.assert.notCalled(close)
+        expect(mgr.agentConfig.tools).to.deep.equal(['@x', '@other'])
+        expect(mgr.agentConfig.allowedTools).to.deep.equal(['@x/tool'])
+    }
+
+    beforeEach(() => {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpInvalidAgent-'))
+        sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
+    })
+
+    afterEach(async () => {
+        sinon.restore()
+        try {
+            await McpManager.instance.close()
+        } catch {}
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
+    describe('with an agent config that cannot be parsed', () => {
+        beforeEach(() => writeFiles('{"tools": ['))
+
+        it('removes nothing and leaves the server running', async () => {
+            const mgr = await startManager()
+
+            const error = await rejectionOf(mgr.removeServer('x'))
+
+            expect(error).to.be.instanceOf(SyntaxError)
+            expectUnchanged(mgr)
+            expect(mgr.getAllServerConfigs().has('x')).to.be.true
+        })
+
+        it('adds no server to the mcp.json', async () => {
+            const mgr = await startManager()
+
+            const error = await rejectionOf(mgr.addServer('y', { command: 'uvx', args: [] }, mcpJsonPath, true))
+
+            expect(error).to.be.instanceOf(SyntaxError)
+            expectUnchanged(mgr)
+            expect(mgr.getAllServerConfigs().has('y')).to.be.false
+        })
+
+        it('does not disable the server', async () => {
+            const mgr = await startManager()
+
+            const error = await rejectionOf(mgr.updateServerPermission('x', { enabled: false, toolPerms: {} }))
+
+            expect(error).to.be.instanceOf(SyntaxError)
+            expectUnchanged(mgr)
+            expect(mgr.getMcpServerPermissions('x')?.enabled).to.be.true
+        })
+    })
+
+    describe('with an agent config save that fails after the mcp.json was written', () => {
+        beforeEach(() => writeFiles('{}'))
+
+        it('puts the server back into the mcp.json and leaves it running when it is removed', async () => {
+            const mgr = await startManager()
+            sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').rejects(new Error('disk full'))
+
+            const error = await rejectionOf(mgr.removeServer('x'))
+
+            expect(error?.message).to.equal('disk full')
+            expectUnchanged(mgr)
+        })
+
+        it('takes the new server out of the mcp.json again when it is added', async () => {
+            const mgr = await startManager()
+            sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').rejects(new Error('disk full'))
+
+            const error = await rejectionOf(mgr.addServer('y', { command: 'uvx', args: [] }, mcpJsonPath, true))
+
+            expect(error?.message).to.equal('disk full')
+            expect(JSON.parse(fs.readFileSync(mcpJsonPath, 'utf8'))).to.deep.equal(JSON.parse(mcpJsonBefore))
+            expect(mgr.getAllServerConfigs().has('y')).to.be.false
+        })
+
+        it("restores only the failed server's entries and keeps a change of another server made meanwhile", async () => {
+            const mgr = await startManager()
+            sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').callsFake(async () => {
+                // A permission change of another server is saved while this add runs
+                mgr.agentConfig.allowedTools.push('@other/tool')
+                throw new Error('disk full')
+            })
+
+            await rejectionOf(mgr.addServer('y', { command: 'uvx', args: [] }, agentPath))
+
+            expect(mgr.agentConfig.allowedTools).to.deep.equal(['@x/tool', '@other/tool'])
+            expect(mgr.agentConfig.tools).to.deep.equal(['@x', '@other'])
+            expect(mgr.agentConfig.mcpServers).to.not.have.property('y')
+        })
+    })
+
+    it('throws instead of reporting a server that it did not add', async () => {
+        writeFiles('{}')
+        const mgr = await startManager()
+        const handleError = sinon.spy(mgr, 'handleError')
+
+        const error = await rejectionOf(mgr.addServer('x', { command: 'uvx', args: [] }, agentPath))
+
+        expect(error?.message).to.equal("MCP: server 'x' already exists")
+        sinon.assert.notCalled(handleError)
+        expect(mgr.getAllServerConfigs().get('x')?.command).to.equal('npx')
+    })
+})

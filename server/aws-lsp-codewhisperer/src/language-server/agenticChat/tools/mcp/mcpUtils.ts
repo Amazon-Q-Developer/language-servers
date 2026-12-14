@@ -1502,9 +1502,37 @@ export async function saveAgentConfig(
         await workspace.fs.writeFile(target, JSON.stringify(config, null, 2))
         logging.info(`Saved agent config to ${configPath}`)
     } catch (err: any) {
-        logging.error(`Failed to save agent config to ${configPath}: ${err.message}`)
+        // checkConfigWrite logs a refusal as a warning
+        if (!(err instanceof ConfigWriteRefusedError)) {
+            logging.error(`Failed to save agent config to ${configPath}: ${err.message}`)
+        }
         throw err
     }
+}
+
+/**
+ * Reads the agent config at `configPath` as saveServerSpecificAgentConfig reads it before a change. Throws what that
+ * save throws for the file: a read error other than a missing file, a parse error, or a file that is not a JSON
+ * object. A missing file gives the default config.
+ */
+export async function readAgentConfigToChange(workspace: Workspace, configPath: string): Promise<AgentConfig> {
+    let existingConfig: AgentConfig
+    try {
+        const raw = await workspace.fs.readFile(configPath)
+        existingConfig = JSON.parse(raw.toString())
+    } catch (err: any) {
+        // Only a missing file starts from the default config. Any other read or parse error fails the save,
+        // so the file is not replaced.
+        if (err?.code !== 'ENOENT') {
+            throw err
+        }
+        existingConfig = JSON.parse(DEFAULT_AGENT_RAW)
+    }
+    // A file that is not a JSON object has no lists to change, and writing it would not keep the change
+    if (!existingConfig || typeof existingConfig !== 'object' || Array.isArray(existingConfig)) {
+        throw new Error('The agent config is not a JSON object')
+    }
+    return existingConfig
 }
 
 /**
@@ -1525,23 +1553,7 @@ export async function saveServerSpecificAgentConfig(
         const target = await checkAgentConfigWrite(workspace, logging, configPath)
         await workspace.fs.mkdir(path.dirname(target), { recursive: true })
 
-        // Read existing config
-        let existingConfig: AgentConfig
-        try {
-            const raw = await workspace.fs.readFile(target)
-            existingConfig = JSON.parse(raw.toString())
-        } catch (err: any) {
-            // Only a missing file starts from the default config. Any other read or parse error fails the save,
-            // so the file is not replaced.
-            if (err?.code !== 'ENOENT') {
-                throw err
-            }
-            existingConfig = JSON.parse(DEFAULT_AGENT_RAW)
-        }
-        // A file that is not a JSON object has no lists to change, and writing it would not keep the change
-        if (!existingConfig || typeof existingConfig !== 'object' || Array.isArray(existingConfig)) {
-            throw new Error('The agent config is not a JSON object')
-        }
+        const existingConfig = await readAgentConfigToChange(workspace, target)
 
         // Remove existing server tools from arrays. Loading skips a list that is not an array, so such a list is
         // written again as an empty one. An entry that is not a string stays as it is: loading skips it, and this
@@ -1572,7 +1584,10 @@ export async function saveServerSpecificAgentConfig(
         await workspace.fs.writeFile(target, JSON.stringify(existingConfig, null, 2))
         logging.info(`Saved server-specific agent config for ${serverName} to ${configPath}`)
     } catch (err: any) {
-        logging.error(`Failed to save server-specific agent config to ${configPath}: ${err.message}`)
+        // checkConfigWrite logs a refusal as a warning
+        if (!(err instanceof ConfigWriteRefusedError)) {
+            logging.error(`Failed to save server-specific agent config to ${configPath}: ${err.message}`)
+        }
         throw err
     }
 }

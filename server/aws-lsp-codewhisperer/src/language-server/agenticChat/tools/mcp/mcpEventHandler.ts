@@ -20,6 +20,7 @@ import {
     getAgentConfigPathForMcpConfig,
     getGlobalAgentConfigPath,
     getWorkspaceAgentConfigPaths,
+    readAgentConfigToChange,
     sanitizeName,
     normalizePathFromUri,
     getWorkspaceMcpConfigPaths,
@@ -90,11 +91,11 @@ export class McpEventHandler {
 
     /**
      * Whether `name` names a stored server other than the one on the edit form, as written or after sanitizing,
-     * because servers are stored under their sanitized names
+     * because servers are stored under their sanitized names. Only the name that the edited server is stored under
+     * is its own: after an unsaved rename, a server that appears under the new name is another server.
      */
     #isOtherServerName(name: string, servers: Map<string, MCPServerConfig>, editedServerName?: string): boolean {
-        const edited =
-            editedServerName === undefined ? [] : [editedServerName, this.#storedServerName(editedServerName)]
+        const edited = editedServerName === undefined ? [] : [this.#storedServerName(editedServerName)]
         const collides = (candidate: string) => !edited.includes(candidate) && servers.has(candidate)
         return collides(name) || collides(sanitizeName(name))
     }
@@ -779,12 +780,13 @@ export class McpEventHandler {
                         errors.push(`Server name "${values.name}" already exists`)
                     }
                 } else {
-                    // A new server may take the name of a server that is not enabled, such as one that failed to
-                    // start when it was added and that the user saves again
+                    // A new server takes no name of another server, in any state. The exception is a server that this
+                    // form added in this session and that failed to start, which the user saves again.
+                    const isFailedAdd = (name: string) =>
+                        this.#newlyAddedServers.has(values.name) &&
+                        McpManager.instance.getServerState(name)?.status === McpServerStatus.FAILED
                     const taken = [values.name, sanitizeName(values.name)].some(
-                        name =>
-                            existingServers.has(name) &&
-                            McpManager.instance.getServerState(name)?.status === McpServerStatus.ENABLED
+                        name => existingServers.has(name) && !isFailedAdd(name)
                     )
                     if (taken) {
                         errors.push(`Server name "${values.name}" already exists`)
@@ -1008,13 +1010,23 @@ export class McpEventHandler {
                     if (isLegacyMcpServer) {
                         await checkMcpConfigWrite(this.#features.workspace, this.#features.logging, configPath)
                     }
-                    await checkAgentConfigWrite(
+                    const newAgentPath = isLegacyMcpServer ? getAgentConfigPathForMcpConfig(configPath) : configPath
+                    await checkAgentConfigWrite(this.#features.workspace, this.#features.logging, newAgentPath)
+                    await readAgentConfigToChange(
                         this.#features.workspace,
-                        this.#features.logging,
-                        isLegacyMcpServer ? getAgentConfigPathForMcpConfig(configPath) : configPath
+                        normalizePathFromUri(newAgentPath, this.#features.logging)
                     )
+                    const oldName = McpManager.instance.getConfiguredServerName(serverToRemove)
                     await McpManager.instance.removeServer(serverToRemove)
-                    await McpManager.instance.addServer(serverName, config, configPath, isLegacyMcpServer)
+                    try {
+                        await McpManager.instance.addServer(serverName, config, configPath, isLegacyMcpServer)
+                    } catch (error) {
+                        // The edit was not saved: add the old server back
+                        if (serverConfig) {
+                            await this.#addRemovedServerBack(oldName, serverConfig)
+                        }
+                        throw error
+                    }
                 } catch (error) {
                     this.#features.logging.error(`McpManager operation failed: ${error}`)
                     throw error
@@ -1077,9 +1089,8 @@ export class McpEventHandler {
                 this.#features.logging.error(`McpManager not initialized for removeServerFromConfigFile: ${error}`)
             }
 
-            if (this.#newlyAddedServers.has(serverName)) {
-                this.#newlyAddedServers.delete(serverName)
-            }
+            // A server that this add form added and that failed stays in #newlyAddedServers, so that the user can
+            // save the add form again under the same name
 
             // Stay on add/edit page and show error to user
             // Keep isProgrammaticChange true during error handling to prevent file watcher triggers
@@ -1102,6 +1113,23 @@ export class McpEventHandler {
 
             // Go to tools permissions page
             return this.#handleOpenMcpServer({ id: 'open-mcp-server', title: sanitizedServerName })
+        }
+    }
+
+    /**
+     * Adds a server that an edit removed back to the config file it came from, after the edited server could not be
+     * added. Best effort: a failure is logged. The server gets its whole-server tool entry, and a workspace server
+     * asks for consent again, because the removal removed its approval.
+     */
+    async #addRemovedServerBack(serverName: string, cfg: MCPServerConfig): Promise<void> {
+        const { __configPath__: configPath, ...fields } = cfg
+        if (!configPath) {
+            return
+        }
+        try {
+            await McpManager.instance.addServer(serverName, fields, configPath, configPath.endsWith('mcp.json'))
+        } catch (error) {
+            this.#features.logging.error(`Failed to add back MCP server '${serverName}' after a failed edit: ${error}`)
         }
     }
 
@@ -1228,16 +1256,19 @@ export class McpEventHandler {
         this.#isProgrammaticChange = true
 
         try {
-            const perm = mcpManager.getMcpServerPermissions(serverName)!
-            perm.enabled = true
-            perm.__configPath__ = agentPath
+            // A copy, so the stored permission changes only when updateServerPermission saves it
+            const perm = {
+                ...mcpManager.getMcpServerPermissions(serverName)!,
+                enabled: true,
+                __configPath__: agentPath,
+            }
             await mcpManager.updateServerPermission(serverName, perm)
             this.#emitMCPConfigEvent()
             this.#releaseProgrammaticAfterDebounce()
         } catch (error) {
             this.#features.logging.error(`Failed to enable MCP server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
-            await this.#showRefusedConfigWrite(error)
+            await this.#showChangeError(error)
         }
         return { id: params.id }
     }
@@ -1262,16 +1293,19 @@ export class McpEventHandler {
         // Set flag to ignore file changes during permission update
         this.#isProgrammaticChange = true
         try {
-            const perm = mcpManager.getMcpServerPermissions(serverName)!
-            perm.enabled = false
-            perm.__configPath__ = agentPath
+            // A copy, so the stored permission changes only when updateServerPermission saves it
+            const perm = {
+                ...mcpManager.getMcpServerPermissions(serverName)!,
+                enabled: false,
+                __configPath__: agentPath,
+            }
             await mcpManager.updateServerPermission(serverName, perm)
             this.#emitMCPConfigEvent()
             this.#releaseProgrammaticAfterDebounce()
         } catch (error) {
             this.#features.logging.error(`Failed to disable MCP server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
-            await this.#showRefusedConfigWrite(error)
+            await this.#showChangeError(error)
         }
 
         return { id: params.id }
@@ -1301,7 +1335,7 @@ export class McpEventHandler {
         } catch (error) {
             this.#features.logging.error(`Failed to delete MCP server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
-            await this.#showRefusedConfigWrite(error)
+            await this.#showChangeError(error)
             return { id: params.id }
         }
     }
@@ -1855,16 +1889,26 @@ export class McpEventHandler {
     }
 
     /**
-     * Tells the user that a delete, enable, disable, or permission change was not made because a config file may not
-     * be written. The add and edit forms show such an error on the form, but these actions have no form, and the
-     * server keeps its state, so its status does not show the error either. Other errors are only logged.
+     * Tells the user that a permission change or a registry install was not made because a config file may not be
+     * written. The add and edit forms show such an error on the form, but these actions have no form, and the server
+     * keeps its state, so its status does not show the error either. Other errors are only logged.
      */
     async #showRefusedConfigWrite(error: unknown): Promise<void> {
-        if (!(error instanceof ConfigWriteRefusedError)) {
-            return
+        if (error instanceof ConfigWriteRefusedError) {
+            await this.#showChangeError(error)
         }
+    }
+
+    /**
+     * Tells the user why a delete, enable or disable did not change the server, with the text that Save shows on its
+     * form for any error
+     */
+    async #showChangeError(error: unknown): Promise<void> {
         try {
-            await this.#features.lsp.window.showMessage({ type: MessageType.Error, message: error.message })
+            await this.#features.lsp.window.showMessage({
+                type: MessageType.Error,
+                message: error instanceof Error ? error.message : String(error),
+            })
         } catch (showError) {
             this.#features.logging.error(`Failed to show why the MCP server change was not saved: ${showError}`)
         }
@@ -2586,6 +2630,8 @@ export class McpEventHandler {
         this.#isProgrammaticChange = true
 
         try {
+            // An install that cannot be saved records no approval
+            await checkAgentConfigWrite(this.#features.workspace, this.#features.logging, agentPath)
             // The user approved this configuration in the preview. Later changes in the registry need approval again
             // before the server starts.
             await McpManager.instance.recordRegistryServerApproval(serverName, config, agentPath)
@@ -2595,6 +2641,7 @@ export class McpEventHandler {
         } catch (error) {
             this.#features.logging.error(`Failed to install registry server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
+            await this.#showRefusedConfigWrite(error)
             return this.#handleShowRegistryServers(params)
         }
     }
