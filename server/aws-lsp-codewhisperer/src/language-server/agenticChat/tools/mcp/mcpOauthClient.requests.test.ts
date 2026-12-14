@@ -744,3 +744,99 @@ describe('OAuthClient scope of the MCP server', function () {
         sinon.assert.calledTwice(connect)
     })
 })
+
+describe('OAuthClient connect timeout', function () {
+    this.timeout(10_000)
+
+    const rs = new URL('http://localhost:3000/mcp')
+    let listener: net.Server
+    let port: number
+    let sockets: net.Socket[]
+    let connected: Promise<net.Socket>
+    let clock: sinon.SinonFakeTimers
+
+    beforeEach(async () => {
+        sockets = []
+        let onConnection: (socket: net.Socket) => void
+        connected = new Promise(resolve => (onConnection = resolve))
+        // Accepts connections and never answers
+        listener = net.createServer(socket => {
+            sockets.push(socket)
+            socket.on('error', () => {})
+            onConnection(socket)
+        })
+        await new Promise<void>((resolve, reject) => {
+            listener.once('error', reject)
+            listener.listen(0, '127.0.0.1', resolve)
+        })
+        port = (listener.address() as AddressInfo).port
+        OAuthClient.initialize({} as any, { info: () => {}, warn: () => {} } as any, {} as any)
+        clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    })
+
+    afterEach(async () => {
+        clock.restore()
+        sinon.restore()
+        sockets.forEach(socket => socket.destroy())
+        await new Promise<void>(resolve => listener.close(() => resolve()))
+    })
+
+    function closed(socket: net.Socket): Promise<void> {
+        return new Promise(resolve => (socket.destroyed ? resolve() : socket.once('close', () => resolve())))
+    }
+
+    it('fails an HTTPS request whose TLS handshake does not complete in 10 seconds', async () => {
+        const request = (OAuthClient as any).fetchCompat(
+            `https://127.0.0.1:${port}/token`,
+            { method: 'POST', redirect: 'error' },
+            rs,
+            'token endpoint'
+        )
+        const socket = await connected
+
+        clock.tick(9_999)
+        clock.tick(1)
+
+        await assert.rejects(request, /^Error: OAuth: could not connect to the token endpoint in time$/)
+        await closed(socket)
+    })
+
+    it('does not time out a request after its connection completes', async () => {
+        const answered = new Promise<http.ServerResponse>(resolve => {
+            listener.removeAllListeners('connection')
+            const server = http.createServer((req, res) => {
+                req.resume()
+                resolve(res)
+            })
+            listener.on('connection', socket => {
+                sockets.push(socket)
+                server.emit('connection', socket)
+            })
+        })
+        const request = (OAuthClient as any).fetchCompat(
+            `http://127.0.0.1:${port}/meta`,
+            { redirect: 'manual' },
+            rs,
+            'resource metadata'
+        )
+        const res = await answered
+
+        clock.tick(10_000)
+        res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}')
+
+        const response = await request
+        assert.equal(response.status, 200)
+        assert.deepEqual(await response.json(), { ok: true })
+    })
+
+    it('returns no address when the checked connection to the MCP server does not complete in 10 seconds', async () => {
+        resolveAs({ 'mcp.example.test': [['127.0.0.1']] })
+
+        const address = (OAuthClient as any).checkedServerAddress(new URL(`https://mcp.example.test:${port}/mcp`))
+        const socket = await connected
+        clock.tick(10_000)
+
+        assert.equal(await address, undefined)
+        await closed(socket)
+    })
+})
