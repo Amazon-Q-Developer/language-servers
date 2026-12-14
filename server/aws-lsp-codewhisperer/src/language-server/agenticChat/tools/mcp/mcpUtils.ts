@@ -1201,7 +1201,7 @@ export type AgentConfigLocation = { kind: 'global' } | { kind: 'workspace'; fold
 
 /** Whether `agentPath` is the global agent config, which only the user writes */
 function isGlobalAgentConfigPath(workspace: Workspace, agentPath: string): boolean {
-    return isSamePath(
+    return isSameConfigPath(
         normalizePathFromUri(agentPath),
         normalizePathFromUri(getGlobalAgentConfigPath(workspace.fs.getUserHomeDir()))
     )
@@ -1329,7 +1329,7 @@ async function checkConfigWrite(
     kind: ConfigKind
 ): Promise<string> {
     const normalizedPath = normalizePathFromUri(configPath, logging)
-    if (isSamePath(normalizedPath, normalizePathFromUri(globalPath))) {
+    if (isSameConfigPath(normalizedPath, normalizePathFromUri(globalPath))) {
         return configPath
     }
     const openFolders =
@@ -1836,12 +1836,19 @@ function permissionPathKey(configPath: string): string {
  * paths that the language server builds, such as those of getWorkspaceAgentConfigPaths.
  */
 export function isGlobalConfigPath(configPath: string, homeDir: string): boolean {
-    const key = permissionPathKey(configPath)
     return [
         getGlobalMcpConfigPath(homeDir),
         getGlobalAgentConfigPath(homeDir),
         getGlobalPersonaConfigPath(homeDir),
-    ].some(globalPath => permissionPathKey(globalPath) === key)
+    ].some(globalPath => isSameConfigPath(globalPath, configPath))
+}
+
+/**
+ * Whether two config file paths are the same as text after path.normalize, ignoring case on win32 only. The
+ * loaders and the config write checks compare a path with a global config path this way, so they agree about it.
+ */
+function isSameConfigPath(left: string, right: string): boolean {
+    return permissionPathKey(left) === permissionPathKey(right)
 }
 
 /** The agent config that holds the permissions of a server, or of the servers that a config file declares */

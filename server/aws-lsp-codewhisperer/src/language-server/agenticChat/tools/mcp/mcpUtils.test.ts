@@ -23,6 +23,7 @@ import {
     normalizePathFromUri,
     saveAgentConfig,
     saveServerSpecificAgentConfig,
+    checkAgentConfigWrite,
     checkMcpConfigWrite,
     ConfigWriteRefusedError,
     setConfigPathsOfLoadedServers,
@@ -2481,7 +2482,7 @@ describe('saveServerSpecificAgentConfig', () => {
         expect(fs.readFileSync(outsideFile, 'utf-8')).to.equal(original)
     })
 
-    it('writes the global agent config when its path differs only in letter case on macOS', async () => {
+    it('checks a path that differs from the global agent config only in letter case on macOS as another file, as the loader does', async () => {
         const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
         Object.defineProperty(process, 'platform', { value: 'darwin' })
         try {
@@ -2491,17 +2492,23 @@ describe('saveServerSpecificAgentConfig', () => {
             // getUserHomeDir() is tmpDir/home (set in beforeEach); this path differs from it only in letter case
             const configPath = getGlobalAgentConfigPath(path.join(tmpDir, 'HOME'))
 
-            await saveServerSpecificAgentConfig(
-                workspace,
-                logger,
-                'testServer',
-                { command: 'c' },
-                ['@testServer'],
-                [],
-                configPath
-            )
+            let error: unknown
+            try {
+                await saveServerSpecificAgentConfig(
+                    workspace,
+                    logger,
+                    'testServer',
+                    { command: 'c' },
+                    ['@testServer'],
+                    [],
+                    configPath
+                )
+            } catch (e) {
+                error = e
+            }
 
-            expect(fs.existsSync(configPath)).to.be.true
+            expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+            expect(fs.existsSync(configPath)).to.be.false
         } finally {
             Object.defineProperty(process, 'platform', platform)
         }
@@ -3579,6 +3586,38 @@ describe('isGlobalConfigPath()', () => {
         for (const value of ['linux', 'darwin']) {
             Object.defineProperty(process, 'platform', { value })
             expect(isGlobalConfigPath(otherCase, home), value).to.be.false
+        }
+    })
+
+    it('agrees with the config write checks about a global path in another case', async () => {
+        const workspace: any = {
+            fs: { getUserHomeDir: () => home },
+            getAllWorkspaceFolders: () => [],
+        }
+        const logger: any = { warn: () => {}, info: () => {}, error: () => {}, debug: () => {} }
+        const checks = [
+            {
+                otherCase: path.join(path.dirname(getGlobalAgentConfigPath(home)), 'DEFAULT.json'),
+                check: checkAgentConfigWrite,
+            },
+            {
+                otherCase: path.join(path.dirname(getGlobalMcpConfigPath(home)), 'MCP.json'),
+                check: checkMcpConfigWrite,
+            },
+        ]
+
+        for (const value of ['win32', 'darwin', 'linux']) {
+            Object.defineProperty(process, 'platform', { value })
+            for (const { otherCase, check } of checks) {
+                let writeAllowed: boolean
+                try {
+                    writeAllowed = (await check(workspace, logger, otherCase)) === otherCase
+                } catch {
+                    writeAllowed = false
+                }
+                expect(isGlobalConfigPath(otherCase, home), `${value}: ${otherCase}`).to.equal(writeAllowed)
+                expect(writeAllowed, `${value}: ${otherCase}`).to.equal(value === 'win32')
+            }
         }
     })
 })
