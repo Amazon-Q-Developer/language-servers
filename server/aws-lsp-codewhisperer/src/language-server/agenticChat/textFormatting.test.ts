@@ -40,7 +40,9 @@ describe('textFormatting', () => {
                 ['echo a\u2028ls b\u2029', 'echo a\\u2028ls b\\u2029'],
                 // Spaces other than U+0020
                 ['ls ./build\u00A0x \u3000y', 'ls ./build\\u00A0x \\u3000y'],
+                // Control characters
                 ['echo \u001B[2Jdone\u0007\u0000', 'echo \\u001B[2Jdone\\u0007\\u0000'],
+                // Hangul fillers and variation selector 16, which are default ignorable characters
                 ['echo \u3164 \u115F \uFE0F', 'echo \\u3164 \\u115F \\uFE0F'],
                 // The braille blank, which shows as a space, private use and unassigned code points, whose look
                 // depends on the font, and a lone surrogate

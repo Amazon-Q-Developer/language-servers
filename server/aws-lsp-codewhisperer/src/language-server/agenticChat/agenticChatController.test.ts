@@ -5467,7 +5467,7 @@ ${' '.repeat(8)}}
             assert.strictEqual(card.body, `${fence}shell\n${command}\n${fence}`)
         })
 
-        it('shows hidden characters of the command as escapes in the approval card and runs the command unchanged', async () => {
+        it('shows hidden characters of an executeBash command as escapes in its card and runs the command unchanged', async () => {
             const hiddenCommand = 'echo one \u202Eowt\u200B'
             ;(testFeatures.agent.getTools as sinon.SinonStub).returns([
                 { toolSpecification: { name: 'executeBash', description: 'Run command' } },
