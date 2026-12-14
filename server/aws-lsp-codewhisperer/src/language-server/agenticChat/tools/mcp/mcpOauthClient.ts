@@ -141,6 +141,9 @@ function ipv6Scope(g: number[]): AddressScope {
     if (g.slice(0, 7).every(x => x === 0) && g[7] === 1) {
         return 'loopback'
     }
+    if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) {
+        return 'blocked' // local-use NAT64 (64:ff9b:1::/48)
+    }
     const embedsIPv4 =
         (g.slice(0, 5).every(x => x === 0) && (g[5] === 0xffff || g[5] === 0)) || // IPv4-mapped and IPv4-compatible
         (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every(x => x === 0)) // NAT64
@@ -1140,8 +1143,9 @@ export class OAuthClient {
      * The lookup of the connection of a request for the MCP server at `rs`. It resolves the host name once and
      * passes the addresses to the connection only if assertAllowedScopes allows them, so the request connects only
      * to addresses that passed the check. The host name of the MCP server is not checked against the scope of the
-     * MCP server, as in assertAllowedTarget, but it fails when one of its addresses is blocked. Node calls no
-     * lookup for an IP address, so an IP address in a URL is used as it is.
+     * MCP server, as in assertAllowedTarget, but it fails when one of its addresses is blocked. Every address of the
+     * name is checked; only those of `options.family` (4 or 6), if set, go to the connection. Node calls no lookup for
+     * an IP address, so an IP address in a URL is used as it is.
      */
     private static connectLookup(rs: URL, label: string): LookupFunction {
         return (hostname, options, callback) => {
@@ -1154,7 +1158,8 @@ export class OAuthClient {
                         `OAuth: ${label} is on a link-local or reserved address, which the client does not connect to`
                     )
                 }
-                return addresses
+                const family = options.family === 'IPv4' ? 4 : options.family === 'IPv6' ? 6 : options.family
+                return family === 4 || family === 6 ? addresses.filter(a => a.family === family) : addresses
             }
             resolve().then(
                 addresses => {
