@@ -559,6 +559,8 @@ export async function loadAgentConfig(
                         // The agent config entry below holds the converted fields, so the mark is the only record
                         // that the configuration comes from the registry
                         cfg.__registryServer__ = true
+                        // The registry version that this configuration is built from, which the registry sync compares
+                        cfg.__cachedVersion__ = registryServer.version
 
                         // Apply timeout from registry server config if provided
                         if (typeof entry.timeout === 'number') {

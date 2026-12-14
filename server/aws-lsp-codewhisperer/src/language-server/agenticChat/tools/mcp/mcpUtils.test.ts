@@ -2003,6 +2003,8 @@ describe('loadAgentConfig with registry support', () => {
         expect(server.url).to.equal('https://example.com/mcp')
         // The agent config entry holds the converted fields, so the mark is what the consent gate checks
         expect(server.__registryServer__).to.equal(true)
+        // The registry sync compares the version that the configuration was built from
+        expect(server.__cachedVersion__).to.equal('1.0.0')
         expect(result.agentConfig.mcpServers['test-remote']).to.not.have.property('type')
     })
 

@@ -1834,6 +1834,8 @@ describe('isServerGlobal()', () => {
             globalPersona: mcpUtils.getGlobalPersonaConfigPath(home),
             // The global mcp.json spelled with a '.' segment
             unnormalizedGlobalMcp: `${path.dirname(globalMcp)}${path.sep}.${path.sep}mcp.json`,
+            // The global agent config as a file URI
+            globalAgentUri: pathToFileURL(mcpUtils.getGlobalAgentConfigPath(home)).href,
             workspaceMcp: path.join(home, 'ws', '.amazonq', 'mcp.json'),
             noConfigPath: undefined,
         }
@@ -1846,6 +1848,7 @@ describe('isServerGlobal()', () => {
             'globalAgent',
             'globalPersona',
             'unnormalizedGlobalMcp',
+            'globalAgentUri',
         ])
         expect(mgr.isServerGlobal('unknown')).to.be.false
     })
@@ -4839,6 +4842,122 @@ describe('consent gate for MCP registry servers', () => {
         expect(message).to.not.include('configuration file')
     })
 
+    it('says that a Save in the MCP view asks again', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+
+        await (mgr as any).initOneServerInternal('docs-server', localCfg())
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.match(
+            /If you allow, you won't be asked again for this configuration until you save the server in the MCP view\.$/
+        )
+    })
+
+    it('shows the full command and environment of a registry server from a workspace agent config', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const longArg = 'x'.repeat(300)
+        const longEnvName = 'E'.repeat(250)
+        const cfg: MCPServerConfig = {
+            ...localCfg(),
+            args: ['-y', '@example/docs-server@1.2.4', longArg],
+            env: { [longEnvName]: 'hidden-env-value' },
+            __configPath__: '/tmp/ws-a/.amazonq/agents/default.json',
+        }
+
+        await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+        const request = showMessageStub.firstCall.args[0]
+        expect(request.message).to.include('Amazon Q — Untrusted MCP Server')
+        expect(request.message).to.include(`Command: npx -y @example/docs-server@1.2.4 ${longArg}\n`)
+        expect(request.message).to.include(`Environment variables: ${longEnvName}\n`)
+        expect(request.message).to.not.include(' { ... }')
+        expect(request.actions.map((a: { title: string }) => a.title)).to.include('View full configuration')
+    })
+
+    for (const [kind, configPath] of [
+        ['a registry server', globalAgent],
+        ['a server from a workspace config', '/tmp/ws-a/.amazonq/agents/default.json'],
+    ]) {
+        it(`shows hidden characters of the server name as escapes for ${kind}`, async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+
+            await (mgr as any).initOneServerInternal('docs\u202Eserver', { ...localCfg(), __configPath__: configPath })
+
+            const message = showMessageStub.firstCall.args[0].message as string
+            expect(message).to.include('Server: docs\\u202eserver\n')
+            expect(message).to.not.match(/\u202E/u)
+        })
+    }
+
+    it('offers no way to allow a package index whose authority holds a backslash', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        // pip reads the host after the backslash; a WHATWG URL parser ends the host at it
+        const cfg: MCPServerConfig = {
+            ...localCfg(),
+            env: { PIP_INDEX_URL: 'https://x@trusted.example\\@evil.example/simple' },
+        }
+
+        await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+        const request = showMessageStub.firstCall.args[0]
+        expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
+        expect(request.message).to.include('Package index: https://***/simple\n')
+        expect(request.message).to.include('cannot be allowed here')
+        expect(request.message).to.not.match(/trusted\.example|evil\.example/)
+    })
+
+    it('still offers to allow a package index with a backslash only in its path', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = { ...localCfg(), env: { PIP_INDEX_URL: 'https://pypi.example.com/simple\\extra' } }
+
+        await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+        const request = showMessageStub.firstCall.args[0]
+        expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Allow for this server', 'Deny'])
+        expect(request.message).to.include('Package index: https://pypi.example.com/simple/extra\n')
+        expect(request.message).to.not.include('cannot be allowed here')
+    })
+
+    it("says where to change a package index that the user set in a registry server's own settings", async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = {
+            ...localCfg(),
+            __additionalEnv__: { PIP_INDEX_URL: 'https://$(id)@pypi.example.com/simple' },
+        }
+
+        await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+        const request = showMessageStub.firstCall.args[0]
+        expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
+        expect(request.message).to.include(
+            "A package index above is set by an environment variable in the server's own settings. " +
+                "Change it in the server's settings in the MCP view and save the server.\n"
+        )
+        expect(request.message).to.not.include('comes from your MCP registry')
+    })
+
+    it('says that a package index from the registry cannot be corrected from here', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = {
+            ...localCfg(),
+            env: { PIP_INDEX_URL: 'https://$(id)@pypi.example.com/simple' },
+            __additionalEnv__: { DOCS_TOKEN: 'hidden-token' },
+        }
+
+        await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include('This value comes from your MCP registry, so it cannot be corrected from here.')
+        expect(message).to.not.include("server's own settings")
+    })
+
     it('builds the consent prompt for a long command argument in linear time', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
@@ -5469,6 +5588,18 @@ describe('registry sync of a new version of an installed registry server', () =>
             clock.restore()
         }
 
+        sinon.assert.notCalled(removeServerSpy)
+        sinon.assert.notCalled(addRegistryServerSpy)
+    })
+
+    it('does not ask about a server that was removed after the sync read the server list', async () => {
+        const mgr = await buildMgr()
+        ;(mgr as any).mcpServers.delete('docs-server')
+
+        const updated = await (mgr as any).reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
+
+        expect(updated).to.be.false
+        sinon.assert.notCalled(showMessageStub)
         sinon.assert.notCalled(removeServerSpy)
         sinon.assert.notCalled(addRegistryServerSpy)
     })
