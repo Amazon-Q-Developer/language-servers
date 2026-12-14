@@ -258,8 +258,8 @@ const maxLinksToRead = 40
 
 /**
  * True when a link in `inputPath`, or in the target of such a link, leads to a path that
- * {@link isRemoteWindowsPath} reports, or has a target that starts with two separators or with `\??\`
- * and does not lead to a UNC or device path in a workspace folder. The path that is tested is the
+ * {@link isRemoteWindowsPath} reports, or has a target that starts with one or two separators and
+ * does not lead to a UNC or device path in a workspace folder. The path that is tested is the
  * link target with the rest of `inputPath`, so a link to a share root above a workspace folder is not
  * reported for a path in that folder. A mapped network drive letter is not detected as a network path.
  *
@@ -299,8 +299,13 @@ export async function linksToRemoteWindowsPath(inputPath: string, workspaceFolde
         }
         const rawTarget = await fsPromises.readlink(next)
         // On Windows, readlink rewrites only `\??\X:` and `\??\UNC\` targets. Read another `\??\`
-        // target as the same path with the `\\?\` prefix.
-        const linkTarget = rawTarget.startsWith('\\??\\') ? `\\\\?\\${rawTarget.slice(4)}` : rawTarget
+        // target as the same path with the `\\?\` prefix, and another target with one leading
+        // separator, such as `\Device\Mup\host\share`, as a path below `\\?\GLOBALROOT`.
+        const linkTarget = rawTarget.startsWith('\\??\\')
+            ? `\\\\?\\${rawTarget.slice(4)}`
+            : /^[\\/](?![\\/])/.test(rawTarget)
+              ? `\\\\?\\GLOBALROOT${rawTarget}`
+              : rawTarget
         // Test the target with the rest of the path, so that a link to a share root above a workspace
         // folder is not reported for a path in that folder
         const fullPath = win32.resolve(current, linkTarget, ...remaining)

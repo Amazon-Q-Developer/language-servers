@@ -2134,6 +2134,9 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             '//host.invalid/share/x',
             '\\\\?\\UNC\\host.invalid\\share\\x',
             '\\??\\GLOBALROOT\\Device\\Mup\\host.invalid\\share\\x',
+            '\\Device\\Mup\\host.invalid\\share\\x',
+            '\\GLOBAL??\\UNC\\host.invalid\\share\\x',
+            '/Device/Mup/host.invalid/share/x',
             '\\\\host.invalid',
             '//host.invalid',
         ]) {
@@ -2150,6 +2153,11 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'first'), [ws]), true)
             assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'first', 'notes.txt'), [ws]), true)
             assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('returns false for a link to a drive-letter path', async () => {
+            fs.symlinkSync('C:\\Users\\alice\\x', path.join(ws, 'drive-link'))
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'drive-link'), [ws]), false)
         })
 
         it('returns false for a link to a file in the workspace, a plain file, and a missing path', async () => {
@@ -2180,6 +2188,12 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             fs.symlinkSync('\\??\\GLOBALROOT\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'ntlink'))
             const folders = [ws, '\\\\?\\GLOBALROOT\\Device\\Mup\\host.invalid\\share']
             assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'ntlink'), folders), false)
+        })
+
+        it('returns false for a link to a rooted path in a workspace folder with the \\\\?\\GLOBALROOT prefix', async () => {
+            fs.symlinkSync('\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'rooted-link'))
+            const folders = [ws, '\\\\?\\GLOBALROOT\\Device\\Mup\\host.invalid\\share']
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'rooted-link'), folders), false)
         })
 
         it('returns true for a path outside the workspace folder below the share root that a link points to', async () => {
@@ -2265,6 +2279,15 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             fs.symlinkSync('\\??\\GLOBALROOT\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'ntlink'))
             const hostPaths = spyOnHostPaths()
             const result = await requiresAcceptance(windowsExecuteBash, 'type ntlink/x', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for an argument below a link to a rooted path, without opening the target', async () => {
+            fs.symlinkSync('\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'rooted-link'))
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type rooted-link/x', ws)
             assert.equal(result.requiresAcceptance, true)
             assert.equal(result.warning, outOfWorkspaceWarningmessage)
             assert.deepStrictEqual(hostPaths(), [])
