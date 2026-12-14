@@ -1024,9 +1024,14 @@ export class OAuthClient {
      * MCP server is comes from serverScope.
      *
      * A host name is checked by the addresses that it resolves to now: one blocked address blocks it, and otherwise
-     * the address closest to this computer decides. A name that does not resolve is refused. A URL on the host name
-     * of the MCP server is allowed, because the user chose that host. fetchCompat applies the same rule again to the
-     * addresses that a request connects to.
+     * the address closest to this computer decides. A name that does not resolve is refused. fetchCompat applies the
+     * same rule again to the addresses that a request connects to.
+     *
+     * A URL on the host name of the MCP server is allowed, because the user chose that host. A connection to that
+     * host refuses only blocked addresses, and for a localhost name also addresses that are not loopback
+     * (connectLookup). Over HTTP, a URL on that host with another port must pass assertSecureEndpoint (HTTPS or a
+     * loopback address), so a same-host redirect over HTTP keeps the port. Over HTTPS, any port of that host is
+     * allowed, under the certificate check.
      */
     private static async assertAllowedTarget(target: URL, rs: URL, label: string): Promise<void> {
         if (target.hostname === rs.hostname) {
