@@ -302,7 +302,7 @@ export async function linksToRemoteWindowsPath(inputPath: string, workspaceFolde
         // On Windows, readlink rewrites only `\??\X:` and `\??\UNC\` targets. Read another `\??\`
         // target as the same path with the `\\?\` prefix, and another target with one leading
         // separator, such as `\Device\Mup\host\share`, as a path below `\\?\GLOBALROOT`.
-        // This includes ordinary rooted links, such as `\x` from Node's fs.symlink('/x') or Git for Windows.
+        // This includes an ordinary link whose target is a rooted path such as `\x`.
         const linkTarget = rawTarget.startsWith('\\??\\')
             ? `\\\\?\\${rawTarget.slice(4)}`
             : /^[\\/](?![\\/])/.test(rawTarget)
