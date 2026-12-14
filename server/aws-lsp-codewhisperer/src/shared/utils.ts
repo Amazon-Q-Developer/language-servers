@@ -735,15 +735,23 @@ export function sanitizeInputWithOffsets(text: string): { sanitized: string; off
     return { sanitized, offsets }
 }
 
+const LINE_BREAK = /(\r\n|\r|\n)/
+
+/** The result of a line restorer: the restored text, and `shift` that maps an offset in the input to `text` */
+export interface RestoredLines {
+    text: string
+    shift: (offset: number) => number
+}
+
 /**
- * Replaces each line of `output` that equals the `sanitizeInput` form of a line of `original` with that original
- * line, when exactly one distinct line of `original` has that form and the form is not blank.
+ * Returns a function that replaces each line of its `output` that equals the `sanitizeInput` form of a line of
+ * `original` with that original line, when exactly one distinct line of `original` has that form and the form is
+ * not blank. A line that one of the `keep` offsets falls strictly inside is left as it is.
  */
-export function restoreSanitizedLines(output: string, original: string): string {
-    const lineBreak = /(\r\n|\r|\n)/
+export function createLineRestorer(original: string): (output: string, keep?: number[]) => RestoredLines {
     // Sanitized form -> its original line, or undefined when more than one distinct line has that form
     const originals = new Map<string, string | undefined>()
-    for (const line of original.split(lineBreak).filter((_, i) => i % 2 === 0)) {
+    for (const line of original.split(LINE_BREAK).filter((_, i) => i % 2 === 0)) {
         const sanitized = sanitizeInput(line)
         if (!originals.has(sanitized)) {
             originals.set(sanitized, line)
@@ -751,10 +759,33 @@ export function restoreSanitizedLines(output: string, original: string): string 
             originals.set(sanitized, undefined)
         }
     }
-    return output
-        .split(lineBreak)
-        .map((part, i) => (i % 2 === 0 && part.trim() !== '' ? (originals.get(part) ?? part) : part))
-        .join('')
+    return (output: string, keep: number[] = []) => {
+        // For each restored line: its end offset in `output` and the number of units that it added
+        const added: { end: number; length: number }[] = []
+        let start = 0
+        const text = output
+            .split(LINE_BREAK)
+            .map((part, i) => {
+                const end = start + part.length
+                const lineStart = start
+                start = end
+                const restored = i % 2 === 0 && part.trim() !== '' ? originals.get(part) : undefined
+                if (restored === undefined || keep.some(offset => offset > lineStart && offset < end)) {
+                    return part
+                }
+                added.push({ end, length: restored.length - part.length })
+                return restored
+            })
+            .join('')
+        const shift = (offset: number) =>
+            added.reduce((sum, line) => (line.end <= offset ? sum + line.length : sum), offset)
+        return { text, shift }
+    }
+}
+
+/** `createLineRestorer(original)(output).text` */
+export function restoreSanitizedLines(output: string, original: string): string {
+    return createLineRestorer(original)(output).text
 }
 
 /**

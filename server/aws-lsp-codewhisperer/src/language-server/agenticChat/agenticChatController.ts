@@ -132,7 +132,7 @@ import {
     restorePropertyNames,
     sanitizeInput,
     sanitizeRequestInput,
-    restoreSanitizedLines,
+    createLineRestorer,
 } from '../../shared/utils'
 import { getCodeWhispererLanguageIdFromPath } from '../../shared/languageDetection'
 import { HELP_MESSAGE, loadingMessage } from '../chat/constants'
@@ -5343,9 +5343,27 @@ export class AgenticChatController implements ChatHandlers {
         const requestId = response.$metadata.requestId!
         const chatEventParser = new ChatEventParser(requestId, metric, this.#features.logging)
         // The model reads the selection without invisible characters. Lines that it returns unchanged keep them.
+        const restorer = selectedLines ? createLineRestorer(selectedLines) : undefined
         const restoreLines = (result: Result<ChatResultWithMetadata, string>) => {
-            if (result.success && selectedLines && result.data.chatResult.body) {
-                result.data.chatResult.body = restoreSanitizedLines(result.data.chatResult.body, selectedLines)
+            const chatResult = result.success ? result.data.chatResult : undefined
+            if (restorer && chatResult?.body) {
+                // A line that a code reference starts or ends inside stays as the model wrote it
+                const spans = (chatResult.codeReference ?? []).flatMap(reference =>
+                    reference.recommendationContentSpan
+                        ? [reference.recommendationContentSpan.start, reference.recommendationContentSpan.end]
+                        : []
+                )
+                const { text, shift } = restorer(chatResult.body, spans)
+                chatResult.body = text
+                chatResult.codeReference = chatResult.codeReference?.map(reference => {
+                    const span = reference.recommendationContentSpan
+                    return span
+                        ? {
+                              ...reference,
+                              recommendationContentSpan: { start: shift(span.start), end: shift(span.end) },
+                          }
+                        : reference
+                })
             }
             return result
         }

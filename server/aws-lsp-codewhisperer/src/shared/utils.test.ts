@@ -31,6 +31,7 @@ import {
     sanitizeInputWithOffsets,
     sanitizeRequestInput,
     restoreSanitizedLines,
+    createLineRestorer,
     isUsingIAMAuth,
     getBearerTokenFromProviderWithType,
     sanitizeLogInput,
@@ -1421,6 +1422,45 @@ describe('restoreSanitizedLines', () => {
         const output = 'a\n\n  \nb'
 
         assert.strictEqual(restoreSanitizedLines(output, 'a\n\u200B\n  \u00AD\nb'), output)
+    })
+})
+
+describe('createLineRestorer', () => {
+    const restore = createLineRestorer('const who = "\u{1F469}\u200D\u{1F4BB}"\nconst word = "co\u00ADop"\n')
+    const output = 'const who = "\u{1F469}\u{1F4BB}"\nconst word = "coop"\nend'
+
+    it('maps each offset after a restored line by the length that the line gained', () => {
+        const { text, shift } = restore(output)
+
+        assert.strictEqual(text, 'const who = "\u{1F469}\u200D\u{1F4BB}"\nconst word = "co\u00ADop"\nend')
+        const endOffset = output.indexOf('end')
+        assert.strictEqual(text.slice(shift(endOffset), shift(output.length)), 'end')
+        assert.strictEqual(shift(0), 0)
+        // An offset at the end of a restored line moves with it
+        const firstLineEnd = output.indexOf('\n')
+        assert.strictEqual(text.slice(0, shift(firstLineEnd)), 'const who = "\u{1F469}\u200D\u{1F4BB}"')
+    })
+
+    it('leaves a line as it is when a kept offset falls inside it, and still restores the other lines', () => {
+        const insideSecondLine = output.indexOf('word')
+        const { text, shift } = restore(output, [insideSecondLine, output.length])
+
+        assert.strictEqual(text, 'const who = "\u{1F469}\u200D\u{1F4BB}"\nconst word = "coop"\nend')
+        assert.strictEqual(text.slice(shift(insideSecondLine), shift(output.length)), 'word = "coop"\nend')
+    })
+
+    it('restores a line that a kept offset starts or ends at', () => {
+        const secondLineStart = output.indexOf('const word')
+        const secondLineEnd = output.lastIndexOf('\n')
+        const { text, shift } = restore(output, [secondLineStart, secondLineEnd])
+
+        assert.strictEqual(text.slice(shift(secondLineStart), shift(secondLineEnd)), 'const word = "co\u00ADop"')
+    })
+
+    it('can be applied to several outputs', () => {
+        assert.strictEqual(restore('const word = "coop"').text, 'const word = "co\u00ADop"')
+        assert.strictEqual(restore('x').text, 'x')
+        assert.strictEqual(restore('const word = "coop"').text, 'const word = "co\u00ADop"')
     })
 })
 

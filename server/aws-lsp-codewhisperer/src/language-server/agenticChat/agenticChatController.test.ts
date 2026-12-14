@@ -2824,7 +2824,7 @@ describe('AgenticChatController', () => {
         describe('lines that the model returns unchanged', () => {
             const selectedText = 'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\nconst n = 1\nconst m = 2\n'
 
-            async function runInlineChat(chunks: string[], partialResultToken?: number) {
+            async function runInlineChat(chunks: (string | ChatResponseStream)[], partialResultToken?: number) {
                 testFeatures.openDocument(
                     TextDocument.create('file:///restore.ts', 'typescript', 1, `before\n${selectedText}after\n`)
                 )
@@ -2832,7 +2832,9 @@ describe('AgenticChatController', () => {
                     Promise.resolve({
                         $metadata: { requestId: mockMessageId },
                         generateAssistantResponseResponse: createIterableResponse(
-                            chunks.map(content => ({ assistantResponseEvent: { content } }))
+                            chunks.map(chunk =>
+                                typeof chunk === 'string' ? { assistantResponseEvent: { content: chunk } } : chunk
+                            )
                         ),
                     })
                 )
@@ -2874,6 +2876,36 @@ describe('AgenticChatController', () => {
                     'const who = "👩\u200D💻"\n',
                     'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\nconst m = 3',
                 ])
+            })
+
+            it('keep the text that each code reference covers', async () => {
+                const modelBody = 'const who = "👩💻"\nconst word = "coop"\nconst m = 3'
+                const afterRestoredLine = { start: modelBody.indexOf('const m'), end: modelBody.length }
+                const insideLine = { start: modelBody.indexOf('word'), end: modelBody.indexOf('\nconst m') }
+                const references = [afterRestoredLine, insideLine].map(recommendationContentSpan => ({
+                    licenseName: 'MIT',
+                    repository: 'example',
+                    recommendationContentSpan,
+                }))
+
+                const result = (await runInlineChat(
+                    [
+                        'const who = "👩💻"\nconst word = "coop"\n',
+                        { codeReferenceEvent: { references } },
+                        'const m = 3',
+                    ],
+                    1
+                )) as InlineChatResult
+
+                // The first line is restored; the line that a reference starts inside is left as the model wrote it
+                assert.strictEqual(result.body, 'const who = "👩\u200D💻"\nconst word = "coop"\nconst m = 3')
+                const covered = (chatResult: InlineChatResult) =>
+                    chatResult.codeReference?.map(({ recommendationContentSpan: span }) =>
+                        chatResult.body?.slice(span?.start, span?.end)
+                    )
+                assert.deepStrictEqual(covered(result), ['const m = 3', 'word = "coop"'])
+                const progress = (testFeatures.lsp.sendProgress as sinon.SinonStub).getCalls().map(call => call.args[2])
+                assert.deepStrictEqual(covered(progress[progress.length - 1]), ['const m = 3', 'word = "coop"'])
             })
 
             it('leave the body unchanged when the selection cannot be read', async () => {
