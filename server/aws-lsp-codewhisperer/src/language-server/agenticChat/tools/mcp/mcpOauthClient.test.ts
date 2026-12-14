@@ -731,12 +731,24 @@ describe('OAuthClient.obtainClient() with a cached registration', () => {
         )
     }
 
+    const issued = { ...cached, token_endpoint: meta.token_endpoint }
     const cases: [string, unknown, unknown, boolean][] = [
+        ['issued for the discovered token endpoint, with a pin of the discovered endpoints', issued, meta, true],
+        // The authorization and registration endpoints of the registration are not known
+        ['issued for the discovered token endpoint, with nothing pinned', issued, undefined, false],
+        ...(['authorization_endpoint', 'token_endpoint', 'registration_endpoint'] as const).map(
+            (name): [string, unknown, unknown, boolean] => [
+                `issued for the discovered token endpoint, with a pin of another ${name.replace('_', ' ')}`,
+                issued,
+                { ...meta, [name]: `https://other.example.com/${name}` },
+                false,
+            ]
+        ),
         [
-            'issued for the discovered token endpoint',
-            { ...cached, token_endpoint: meta.token_endpoint },
-            undefined,
-            true,
+            'issued for the discovered token endpoint, with a pin without a registration endpoint',
+            issued,
+            { ...meta, registration_endpoint: undefined },
+            false,
         ],
         [
             'issued for another token endpoint',
@@ -1202,6 +1214,7 @@ describe('OAuthClient getValidAccessToken()', () => {
         const pinnedMeta = {
             authorization_endpoint: 'https://pinned.example.com/authorize',
             token_endpoint: 'https://pinned.example.com/token',
+            registration_endpoint: 'https://pinned.example.com/register',
         }
         const discovered = {
             authorization_endpoint: 'https://discovered.example.com/authorize',
@@ -1383,7 +1396,67 @@ describe('OAuthClient getValidAccessToken()', () => {
                 .stub(OAuthClient as any, 'buildCallbackServer')
                 .callsFake(async () => ({ server: http.createServer(), redirectUri: otherPortUri }))
         }
-        const samePin = { ...discovered, token_endpoint: pinnedMeta.token_endpoint }
+        // Discovery finds the endpoints of the last sign-in
+        const samePin = { ...pinnedMeta }
+
+        describe('with endpoints that changed since the last sign-in', () => {
+            const savedReg = { ...cachedReg, token_endpoint: pinnedMeta.token_endpoint }
+
+            function signInWith(found: unknown) {
+                stubDisk(pinnedMeta, savedReg)
+                sinon.stub(OAuthClient as any, 'refreshGrant').resolves(undefined)
+                sinon.stub(OAuthClient as any, 'discoverAS').resolves(found)
+                const json = sinon
+                    .stub(OAuthClient as any, 'json')
+                    .resolves({ client_id: 'new_id', client_secret: 'new_secret' })
+                const pkce = sinon.stub(OAuthClient as any, 'pkceGrant').resolves(browserToken)
+                const write = sinon.stub(OAuthClient as any, 'write').resolves()
+                const info: sinon.SinonSpy = sinon.spy(fakeLogger as any, 'info')
+                return { json, pkce, write, info }
+            }
+
+            for (const name of ['authorization_endpoint', 'token_endpoint', 'registration_endpoint'] as const) {
+                const label = name.replace('_', ' ')
+                it(`registers again, re-pins after the sign-in and logs when the ${label} changed`, async () => {
+                    const found = { ...pinnedMeta, [name]: `https://changed.example.com/${name}` }
+                    const { json, pkce, write, info } = signInWith(found)
+
+                    expect(await signIn()).to.equal('browser_access')
+                    sinon.assert.calledOnce(json)
+                    expect(json.firstCall.args[0]).to.equal(found.registration_endpoint)
+                    expect(pkce.firstCall.args[1].client_id).to.equal('new_id')
+                    expect(pinsWritten(write)).to.deep.equal([found])
+                    sinon.assert.calledWith(
+                        info,
+                        `OAuth: the ${label} changed since the last sign-in; the cached client registration is not reused`
+                    )
+                    // The log names the endpoint, not its URL or the client secret
+                    const changeLogs = info.getCalls().filter(c => String(c.args[0]).includes('changed since'))
+                    expect(changeLogs).to.have.length(1)
+                    expect(String(changeLogs[0].args[0])).to.not.match(/https:|secret/)
+                })
+            }
+
+            it('names every endpoint that changed', async () => {
+                const { info } = signInWith(discovered)
+
+                await signIn()
+                sinon.assert.calledWith(
+                    info,
+                    'OAuth: the authorization endpoint, token endpoint, registration endpoint changed since the last sign-in; the cached client registration is not reused'
+                )
+            })
+
+            it('reuses the cached client registration and logs no change when no endpoint changed', async () => {
+                const { json, pkce, write, info } = signInWith(samePin)
+
+                expect(await signIn()).to.equal('browser_access')
+                sinon.assert.notCalled(json)
+                expect(pkce.firstCall.args[1]).to.deep.equal(savedReg)
+                expect(pinsWritten(write)).to.deep.equal([samePin])
+                expect(info.getCalls().some(c => String(c.args[0]).includes('changed since'))).to.be.false
+            })
+        })
 
         it('keeps the saved registration when the callback port is in use, and refreshes with it', async () => {
             const savedReg = { ...cachedReg, token_endpoint: pinnedMeta.token_endpoint }
