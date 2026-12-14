@@ -808,9 +808,18 @@ export class McpManager {
             serversToInit.push([name, cfg])
         }
 
+        // A server that waits for a consent prompt takes no start slot and discovery does not wait for it: it waits
+        // in the prompt queue and starts when the prompt is answered
+        const waitsForPrompt = await Promise.all(serversToInit.map(([name, cfg]) => this.needsConsentPrompt(name, cfg)))
+        for (const [name, cfg] of serversToInit.filter((_, i) => waitsForPrompt[i])) {
+            // initOneServer logs the error
+            void this.initOneServer(name, cfg, AuthIntent.Silent).catch(() => {})
+        }
+        const serversToStart = serversToInit.filter((_, i) => !waitsForPrompt[i])
+
         // Process servers in batches of 5 at a time
         const MAX_CONCURRENT_SERVERS = MAX_CONCURRENT_SERVER_STARTS
-        const totalServers = serversToInit.length
+        const totalServers = serversToStart.length
 
         if (totalServers > 0) {
             this.features.logging.info(
@@ -819,7 +828,7 @@ export class McpManager {
 
             // Process servers in batches
             for (let i = 0; i < totalServers; i += MAX_CONCURRENT_SERVERS) {
-                const batch = serversToInit.slice(i, i + MAX_CONCURRENT_SERVERS)
+                const batch = serversToStart.slice(i, i + MAX_CONCURRENT_SERVERS)
                 const batchPromises = batch.map(([name, cfg]) => this.initOneServer(name, cfg, AuthIntent.Silent))
 
                 this.features.logging.debug(
@@ -829,7 +838,7 @@ export class McpManager {
             }
 
             this.features.logging.info(`MCP: completed initialization of ${totalServers} servers`)
-        } else {
+        } else if (serversToInit.length === 0) {
             // Emit event to refresh MCP list page when no servers are configured
             this.setState('no-servers', McpServerStatus.UNINITIALIZED, 0)
         }
@@ -1084,6 +1093,12 @@ export class McpManager {
             return { outcome: 'allowed', toolGrants }
         }
         return undefined
+    }
+
+    /** Whether the start of a server waits for the user to answer a consent prompt */
+    private async needsConsentPrompt(serverName: string, cfg: MCPServerConfig): Promise<boolean> {
+        const scope = this.consentScope(cfg)
+        return !!scope && !(await this.knownConsentAnswer(serverName, cfg, scope))
     }
 
     /** Remembers for this session that the user allowed or denied a configuration, by its session key */
