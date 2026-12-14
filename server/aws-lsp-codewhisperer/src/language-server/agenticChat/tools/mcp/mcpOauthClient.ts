@@ -1098,6 +1098,8 @@ export class OAuthClient {
                 port: Number(rs.port) || 443,
                 servername: bareHost(rs.hostname),
                 lookup: recordingLookup,
+                // Explicit, so that NODE_TLS_REJECT_UNAUTHORIZED=0 does not turn the certificate check off
+                rejectUnauthorized: true,
             })
             const timer = setTimeout(() => done(undefined), CONNECT_TIMEOUT_MS)
             const done = (address: string | undefined) => {
