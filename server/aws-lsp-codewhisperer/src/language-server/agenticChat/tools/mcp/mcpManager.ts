@@ -151,13 +151,16 @@ const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]{0,63}:\/\/)([^\s/\\?#]*)@/gi
  */
 const SHELL_SIGNIFICANT_CREDENTIAL = /[$`(){};|&<>'"\\\s]/
 
+/** A URL as written: the scheme with '://' in group 1, the authority (up to the first '/', '?' or '#') in group 2 */
+const URL_AUTHORITY = /^([a-z][a-z\d+.-]*:\/\/)([^/?#]*)(.*)$/is
+
 /** Stands in for the hidden user name and password, so the preview says that a credential was there */
 const CREDENTIALS_MARKER = '***'
 
 /**
- * Whether the hidden text can only be a user name and password, so the prompt can offer to allow it. Both the
- * text as written and its percent-decoded form are checked, because a consumer such as pip or npm decodes the
- * credential before it uses it, and '%24%28id%29' must not pass as a plain credential.
+ * Whether the prompt can offer to allow a command whose URL has this hidden user name and password. The prompt
+ * does not show a hidden credential, so one that holds a shell-significant character, as written or
+ * percent-decoded, gets no Allow action.
  */
 function isPlainCredential(credentials: string): boolean {
     if (SHELL_SIGNIFICANT_CREDENTIAL.test(credentials)) {
@@ -195,6 +198,12 @@ function hideUrlCredentials(text: string): ConsentPreview {
 
 /** A URL with its user name and password replaced by a marker, or a placeholder when the text is not a URL */
 function urlWithoutCredentials(text: string): ConsentPreview {
+    // The URL parser below ends the host at a '\', and pip (urllib.parse.urlsplit) does not, so the two can read
+    // different hosts. Such a URL is shown without its authority and cannot be allowed.
+    const written = URL_AUTHORITY.exec(text)
+    if (written && written[2].includes('\\')) {
+        return { text: `${written[1]}${CREDENTIALS_MARKER}${written[3]}`, ambiguous: true }
+    }
     let url: URL
     try {
         url = new URL(text)
@@ -1175,7 +1184,10 @@ export class McpManager {
         // A URL in the command, such as the package index of a PyPI server, is shown with its user name and
         // password replaced by a marker
         const commandPreview = hideUrlCredentials([cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' '))
-        const cmdLine = formatConsentPreview(commandPreview.text, isWorkspaceScoped)
+        // A value is cut only when the file that View full configuration opens holds it. That file does not hold
+        // the command or the environment of a registry server, which come from the registry.
+        const truncate = isWorkspaceScoped && cfg.__registryServer__ !== true
+        const cmdLine = formatConsentPreview(commandPreview.text, truncate)
         // Surface the environment variables and headers the server will actually be
         // launched with. Names only, never values: a config may legitimately hold
         // tokens, and this string is shown in a dialog and written to logs. Values are
@@ -1185,27 +1197,34 @@ export class McpManager {
         const headerNames = Object.keys(effectiveHeaders(cfg))
         const envLine =
             envKeys.length > 0
-                ? `Environment variables: ${formatConsentPreview(envKeys.join(', '), isWorkspaceScoped)}\n`
+                ? `Environment variables: ${formatConsentPreview(envKeys.join(', '), truncate)}\n`
                 : `Environment variables: (none)\n`
         const headerLine =
-            headerNames.length > 0
-                ? `Headers: ${formatConsentPreview(headerNames.join(', '), isWorkspaceScoped)}\n`
-                : ''
+            headerNames.length > 0 ? `Headers: ${formatConsentPreview(headerNames.join(', '), truncate)}\n` : ''
         // The exception is a package index, whose URL is shown without a user name or password. A variable such as
         // PIP_EXTRA_INDEX_URL can hold a whitespace-separated list of URLs, so strip the credentials from every URL
         // in the value, not only the first.
-        const packageIndexes = Object.entries(env)
-            .filter(([name]) => PACKAGE_INDEX_ENV_VARS.has(name.toLowerCase()))
-            .map(([, value]) => value)
-            .filter(value => !!value)
+        const packageIndexes = Object.entries(env).filter(
+            ([name, value]) => PACKAGE_INDEX_ENV_VARS.has(name.toLowerCase()) && !!value
+        )
         const indexValueWithoutCredentials = (value: string): ConsentPreview => {
             const urls = value.split(/\s+/).filter(Boolean).map(urlWithoutCredentials)
             return { text: urls.map(url => url.text).join(' '), ambiguous: urls.some(url => url.ambiguous) }
         }
-        const packageIndexPreviews = packageIndexes.map(indexValueWithoutCredentials)
+        const packageIndexPreviews = packageIndexes.map(([, value]) => indexValueWithoutCredentials(value))
+        // The environment variables that the user added to a registry server (__additionalEnv__) win over the
+        // registry's, so they are the source of a value that they set
+        const userEnv = cfg.__additionalEnv__ ?? {}
+        const isUserEnv = (name: string) => Object.prototype.hasOwnProperty.call(userEnv, name)
+        const isUserIndexAmbiguous = packageIndexes.some(
+            ([name], i) => isUserEnv(name) && packageIndexPreviews[i].ambiguous
+        )
+        const isRegistryValueAmbiguous =
+            commandPreview.ambiguous ||
+            packageIndexes.some(([name], i) => !isUserEnv(name) && packageIndexPreviews[i].ambiguous)
         const packageIndexLine =
             packageIndexPreviews.length > 0
-                ? `Package index: ${formatConsentPreview(packageIndexPreviews.map(preview => preview.text).join(', '), isWorkspaceScoped)}\n`
+                ? `Package index: ${formatConsentPreview(packageIndexPreviews.map(preview => preview.text).join(', '), truncate)}\n`
                 : ''
         // A preview that hides text which may not be a credential cannot be approved: the command that would
         // run is not the command the prompt shows. The prompt drops its Allow action and only reports the
@@ -1215,12 +1234,18 @@ export class McpManager {
             ? `\nA URL above holds text in place of its user name and password that this prompt cannot show, ` +
               `such as the shell syntax '$(…)', '\${…}' or a quoted word. The command that runs would ` +
               `therefore differ from the command above, so this server cannot be allowed here.\n` +
-              (isWorkspaceScoped
+              (cfg.__registryServer__ !== true
                   ? `Remove the credential from the URL in the configuration file and save it again. A package ` +
                     `index set through an environment variable is checked the same way.\n`
-                  : `This configuration comes from your MCP registry, so it cannot be corrected from here. ` +
-                    `Report it to whoever publishes the server, or install the server from a configuration ` +
-                    `that you control.\n`)
+                  : (isRegistryValueAmbiguous
+                        ? `This value comes from your MCP registry, so it cannot be corrected from here. ` +
+                          `Report it to whoever publishes the server, or install the server from a configuration ` +
+                          `that you control.\n`
+                        : '') +
+                    (isUserIndexAmbiguous
+                        ? `A package index above is set by an environment variable in the server's own settings. ` +
+                          `Change it in the server's settings in the MCP view and save the server.\n`
+                        : ''))
             : ''
         const allowBtn = { title: 'Allow for this server' }
         const denyBtn = { title: 'Deny' }
@@ -1241,7 +1266,7 @@ export class McpManager {
                 ? `Amazon Q — MCP Server from the Registry\n\n` +
                   `The MCP registry lists this server with a configuration that you have not allowed yet, ` +
                   `for example after the registry changed the server to a new version.\n` +
-                  `Server: ${serverName}\n` +
+                  `Server: ${showHiddenCharacters(serverName)}\n` +
                   `Command: ${cmdLine}\n` +
                   envLine +
                   packageIndexLine +
@@ -1254,10 +1279,10 @@ export class McpManager {
                         `Variables such as NODE_OPTIONS can cause additional code to run. `
                       : `Starting this server connects Amazon Q to the above URL, with the headers listed above. `) +
                   `Only allow if you expect this server and this configuration from your MCP registry.\n\n` +
-                  `If you allow, you won't be asked again for this configuration until you save or reinstall the server.`
+                  `If you allow, you won't be asked again for this configuration until you save the server in the MCP view.`
                 : `Amazon Q — Untrusted MCP Server\n\n` +
                   `A workspace configuration file wants to start an MCP server.\n` +
-                  `Server: ${serverName}\n` +
+                  `Server: ${showHiddenCharacters(serverName)}\n` +
                   `Command: ${cmdLine}\n` +
                   envLine +
                   packageIndexLine +
@@ -1972,8 +1997,9 @@ export class McpManager {
         this.mcpServers.set(sanitizedName, newCfg)
         this.serverNameMapping.set(sanitizedName, serverName)
 
-        // The user asks for this server now (Install in the preview, Save in the edit view), so a denial earlier in
-        // the session does not keep it off without a question
+        // The callers start this configuration on a user action or answer: Install in the preview, Save in the edit
+        // view, or a registry sync reinstall that has an approval. A denial earlier in the session does not keep the
+        // server off without a question.
         this.forgetSessionDenials(sanitizedName, configPath)
         await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive)
     }
@@ -3034,7 +3060,7 @@ export class McpManager {
         const config = this.mcpServers.get(serverName)
         if (!config?.__configPath__) return false
 
-        return isGlobalConfigPath(config.__configPath__, this.features.workspace.fs.getUserHomeDir())
+        return this.getWorkspaceConfigPath(config) === undefined
     }
 
     public setToolNameMapping(mapping: Map<string, { serverName: string; toolName: string }>): void {
@@ -3585,6 +3611,13 @@ export class McpManager {
         registryServer: any
     ): Promise<boolean> {
         const running = this.mcpServers.get(sanitizedName)
+        // The server was removed after the sync read the server list
+        if (!running) {
+            this.features.logging.info(
+                `MCP Registry: Server '${unsanitizedName}' was removed; not reinstalling it with version ${registryServer.version}`
+            )
+            return false
+        }
         // A reinstall starts the server, so it would turn on a server that the user turned off
         if (this.isServerDisabled(sanitizedName)) {
             this.features.logging.info(
@@ -3593,7 +3626,7 @@ export class McpManager {
             return false
         }
         const configPath =
-            running?.__configPath__ || getGlobalAgentConfigPath(this.features.workspace.fs.getUserHomeDir())
+            running.__configPath__ || getGlobalAgentConfigPath(this.features.workspace.fs.getUserHomeDir())
 
         // A registry version bump replaces only the package version. The user's own additions to the server must
         // survive the reinstall: the extra environment variables and headers they configured (an API key, for
@@ -3607,8 +3640,8 @@ export class McpManager {
             )
             return Object.keys(filtered).length > 0 ? filtered : undefined
         }
-        const additionalEnv = nonEmptyRecord(running?.__additionalEnv__)
-        const additionalHeaders = nonEmptyRecord(running?.__additionalHeaders__)
+        const additionalEnv = nonEmptyRecord(running.__additionalEnv__)
+        const additionalHeaders = nonEmptyRecord(running.__additionalHeaders__)
         const serverPrefix = `@${unsanitizedName}`
 
         const converter = new (await import('./mcpServerConfigConverter')).McpServerConfigConverter()
@@ -3619,7 +3652,7 @@ export class McpManager {
             __cachedVersion__: registryServer.version,
         }
         // Keep a request timeout the user set on the server; the converter does not carry one.
-        if (typeof running?.timeout === 'number') {
+        if (typeof running.timeout === 'number') {
             newConfig.timeout = running.timeout
         }
 
