@@ -2314,6 +2314,37 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com/prm — '
             )
         })
+
+        it('logs resource metadata without an authorization server without them', async () => {
+            serve(
+                { 'https://alice:s3cret@mcp.example.com/prm': { resource: 'https://mcp.example.com/mcp' } },
+                { 'www-authenticate': 'Bearer resource_metadata="/prm"' }
+            )
+
+            await (OAuthClient as any).discoverAS(serverWithCredentials)
+
+            expect(logLines()).to.include(
+                'OAuth: WWW-Authenticate discovery failed — resource_metadata at https://mcp.example.com/prm lacked authorization_server(s)'
+            )
+        })
+
+        it('logs an authorization server without metadata without them', async () => {
+            serve(
+                {
+                    'https://alice:s3cret@mcp.example.com/prm': {
+                        resource: 'https://mcp.example.com/mcp',
+                        authorization_servers: ['https://alice:s3cret@as.example.com/tenant?api_key=k123'],
+                    },
+                },
+                { 'www-authenticate': 'Bearer resource_metadata="/prm"' }
+            )
+
+            await (OAuthClient as any).discoverAS(serverWithCredentials)
+
+            expect(logLines()).to.include(
+                'OAuth: no well-known on https://as.example.com/tenant, falling back to static endpoints'
+            )
+        })
     })
 
     describe('issuer of the authorization server metadata', () => {

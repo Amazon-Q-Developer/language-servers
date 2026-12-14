@@ -670,7 +670,7 @@ export class OAuthClient {
             asBase = raw.authorization_servers[0]
         }
         if (!asBase) {
-            throw new Error(`resource_metadata at ${metaUrl} lacked authorization_server(s)`)
+            throw new Error(`resource_metadata at ${urlForLog(metaUrl)} lacked authorization_server(s)`)
         }
         const asUrl = this.assertSecureEndpoint(String(asBase), 'authorization server')
 
@@ -678,7 +678,7 @@ export class OAuthClient {
         if (meta) {
             return meta
         }
-        this.logger.warn(`OAuth: no well-known on ${asBase}, falling back to static endpoints`)
+        this.logger.warn(`OAuth: no well-known on ${urlForLog(asUrl)}, falling back to static endpoints`)
         return {
             authorization_endpoint: `${asBase}/authorize`,
             token_endpoint: `${asBase}/access_token`,
