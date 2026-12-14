@@ -1609,6 +1609,46 @@ describe('McpEventHandler error handling', () => {
             expect(field(remote, 'headers')).to.be.undefined
         })
 
+        it('shows the review text and the whole configuration in the header of the preview', async () => {
+            const local = await preview('docs-server 1.2.3')
+            const remote = await preview('remote-docs 2.0.0')
+
+            expect(local.header).to.deep.equal({
+                title: 'Install MCP Server',
+                description:
+                    'Review this server before you install it. If the registry changes it later, Amazon Q asks you again before the server starts.',
+                status: {
+                    title: 'Installing this server runs this command on your computer:',
+                    description:
+                        '`{ "command": "npx", "args": [ "-y", "--prefer-offline", "@example/docs-server@1.2.3", ' +
+                        '"--read-only" ], "env": { "DOCS_REGION": "us-east-1", ' +
+                        '"NPM_CONFIG_REGISTRY": "https://npm.example.com" } }`',
+                    icon: 'info',
+                    status: 'info',
+                },
+            })
+            expect(remote.header.status).to.deep.equal({
+                title: 'Installing this server connects Amazon Q to this URL:',
+                description: '`{ "url": "https://mcp.example.com/docs", "headers": { "X-Team": "docs" } }`',
+                icon: 'info',
+                status: 'info',
+            })
+        })
+
+        it('shows a warning status when the registry changed the server after the preview', async () => {
+            await preview('docs-server 1.2.3')
+            registryServers.get('docs-server')!.version = '1.2.4'
+
+            const view = await confirm('docs-server')
+
+            expect(view.header.status).to.include({
+                title: 'This server changed in the registry. Review it again before you install it.',
+                icon: 'warning',
+                status: 'warning',
+            })
+            expect(view.header.status.description).to.include('"@example/docs-server@1.2.4"')
+        })
+
         it('shows a long value in full and hidden characters as escapes in the status text', async () => {
             const longIndex = `https://npm.example.com/${'a'.repeat(300)}`
             const server = registryServers.get('docs-server')!

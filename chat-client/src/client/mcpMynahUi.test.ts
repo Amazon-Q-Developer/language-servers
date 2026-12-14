@@ -737,6 +737,26 @@ describe('McpMynahUi', () => {
             sinon.assert.notCalled(messager.onListMcpServers as sinon.SinonStub)
         })
 
+        it('shows the description and the status of the preview as the server sent them', () => {
+            const status = {
+                title: 'Installing this server runs this command on your computer:',
+                description: '`{ "command": "npx", "args": [ "-y", "docs-server@1.2.3" ] }`',
+                icon: 'info',
+                status: 'info',
+            }
+            const { detailedList } = openRegistryView({
+                header: {
+                    title: 'Install MCP Server',
+                    description: 'Review this server before you install it.',
+                    status,
+                },
+                filterOptions: [{ type: 'textinput', id: 'name', title: 'Name', value: 'docs-server' }],
+            })
+
+            assert.strictEqual(detailedList.header.description, 'Review this server before you install it.')
+            assert.deepStrictEqual(detailedList.header.status, status)
+        })
+
         it('goes back to the server list when Cancel is clicked in the preview', () => {
             const { events } = openRegistryView({
                 header: { title: 'Install MCP Server' },
