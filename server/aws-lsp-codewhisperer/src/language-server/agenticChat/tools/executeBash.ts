@@ -22,7 +22,7 @@ import { isAbsolute, resolve, extname, join, parse, win32 } from 'path' // Safe 
 import { Features } from '../../types'
 import { getWorkspaceFolderPaths } from '@aws/lsp-core/out/util/workspaceUtils'
 // eslint-disable-next-line import/no-nodejs-modules
-import { existsSync, statSync, lstatSync } from 'fs'
+import { existsSync, statSync, lstatSync, promises as fsPromises, Stats } from 'fs'
 // eslint-disable-next-line import/no-nodejs-modules
 import { homedir } from 'os'
 import { parseBaseCommands } from '../utils/commandParser'
@@ -252,6 +252,55 @@ export function isRemoteWindowsPath(windowsPath: string, workspaceFolders: strin
     })
 }
 
+/** The most symbolic links that {@link linksToRemoteWindowsPath} reads for one path */
+const maxLinksToRead = 40
+
+/**
+ * True when a symbolic link in `inputPath`, or in the target of such a link, points to a path that
+ * {@link isRemoteWindowsPath} reports. It walks the path one part at a time with lstat and readlink,
+ * which read a link without opening its target, and returns false at the first part that does not
+ * exist. It throws ELOOP after {@link maxLinksToRead} links.
+ *
+ * The function is platform-independent so it can be unit-tested on any host; the caller applies it
+ * only on Windows.
+ */
+export async function linksToRemoteWindowsPath(inputPath: string, workspaceFolders: string[]): Promise<boolean> {
+    const pathParts = (absolutePath: string) => {
+        const root = parse(absolutePath).root
+        return { root, parts: absolutePath.slice(root.length).split(/[\\/]/).filter(Boolean) }
+    }
+    let { root: current, parts: remaining } = pathParts(resolve(inputPath))
+    let linksRead = 0
+    while (remaining.length > 0) {
+        const next = join(current, remaining.shift()!)
+        let stats: Stats
+        try {
+            stats = await fsPromises.lstat(next)
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code
+            if (code === 'ENOENT' || code === 'ENOTDIR') {
+                return false
+            }
+            throw error
+        }
+        if (!stats.isSymbolicLink()) {
+            current = next
+            continue
+        }
+        if (++linksRead > maxLinksToRead) {
+            throw Object.assign(new Error(`Too many levels of symbolic links: ${inputPath}`), { code: 'ELOOP' })
+        }
+        const linkTarget = await fsPromises.readlink(next)
+        if (isRemoteWindowsPath(win32.resolve(current, linkTarget), workspaceFolders)) {
+            return true
+        }
+        const target = pathParts(resolve(current, linkTarget))
+        current = target.root
+        remaining = [...target.parts, ...remaining]
+    }
+    return false
+}
+
 /** What the path checks of {@link ExecuteBash.requiresAcceptance} need to know about the command */
 interface PathCheckContext {
     cwd?: string
@@ -372,8 +421,14 @@ export class ExecuteBash {
                 getWorkspaceFolderPaths(this.workspace)
             )
             // On Windows, do not check a UNC or device cwd outside the workspace on disk (see
-            // isRemoteWindowsPath): the checks below would make Windows connect to its host.
-            if (IS_WINDOWS_PLATFORM && params.cwd && isRemoteWindowsPath(params.cwd, canonicalWorkspaceFolders)) {
+            // isRemoteWindowsPath), or a cwd with a link to one: the checks below would make Windows
+            // connect to its host.
+            if (
+                IS_WINDOWS_PLATFORM &&
+                params.cwd &&
+                (isRemoteWindowsPath(params.cwd, canonicalWorkspaceFolders) ||
+                    (await linksToRemoteWindowsPath(params.cwd, canonicalWorkspaceFolders)))
+            ) {
                 return {
                     requiresAcceptance: true,
                     warning: outOfWorkspaceWarningmessage,
@@ -540,8 +595,13 @@ export class ExecuteBash {
         }
 
         // On Windows, do not check a UNC or device path outside the workspace on disk (see
-        // isRemoteWindowsPath): the file system call could connect to a host before the user approves.
-        if (IS_WINDOWS_PLATFORM && isRemoteWindowsPath(candidate, context.canonicalWorkspaceFolders)) {
+        // isRemoteWindowsPath), or a path with a link to one: the file system call could connect to a
+        // host before the user approves.
+        if (
+            IS_WINDOWS_PLATFORM &&
+            (isRemoteWindowsPath(candidate, context.canonicalWorkspaceFolders) ||
+                (await linksToRemoteWindowsPath(candidate, context.canonicalWorkspaceFolders)))
+        ) {
             return { requiresAcceptance: true, warning: outOfWorkspaceWarningmessage, commandCategory }
         }
 

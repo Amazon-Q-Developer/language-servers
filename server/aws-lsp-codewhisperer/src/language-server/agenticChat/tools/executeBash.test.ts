@@ -13,6 +13,7 @@ import {
     windowsCommandWords,
     isRemoteWindowsPath,
     hasWindowsTrailingDotOrSpace,
+    linksToRemoteWindowsPath,
 } from './executeBash'
 import { multiplyLinkedFileWarning } from './toolShared'
 import { TestFeatures } from '@aws/language-server-runtimes/testing'
@@ -2039,5 +2040,167 @@ describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
             assert.equal(result.approvalPaths, undefined, cwd)
         }
         assert.deepEqual(remotePaths(), [])
+    })
+})
+
+describe('links to UNC and device paths on Windows (real filesystem)', () => {
+    // The links are real symbolic links whose target is a Windows path string. Creating a symbolic link
+    // needs a privilege on Windows, so this suite runs on other hosts. No test opens the target: the
+    // spies list every path that the checks give to the file system.
+    const remoteTarget = '\\\\host.invalid\\share\\x'
+    let root: string
+    let ws: string
+
+    // Spies on the file system calls. The returned function lists the called paths that name the
+    // host of remoteTarget. It fails when the spies saw no call, so a test cannot pass with spies that
+    // the code does not use.
+    const spyOnHostPaths = (): (() => string[]) => {
+        const spies = [
+            sinon.spy(fs.promises, 'lstat'),
+            sinon.spy(fs.promises, 'stat'),
+            sinon.spy(fs.promises, 'realpath'),
+            sinon.spy(fs.promises, 'readlink'),
+            sinon.spy(fs, 'existsSync'),
+            sinon.spy(fs, 'statSync'),
+            sinon.spy(fs, 'lstatSync'),
+        ]
+        return () => {
+            const calledPaths = spies.flatMap(spy => spy.getCalls().map(call => String(call.args[0])))
+            assert.ok(calledPaths.length > 0, 'the spies saw no file system call')
+            return calledPaths.filter(calledPath => calledPath.includes('host.invalid'))
+        }
+    }
+
+    before(function () {
+        if (process.platform === 'win32') {
+            return this.skip()
+        }
+    })
+
+    beforeEach(() => {
+        mockfs.restore()
+        root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'eb-unc-'))
+        ws = path.join(root, 'workspace')
+        fs.mkdirSync(ws)
+        fs.writeFileSync(path.join(ws, 'notes.txt'), 'synthetic fixture only')
+        fs.symlinkSync(remoteTarget, path.join(ws, 'share-link'))
+        fs.symlinkSync('share-link', path.join(ws, 'first'))
+        fs.symlinkSync('notes.txt', path.join(ws, 'in-link'))
+    })
+
+    afterEach(() => {
+        sinon.restore()
+        fs.rmSync(root, { recursive: true, force: true })
+    })
+
+    describe('linksToRemoteWindowsPath', () => {
+        for (const target of [remoteTarget, '//host.invalid/share/x', '\\\\?\\UNC\\host.invalid\\share\\x']) {
+            it(`returns true for a link to ${JSON.stringify(target)} without opening the target`, async () => {
+                fs.symlinkSync(target, path.join(ws, 'target-link'))
+                const hostPaths = spyOnHostPaths()
+                assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'target-link'), [ws]), true)
+                assert.deepStrictEqual(hostPaths(), [])
+            })
+        }
+
+        it('returns true for a chain of two links, and for a link in the middle of the path', async () => {
+            const hostPaths = spyOnHostPaths()
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'first'), [ws]), true)
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'first', 'notes.txt'), [ws]), true)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('returns false for a link to a file in the workspace, a plain file, and a missing path', async () => {
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'in-link'), [ws]), false)
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'notes.txt'), [ws]), false)
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'missing', 'notes.txt'), [ws]), false)
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'notes.txt', 'below-a-file'), [ws]), false)
+        })
+
+        it('returns false for a link to a path in a workspace folder on that share', async () => {
+            assert.equal(
+                await linksToRemoteWindowsPath(path.join(ws, 'share-link'), [ws, '\\\\host.invalid\\share']),
+                false
+            )
+        })
+
+        it('rethrows an lstat error other than ENOENT and ENOTDIR', async () => {
+            sinon.stub(fs.promises, 'lstat').rejects(Object.assign(new Error('denied'), { code: 'EACCES' }))
+            await assert.rejects(linksToRemoteWindowsPath(path.join(ws, 'notes.txt'), [ws]), { code: 'EACCES' })
+        })
+
+        it('throws ELOOP for links that point to each other', async () => {
+            fs.symlinkSync('loop-b', path.join(ws, 'loop-a'))
+            fs.symlinkSync('loop-a', path.join(ws, 'loop-b'))
+            await assert.rejects(linksToRemoteWindowsPath(path.join(ws, 'loop-a'), [ws]), { code: 'ELOOP' })
+        })
+    })
+
+    describe('requiresAcceptance with the Windows checks', () => {
+        // IS_WINDOWS_PLATFORM is read when executeBash loads, so these tests load a second copy of the
+        // module while process.platform reads 'win32'. Each case calls requiresAcceptance only.
+        let windowsExecuteBash: typeof ExecuteBash
+
+        before(() => {
+            const modulePath = require.resolve('./executeBash')
+            const cached = require.cache[modulePath]
+            const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+            delete require.cache[modulePath]
+            Object.defineProperty(process, 'platform', { value: 'win32' })
+            try {
+                const windowsModule: typeof import('./executeBash') = require('./executeBash')
+                windowsExecuteBash = windowsModule.ExecuteBash
+            } finally {
+                Object.defineProperty(process, 'platform', platform)
+                require.cache[modulePath] = cached
+            }
+            assert.notStrictEqual(windowsExecuteBash, ExecuteBash, 'test setup must load a second copy')
+        })
+
+        const requiresAcceptance = (executeBash: typeof ExecuteBash, command: string, cwd: string) => {
+            const features = new TestFeatures()
+            return new executeBash({
+                ...features,
+                workspace: {
+                    ...features.workspace,
+                    getAllWorkspaceFolders: () => [{ uri: URI.file(ws).toString(), name: 'ws' }],
+                },
+            } as any).requiresAcceptance({ command, cwd })
+        }
+
+        it('requires acceptance for a cwd that is a link to a UNC path, without opening the target', async () => {
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'dir', path.join(ws, 'share-link'))
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for an argument that is a link to a UNC path, without opening the target', async () => {
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type share-link', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for an argument below a chain of two links to a UNC path', async () => {
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type first/notes.txt', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('does not require acceptance for a link to a file in the workspace (control)', async () => {
+            const result = await requiresAcceptance(windowsExecuteBash, 'type in-link', ws)
+            assert.equal(result.requiresAcceptance, false)
+        })
+
+        it('keeps the result on other platforms for a link to a UNC path string', async () => {
+            // On Linux and macOS the target string is a relative name in the workspace folder.
+            const result = await requiresAcceptance(ExecuteBash, 'type share-link', ws)
+            assert.equal(result.requiresAcceptance, false)
+        })
     })
 })
