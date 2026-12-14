@@ -509,6 +509,22 @@ describe('CodeWhispererService', function () {
 
                 assert.ok(!errorLog().includes('setpaidtier'), errorLog())
             })
+
+            it('does not log a missing URL for a status-only request', async function () {
+                stubResponse({ status: 'ACTIVE' })
+
+                await service.createSubscriptionToken({ statusOnly: true } as any)
+
+                assert.ok(!errorLog().includes('setpaidtier'), errorLog())
+            })
+
+            it('logs a missing URL for a request that is not status-only', async function () {
+                stubResponse({ status: 'INACTIVE' })
+
+                await service.createSubscriptionToken({ statusOnly: false } as any)
+
+                assert.ok(errorLog().includes('setpaidtier: no encodedVerificationUrl'), errorLog())
+            })
         })
     })
 })
