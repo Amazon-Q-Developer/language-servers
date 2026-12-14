@@ -3855,8 +3855,13 @@ ${' '.repeat(8)}}
         let stream: any
         let session: any
         let run: sinon.SinonStub
+        let workspaceDir: string
 
         beforeEach(() => {
+            workspaceDir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'shell-approval-')))
+            ;(testFeatures.workspace.getAllWorkspaceFolders as sinon.SinonStub).returns([
+                { uri: URI.file(workspaceDir).toString(), name: 'ws' },
+            ])
             ;(testFeatures.agent.getTools as sinon.SinonStub).returns([
                 { toolSpecification: { name: 'executeBash', description: 'shell' } },
             ])
@@ -3887,10 +3892,14 @@ ${' '.repeat(8)}}
             }
         })
 
-        const request = (command: string): ToolUse & { stop: boolean } => ({
+        afterEach(() => {
+            rmSync(workspaceDir, { recursive: true, force: true })
+        })
+
+        const request = (command: string, cwd: string = workspaceDir): ToolUse & { stop: boolean } => ({
             name: 'executeBash',
             toolUseId: 'shell-arguments',
-            input: { command },
+            input: { command, cwd },
             stop: true,
         })
 
@@ -3949,6 +3958,41 @@ ${' '.repeat(8)}}
                 })
             })
         }
+
+        it('waits for approval before executing a plain command with an empty cwd', async () => {
+            const wait = sinon.stub(chatController, 'waitForToolApproval').callsFake(async () => {
+                sinon.assert.notCalled(run)
+            })
+            const plainCommand = process.platform === 'win32' ? 'dir' : 'pwd'
+            await chatController.processToolUses(
+                [request(plainCommand, '')],
+                stream,
+                session,
+                'tabId',
+                mockCancellationToken
+            )
+            sinon.assert.calledOnce(wait)
+            sinon.assert.callOrder(wait, run)
+            sinon.assert.notCalled(session.addApprovedPath)
+        })
+
+        it('does not execute a plain command with an empty cwd when approval is rejected', async () => {
+            const wait = sinon.stub(chatController, 'waitForToolApproval').rejects(new ToolApprovalException())
+            const plainCommand = process.platform === 'win32' ? 'dir' : 'pwd'
+            await assert.rejects(
+                chatController.processToolUses(
+                    [request(plainCommand, '')],
+                    stream,
+                    session,
+                    'tabId',
+                    mockCancellationToken
+                ),
+                ToolApprovalException
+            )
+            sinon.assert.calledOnce(wait)
+            sinon.assert.notCalled(run)
+            sinon.assert.notCalled(session.addApprovedPath)
+        })
 
         it('displays a plain read-only command without waiting for approval', async () => {
             const wait = sinon.stub(chatController, 'waitForToolApproval').resolves()
