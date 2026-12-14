@@ -307,8 +307,26 @@ describe('OAuthClient request connections', function () {
         return (OAuthClient as any).discoveryFetch(url, rs, 'authorization server')
     }
 
+    /** Records each address that the lookup of a request connection hands to the connection */
+    function recordConnectAddresses(): string[] {
+        const handed: string[] = []
+        const connectLookup = (OAuthClient as any).connectLookup.bind(OAuthClient)
+        sinon.stub(OAuthClient as any, 'connectLookup').callsFake((rs: unknown, label: unknown) => {
+            const lookup = connectLookup(rs, label)
+            return (hostname: string, options: object, callback: (...args: any[]) => void) =>
+                lookup(hostname, options, (error: Error | null, address: any, family?: number) => {
+                    if (!error) {
+                        handed.push(...(typeof address === 'string' ? [address] : address.map((a: any) => a.address)))
+                    }
+                    callback(error, address, family)
+                })
+        })
+        return handed
+    }
+
     it('connects to the address that the lookup of its own connection checked', async () => {
         const lookup = resolveAs({ 'auth.example.test': [['127.0.0.1']] })
+        const handed = recordConnectAddresses()
         answer = res => res.writeHead(200, { 'x-two': ['a', 'b'], 'set-cookie': ['c=1', 'd=2'] }).end('{"ok":true}')
 
         const response = await discover(`http://auth.example.test:${port}/meta`, loopbackServer)
@@ -321,6 +339,7 @@ describe('OAuthClient request connections', function () {
         assert.equal(response.headers.get('x-missing'), null)
         assert.deepEqual(await response.json(), { ok: true })
         assert.deepEqual(requests, [`auth.example.test:${port}/meta`])
+        assert.deepEqual(handed, ['127.0.0.1'])
         // Once for the check before the request, once for the connection
         assert.equal(lookup.withArgs('auth.example.test').callCount, 2)
     })
@@ -332,17 +351,19 @@ describe('OAuthClient request connections', function () {
     ]) {
         it(`does not connect when the connection resolves a public host name to ${later}`, async () => {
             resolveAs({ 'mcp.example.com': [['93.184.216.34']], 'auth.example.test': [['93.184.216.35'], [later]] })
+            const handed = recordConnectAddresses()
 
             await assert.rejects(
                 discover(`http://auth.example.test:${port}/meta`, publicServer),
                 new RegExp(`^Error: OAuth: authorization server is on a ${scope} address`)
             )
-            assert.deepEqual(requests, [])
+            assert.deepEqual(handed, [])
         })
     }
 
     it('does not send the refresh token when the connection resolves the token endpoint to a loopback address', async () => {
         resolveAs({ 'mcp.example.com': [['93.184.216.34']], 'auth.example.test': [['93.184.216.35'], ['127.0.0.1']] })
+        const handed = recordConnectAddresses()
 
         await assert.rejects(
             (OAuthClient as any).refreshGrant(
@@ -356,7 +377,7 @@ describe('OAuthClient request connections', function () {
             ),
             /OAuth: token endpoint is on a loopback address/
         )
-        assert.deepEqual(requests, [])
+        assert.deepEqual(handed, [])
     })
 
     it('checks the connection of a redirect target', async () => {
@@ -379,7 +400,67 @@ describe('OAuthClient request connections', function () {
         }
 
         const response = await discover(`http://127.0.0.1:${port}/meta`, loopbackServer)
-        await assert.rejects(response.text())
+        // Node fails the response with an 'aborted' error
+        await assert.rejects(response.text(), /^Error: aborted$/)
+    })
+
+    it('fails a read of a response that is cancelled before its body is complete', async () => {
+        resolveAs({})
+        answer = res => {
+            res.writeHead(200, { 'content-length': '100' })
+            res.write('{"partial"')
+        }
+
+        const response = await discover(`http://127.0.0.1:${port}/meta`, loopbackServer)
+        const text = response.text()
+        await response.body.cancel()
+
+        await assert.rejects(text, /^Error: OAuth: the response ended before its body was complete$/)
+    })
+
+    it('sends the default headers and the headers of the caller', async () => {
+        let headers: http.IncomingHttpHeaders | undefined
+        server.removeAllListeners('request')
+        server.on('request', (req: http.IncomingMessage, res: http.ServerResponse) => {
+            headers = req.headers
+            req.resume()
+            res.writeHead(404).end()
+        })
+
+        // Discovery of the protected resource metadata sends MCP-Protocol-Version
+        await (OAuthClient as any).discoverProtectedResourceMetadata(new URL(`http://127.0.0.1:${port}/`))
+
+        assert.equal(headers?.['accept'], '*/*')
+        assert.equal(headers?.['accept-encoding'], 'identity')
+        assert.equal(headers?.['user-agent'], 'node')
+        assert.equal(headers?.['mcp-protocol-version'], '2025-03-26')
+        assert.equal(headers?.['host'], `127.0.0.1:${port}`)
+    })
+
+    it('sends the length and the headers of a request body', async () => {
+        let received: { headers: http.IncomingHttpHeaders; body: string } | undefined
+        server.removeAllListeners('request')
+        server.on('request', (req: http.IncomingMessage, res: http.ServerResponse) => {
+            const chunks: Buffer[] = []
+            req.on('data', chunk => chunks.push(chunk))
+            req.on('end', () => {
+                received = { headers: req.headers, body: Buffer.concat(chunks).toString() }
+                res.writeHead(201, { 'content-type': 'application/json' }).end('{"client_id":"cid"}')
+            })
+        })
+
+        const resp = await (OAuthClient as any).json(
+            `http://127.0.0.1:${port}/register`,
+            loopbackServer,
+            'registration endpoint',
+            { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"client_name":"kiro"}' }
+        )
+
+        assert.deepEqual(resp, { client_id: 'cid' })
+        assert.equal(received?.headers['content-type'], 'application/json')
+        assert.equal(received?.headers['content-length'], '22')
+        assert.equal(received?.headers['accept-encoding'], 'identity')
+        assert.equal(received?.body, '{"client_name":"kiro"}')
     })
 
     it('rejects a URL that is not HTTP or HTTPS', async () => {
