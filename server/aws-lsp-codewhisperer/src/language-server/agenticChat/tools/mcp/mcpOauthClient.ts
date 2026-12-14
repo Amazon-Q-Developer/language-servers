@@ -1267,6 +1267,15 @@ export class OAuthClient {
                     })
                 }
             )
+            // The connection must complete (for HTTPS, its TLS handshake too) within CONNECT_TIMEOUT_MS
+            request.on('socket', socket => {
+                const timer = setTimeout(
+                    () => request.destroy(new Error(`OAuth: could not connect to the ${label} in time`)),
+                    CONNECT_TIMEOUT_MS
+                )
+                socket.once(transport === https ? 'secureConnect' : 'connect', () => clearTimeout(timer))
+                socket.once('close', () => clearTimeout(timer))
+            })
             request.on('timeout', () => request.destroy(new Error(`OAuth: the ${label} did not respond in time`)))
             request.on('error', reject)
             request.end(body)
