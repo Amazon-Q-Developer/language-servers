@@ -1073,15 +1073,23 @@ export class OAuthClient {
     /**
      * Where the MCP server at `rs` is. An IP address or a localhost name in the URL gives its own scope. Another
      * host name gives the scope of the address that checkedServerAddress connected to over HTTPS. A host name over
-     * HTTP, a failed connection and a blocked address give public.
+     * HTTP, a failed connection and a blocked address give public. Logs the scope and where it came from.
      */
     private static async findServerScope(rs: URL): Promise<ServerScope> {
         let scope = literalScope(bareHost(rs.hostname))
-        if (scope === undefined && rs.protocol === 'https:') {
+        let source = 'an address or localhost name in its URL'
+        if (scope === undefined && rs.protocol !== 'https:') {
+            source = 'a host name over HTTP, which has no checked TLS connection'
+        } else if (scope === undefined) {
             const address = await this.checkedServerAddress(rs)
             scope = address === undefined ? undefined : addressScope(address)
+            source =
+                address === undefined ? 'a failed or timed-out TLS check' : 'the address of its checked TLS connection'
         }
-        return scope === undefined || scope === 'blocked' ? 'public' : scope
+        const result = scope === undefined || scope === 'blocked' ? 'public' : scope
+        const blocked = scope === 'blocked' ? ', which is link-local or reserved' : ''
+        this.logger.info(`OAuth: the MCP server at ${rs.origin} counts as ${result}, from ${source}${blocked}`)
+        return result
     }
 
     /**

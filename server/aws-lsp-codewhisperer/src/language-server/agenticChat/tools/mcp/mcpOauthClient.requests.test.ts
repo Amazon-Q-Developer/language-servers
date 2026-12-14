@@ -649,10 +649,20 @@ describe('OAuthClient scope of the MCP server', function () {
     let connections: number
     let showDocument: sinon.SinonStub
     let sockets: net.Socket[]
+    let info: sinon.SinonSpy
+
+    /** The log lines about the scope of the MCP server */
+    function scopeLogLines(): string[] {
+        return info
+            .getCalls()
+            .map(call => String(call.args[0]))
+            .filter(line => line.startsWith('OAuth: the MCP server at '))
+    }
 
     beforeEach(async () => {
         connections = 0
         sockets = []
+        info = sinon.spy()
         // A plain TCP server, so a TLS handshake with it fails
         listener = net.createServer(socket => {
             connections++
@@ -666,11 +676,7 @@ describe('OAuthClient scope of the MCP server', function () {
         })
         port = (listener.address() as AddressInfo).port
         showDocument = sinon.stub().rejects(new Error('BROWSER_LAUNCHED'))
-        OAuthClient.initialize(
-            {} as any,
-            { info: () => {}, warn: () => {} } as any,
-            { window: { showDocument } } as any
-        )
+        OAuthClient.initialize({} as any, { info, warn: () => {} } as any, { window: { showDocument } } as any)
     })
 
     afterEach(async () => {
@@ -750,6 +756,9 @@ describe('OAuthClient scope of the MCP server', function () {
 
         assert.equal(await serverScope(`https://mcp.example.test:${port}/mcp`), 'public')
         assert.equal(connections, 1)
+        assert.deepEqual(scopeLogLines(), [
+            `OAuth: the MCP server at https://mcp.example.test:${port} counts as public, from a failed or timed-out TLS check`,
+        ])
     })
 
     it('counts a host name as public when its certificate does not match, with NODE_TLS_REJECT_UNAUTHORIZED=0', async () => {
@@ -781,40 +790,75 @@ describe('OAuthClient scope of the MCP server', function () {
         assert.equal(connections, 0)
     })
 
-    for (const [url, scope] of [
-        ['http://127.0.0.1:3000/mcp', 'loopback'],
-        ['https://localhost:3000/mcp', 'loopback'],
-        ['http://app.localhost:3000/mcp', 'loopback'],
-        ['https://[::1]:3000/mcp', 'loopback'],
-        ['https://10.9.9.9/mcp', 'private'],
-        ['https://93.184.216.34/mcp', 'public'],
-        ['https://169.254.1.1/mcp', 'public'],
+    const inUrl = 'from an address or localhost name in its URL'
+    for (const [url, scope, logLine] of [
+        [
+            'http://127.0.0.1:3000/mcp',
+            'loopback',
+            `the MCP server at http://127.0.0.1:3000 counts as loopback, ${inUrl}`,
+        ],
+        [
+            'https://localhost:3000/mcp',
+            'loopback',
+            `the MCP server at https://localhost:3000 counts as loopback, ${inUrl}`,
+        ],
+        [
+            'http://app.localhost:3000/mcp',
+            'loopback',
+            `the MCP server at http://app.localhost:3000 counts as loopback, ${inUrl}`,
+        ],
+        ['https://[::1]:3000/mcp', 'loopback', `the MCP server at https://[::1]:3000 counts as loopback, ${inUrl}`],
+        ['https://10.9.9.9/mcp', 'private', `the MCP server at https://10.9.9.9 counts as private, ${inUrl}`],
+        ['https://93.184.216.34/mcp', 'public', `the MCP server at https://93.184.216.34 counts as public, ${inUrl}`],
+        [
+            'https://169.254.1.1/mcp',
+            'public',
+            `the MCP server at https://169.254.1.1 counts as public, ${inUrl}, which is link-local or reserved`,
+        ],
         // A host name over http has no checked connection
-        ['http://mcp.example.test/mcp', 'public'],
+        [
+            'http://mcp.example.test/mcp',
+            'public',
+            'the MCP server at http://mcp.example.test counts as public, from a host name over HTTP, which has no checked TLS connection',
+        ],
+        // The log line has the origin of the URL only
+        [
+            'http://alice:s3cret@mcp.example.test/mcp?api_key=k123',
+            'public',
+            'the MCP server at http://mcp.example.test counts as public, from a host name over HTTP, which has no checked TLS connection',
+        ],
     ]) {
-        it(`gives ${url} the scope ${scope} without a connection`, async () => {
+        it(`gives ${url} the scope ${scope} without a connection, and logs why`, async () => {
             const lookup = resolveAs({ 'mcp.example.test': [['127.0.0.1']] })
             const connect = sinon.spy(OAuthClient as any, 'checkedServerAddress')
 
             assert.equal(await serverScope(url), scope)
             sinon.assert.notCalled(connect)
             sinon.assert.notCalled(lookup)
+            assert.deepEqual(scopeLogLines(), [`OAuth: ${logLine}`])
         })
     }
 
-    for (const [address, scope] of [
-        ['10.0.0.2', 'private'],
-        ['127.0.0.1', 'loopback'],
-        ['93.184.216.34', 'public'],
-        ['169.254.169.254', 'public'],
-        [undefined, 'public'],
+    for (const [address, scope, source] of [
+        ['10.0.0.2', 'private', 'from the address of its checked TLS connection'],
+        ['127.0.0.1', 'loopback', 'from the address of its checked TLS connection'],
+        ['93.184.216.34', 'public', 'from the address of its checked TLS connection'],
+        [
+            '169.254.169.254',
+            'public',
+            'from the address of its checked TLS connection, which is link-local or reserved',
+        ],
+        [undefined, 'public', 'from a failed or timed-out TLS check'],
     ] as const) {
         it(`gives a host name whose checked connection reached ${address ?? 'nothing'} the scope ${scope}`, async () => {
             const connect = sinon.stub(OAuthClient as any, 'checkedServerAddress').resolves(address)
-            const rs = new URL('https://mcp.corp.example.test/mcp')
+            const rs = new URL('https://alice:s3cret@mcp.corp.example.test/mcp?api_key=k123')
 
             assert.equal(await (OAuthClient as any).serverScope(rs), scope)
             sinon.assert.calledOnceWithExactly(connect, rs)
+            assert.deepEqual(scopeLogLines(), [
+                `OAuth: the MCP server at https://mcp.corp.example.test counts as ${scope}, ${source}`,
+            ])
         })
     }
 
@@ -919,12 +963,17 @@ describe('OAuthClient scope of the MCP server', function () {
         const rs = new URL('https://mcp.corp.example.test/mcp')
 
         // The registration endpoint, the token endpoint and the authorization endpoint are private targets
+        const logLine =
+            'OAuth: the MCP server at https://mcp.corp.example.test counts as private, from the address of its checked TLS connection'
+
         await assert.rejects(OAuthClient.getValidAccessToken(rs, { interactive: true }), /BROWSER_LAUNCHED/)
         sinon.assert.calledOnce(connect)
         sinon.assert.calledOnce(showDocument)
+        assert.deepEqual(scopeLogLines(), [logLine])
 
         await assert.rejects(OAuthClient.getValidAccessToken(rs, { interactive: true }), /BROWSER_LAUNCHED/)
         sinon.assert.calledTwice(connect)
+        assert.deepEqual(scopeLogLines(), [logLine, logLine])
     })
 })
 
