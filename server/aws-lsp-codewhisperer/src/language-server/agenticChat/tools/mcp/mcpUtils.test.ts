@@ -686,24 +686,36 @@ describe('checkMcpConfigWrite', () => {
     })
 
     it('takes the folder of a path with .. as written, so that a link before the .. does not change it', async function () {
-        const outsideDir = path.join(tmpDir, 'outside')
-        fs.mkdirSync(path.join(outsideDir, 'deep'), { recursive: true })
-        fs.mkdirSync(path.join(outsideDir, '.amazonq'))
-        const type = process.platform === 'win32' ? 'junction' : 'dir'
+        // Another open folder, whose own mcp.json is where the path ends after its links are followed. Its path has
+        // no links, so it is the folder that following the links of the path gives.
+        const otherDir = path.join(fs.realpathSync.native(tmpDir), 'other-repo')
+        fs.mkdirSync(path.join(otherDir, 'deep'), { recursive: true })
+        fs.mkdirSync(path.join(otherDir, '.amazonq'))
+        workspace.getAllWorkspaceFolders = () => [
+            { uri: URI.file(wsDir).toString() },
+            { uri: URI.file(otherDir).toString() },
+        ]
         try {
-            // Followed before the .., wsDir/x/.. is the outside folder, which holds the target of wsDir/.amazonq
-            fs.symlinkSync(path.join(outsideDir, 'deep'), path.join(wsDir, 'x'), type)
-            fs.symlinkSync(path.join(outsideDir, '.amazonq'), path.join(wsDir, '.amazonq'), type)
+            // Followed before the .., wsDir/x/.. is the other folder
+            fs.symlinkSync(
+                path.join(otherDir, 'deep'),
+                path.join(wsDir, 'x'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
         } catch {
             // A link on Windows may need a privilege the test does not have
             this.skip()
         }
 
-        const error = await rejectionOf(
-            checkMcpConfigWrite(workspace, logger, [wsDir, 'x', '..', '.amazonq', 'mcp.json'].join(path.sep))
+        // As written, the path is the mcp.json of wsDir, so it is checked against wsDir and written there. Taking the
+        // folder after the links are followed would check it against the other folder, and refuse it.
+        const target = await checkMcpConfigWrite(
+            workspace,
+            logger,
+            [wsDir, 'x', '..', '.amazonq', 'mcp.json'].join(path.sep)
         )
 
-        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(target).to.equal(path.join(fs.realpathSync.native(wsDir), '.amazonq', 'mcp.json'))
     })
 
     it('returns the global mcp.json as it was given', async () => {
