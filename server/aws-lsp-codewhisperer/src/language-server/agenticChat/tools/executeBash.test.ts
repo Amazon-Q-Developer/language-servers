@@ -69,7 +69,7 @@ describe('ExecuteBash Tool', () => {
 
     it('set requiresAcceptance=false if it is a read-only command', async () => {
         const execBash = new ExecuteBash(features)
-        const validation = await execBash.requiresAcceptance({ command: 'cat file.txt' })
+        const validation = await execBash.requiresAcceptance({ command: 'cat file.txt', cwd: workspaceFolder })
         assert.equal(validation.requiresAcceptance, false, 'Read-only command should not require acceptance')
     })
 
@@ -814,6 +814,54 @@ describe('ExecuteBash Tool', () => {
             }
             const result = await makeExecBash(ws).requiresAcceptance({ command: 'cat alias.txt', cwd: ws })
             assert.equal(result.requiresAcceptance, false, 'in-workspace symlink target should not require acceptance')
+        })
+
+        describe('without a cwd', () => {
+            for (const cwd of [undefined, '']) {
+                for (const command of ['pwd', 'ls', 'cat notes.txt', 'cat .aws/credentials']) {
+                    it(`requires acceptance for ${JSON.stringify(command)} with cwd ${JSON.stringify(cwd)}`, async () => {
+                        fs.writeFileSync(path.join(ws, 'notes.txt'), 'hello')
+
+                        const result = await makeExecBash(ws).requiresAcceptance({ command, cwd })
+
+                        assert.equal(result.requiresAcceptance, true)
+                        assert.equal(result.warning, outOfWorkspaceWarningmessage)
+                        assert.equal(result.approvalPaths, undefined, 'an approval must not allow later commands')
+                    })
+                }
+            }
+
+            it('requires acceptance while the process runs in the workspace', async () => {
+                const originalCwd = process.cwd()
+                process.chdir(ws)
+                try {
+                    const result = await makeExecBash(ws).requiresAcceptance({ command: 'pwd', cwd: '' })
+
+                    assert.equal(result.requiresAcceptance, true)
+                    assert.equal(result.approvalPaths, undefined)
+                } finally {
+                    process.chdir(originalCwd)
+                }
+            })
+
+            it('keeps the credential warning for an absolute credential path', async () => {
+                const credentials = path.join(outside, 'credentials')
+                fs.writeFileSync(credentials, 'synthetic fixture only')
+
+                const result = await makeExecBash(ws).requiresAcceptance({ command: `cat '${credentials}'`, cwd: '' })
+
+                assert.equal(result.requiresAcceptance, true)
+                assert.equal(result.warning, credentialFileWarningMessage)
+            })
+
+            it('does NOT require acceptance for the same command with the workspace as cwd', async () => {
+                fs.writeFileSync(path.join(ws, 'notes.txt'), 'hello')
+
+                for (const command of ['pwd', 'ls', 'cat notes.txt']) {
+                    const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
+                    assert.equal(result.requiresAcceptance, false, command)
+                }
+            })
         })
 
         describe('what an approval allows for later commands', () => {
