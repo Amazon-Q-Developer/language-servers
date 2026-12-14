@@ -502,7 +502,7 @@ describe('CodeWhispererService', function () {
                 assert.ok(logged.includes('hasToken: false'), logged)
             })
 
-            it('logs nothing when the response has a verification URL', async function () {
+            it('does not log a missing URL when the response has a verification URL', async function () {
                 stubResponse({ status: 'INACTIVE', encodedVerificationUrl: 'https://example.com/verify' })
 
                 await service.createSubscriptionToken({} as any)

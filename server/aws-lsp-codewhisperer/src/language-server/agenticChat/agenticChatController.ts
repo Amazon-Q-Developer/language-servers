@@ -5347,6 +5347,7 @@ export class AgenticChatController implements ChatHandlers {
         const restoreLines = (result: Result<ChatResultWithMetadata, string>, partial: boolean) => {
             const chatResult = result.success ? result.data.chatResult : undefined
             if (restorer && chatResult?.body) {
+                // Span offsets are taken as UTF-16 offsets into the body.
                 // A line that a code reference starts or ends inside stays as the model wrote it
                 const spans = (chatResult.codeReference ?? []).flatMap(reference =>
                     reference.recommendationContentSpan

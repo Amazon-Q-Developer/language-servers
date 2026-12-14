@@ -138,7 +138,7 @@ export class FsWrite {
             targetPath.state === 'unverified'
                 ? await this.workspace.fs.exists(targetPath.path)
                 : targetPath.state === 'existing'
-        // The model reads the file without invisible characters. Lines that it writes unchanged keep them.
+        // The model reads the file without invisible characters. createLineRestorer says which lines get them back.
         let readDone = false
         const write = (readExisting: boolean) =>
             updateCheckedFile(

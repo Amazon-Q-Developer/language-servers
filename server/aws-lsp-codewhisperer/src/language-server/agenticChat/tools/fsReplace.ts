@@ -173,7 +173,8 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         // Use string indexOf and substring for safer replacement with special characters
         const exactMatch = findExactMatch(fileContent, normalizedOldStr, diff.oldStr)
         const [startIndex, endIndex] = exactMatch ?? findSanitizedMatch(fileContent, normalizedOldStr, diff.oldStr)
-        // A match in the text that the model reads keeps removed characters on lines that newStr leaves unchanged
+        // For a match in the text that the model reads, see createLineRestorer for the lines of newStr that get
+        // removed characters back
         const replacement = exactMatch
             ? normalizedNewStr
             : restoreSanitizedLines(normalizedNewStr, fileContent.substring(startIndex, endIndex))

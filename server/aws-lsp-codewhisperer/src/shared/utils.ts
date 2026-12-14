@@ -767,7 +767,10 @@ export function sanitizeInputWithOffsets(text: string): {
 
 const LINE_BREAK = /(\r\n|\r|\n)/
 
-/** The result of a line restorer: the restored text, and `shift` that maps an offset in the input to `text` */
+/**
+ * The result of a line restorer: the restored text, and `shift`, which maps an offset in the input to `text` when the
+ * offset is not strictly inside a restored line
+ */
 export interface RestoredLines {
     text: string
     shift: (offset: number) => number
