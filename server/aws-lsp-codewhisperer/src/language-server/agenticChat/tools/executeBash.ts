@@ -291,7 +291,9 @@ export async function linksToRemoteWindowsPath(inputPath: string, workspaceFolde
             throw Object.assign(new Error(`Too many levels of symbolic links: ${inputPath}`), { code: 'ELOOP' })
         }
         const linkTarget = await fsPromises.readlink(next)
-        if (isRemoteWindowsPath(win32.resolve(current, linkTarget), workspaceFolders)) {
+        // Test the target with the rest of the path, so that a link to a share root above a workspace
+        // folder is not reported for a path in that folder
+        if (isRemoteWindowsPath(win32.resolve(current, linkTarget, ...remaining), workspaceFolders)) {
             return true
         }
         const target = pathParts(resolve(current, linkTarget))
