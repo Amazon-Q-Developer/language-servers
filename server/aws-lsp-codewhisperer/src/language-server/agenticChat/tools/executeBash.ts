@@ -407,8 +407,9 @@ export class ExecuteBash {
                         }
                 }
             }
-            // Finally, check if the cwd is outside the workspace
-            if (cwdNeedingApproval) {
+            // Finally, check the cwd. A command without one runs in the language server's working
+            // directory, which the checks above cannot resolve arguments against.
+            if (cwdNeedingApproval || !params.cwd) {
                 return {
                     requiresAcceptance: true,
                     warning: outOfWorkspaceWarningmessage,
@@ -543,8 +544,8 @@ export class ExecuteBash {
      * is a symlink escaping the workspace, or that targets a credential file.
      */
     private looksLikeRelativePath(arg: string, cwd?: string): boolean {
-        // Without a cwd there is no base to resolve a relative argument against,
-        // so keep the previous behavior and do not treat it as a path.
+        // Without a cwd there is no base to resolve a relative argument against, so it is not
+        // treated as a path. requiresAcceptance asks for approval for a command without a cwd.
         if (!cwd || arg.length === 0 || arg.startsWith('-')) {
             return false
         }
