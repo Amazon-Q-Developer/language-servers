@@ -1044,15 +1044,6 @@ export class OAuthClient {
     }
 
     /**
-     * The scope of a URL host as a target: the scope of the address, or of the addresses that the name resolves to,
-     * where a blocked address decides first and then the address closest to this computer. Undefined when the name
-     * does not resolve.
-     */
-    private static async hostScope(hostname: string): Promise<AddressScope | undefined> {
-        return closestScope(await this.hostScopes(hostname))
-    }
-
-    /**
      * The scope of the MCP server at `rs`, which decides where it may send the client. For the URL object of a
      * getValidAccessToken call it is found once and reused for the rest of the call; for another URL object it is
      * found again at each call.

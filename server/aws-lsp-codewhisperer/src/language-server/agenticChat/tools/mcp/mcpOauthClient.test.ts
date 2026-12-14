@@ -133,6 +133,19 @@ describe('OAuthClient helpers', () => {
                 expect(() => validate(endpoint)).to.throw()
             })
         }
+
+        for (const endpoint of [
+            'file:///tmp/token',
+            'javascript:alert(1)',
+            'command:workbench.action.terminal.new',
+            'vscode://file/tmp/token',
+        ]) {
+            it(`rejects the ${endpoint.split(':')[0]}: URL ${endpoint}`, () => {
+                expect(() => validate(endpoint)).to.throw(
+                    'OAuth: token endpoint must use HTTPS unless it is a loopback address'
+                )
+            })
+        }
     })
 
     describe('validateAuthorizationEndpoint()', () => {
@@ -1620,6 +1633,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
                 'metadata.example.com': ['169.254.169.254'],
                 'intranet.example.com': ['10.1.2.3'],
                 'mixed.example.com': ['93.184.216.36', '192.168.0.10'],
+                'partly-blocked.example.com': ['93.184.216.37', '169.254.169.254'],
                 'mcp.corp.example.com': ['10.0.0.2'],
                 'sso.corp.example.com': ['10.0.0.3'],
                 'mcp.rebind.example.com': ['127.0.0.1'],
@@ -1646,8 +1660,9 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
 
     afterEach(() => sinon.restore())
 
-    describe('hostScope()', () => {
-        const cases: [string, string | undefined][] = [
+    describe('hostScopes()', () => {
+        // The scope of each address of the host
+        const cases: [string, string | string[] | undefined][] = [
             ['https://93.184.216.34/', 'public'],
             ['https://[2606:4700::1111]/', 'public'],
             ['https://172.32.0.1/', 'public'],
@@ -1681,19 +1696,22 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             ['https://auth.example.com/', 'public'],
             ['https://intranet.example.com/', 'private'],
             ['https://metadata.example.com/', 'blocked'],
-            ['https://mixed.example.com/', 'private'],
+            ['https://mixed.example.com/', ['public', 'private']],
+            ['https://partly-blocked.example.com/', ['public', 'blocked']],
             ['https://unknown.example.com/', undefined],
         ]
         for (const [url, scope] of cases) {
             it(`classifies ${url} as ${scope ?? 'unknown'}`, async () => {
-                expect(await (OAuthClient as any).hostScope(new URL(url).hostname)).to.equal(scope)
+                expect(await (OAuthClient as any).hostScopes(new URL(url).hostname)).to.deep.equal(
+                    scope === undefined ? undefined : [scope].flat()
+                )
             })
         }
 
         it('does not resolve an IP address or a localhost name', async () => {
-            await (OAuthClient as any).hostScope('10.0.0.5')
-            await (OAuthClient as any).hostScope('[::1]')
-            await (OAuthClient as any).hostScope('localhost')
+            await (OAuthClient as any).hostScopes('10.0.0.5')
+            await (OAuthClient as any).hostScopes('[::1]')
+            await (OAuthClient as any).hostScopes('localhost')
             expect(lookup.called).to.be.false
         })
     })
@@ -1718,6 +1736,8 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             ['http://localhost:3000/mcp', 'http://127.0.0.1:8080/token', true],
             ['http://localhost:3000/mcp', 'https://10.0.0.5/token', true],
             ['http://localhost:3000/mcp', 'https://[fe80::1]/token', false],
+            // One blocked address blocks a host name, whatever its other addresses are
+            ['http://localhost:3000/mcp', 'https://partly-blocked.example.com/token', false],
             // The host that the user chose is allowed
             ['https://10.9.9.9/mcp', 'https://10.9.9.9:8443/token', true],
             // An IP address in the MCP server URL gives its own scope
@@ -1794,14 +1814,20 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             for (const call of fetchStub.getCalls()) {
                 expect(call.args[1].redirect).to.equal('manual')
             }
+            // The target of each hop is checked
+            expect(lookup.withArgs('auth.example.com').callCount).to.equal(2)
         })
 
-        for (const location of [
-            'http://169.254.169.254/metadata',
-            'https://10.0.0.5/internal',
-            'https://metadata.example.com/',
-            'http://auth.example.com/plaintext',
-            'file:///tmp/authorize',
+        const notHttps = 'OAuth: the authorization server redirected to a URL that does not use HTTPS'
+        const refused = (where: string) =>
+            `OAuth: authorization server is on ${where} address, which this MCP server cannot send the client to`
+        for (const [location, message] of [
+            ['http://169.254.169.254/metadata', notHttps],
+            ['https://169.254.169.254/metadata', refused('a link-local or reserved')],
+            ['https://10.0.0.5/internal', refused('a private')],
+            ['https://metadata.example.com/', refused('a link-local or reserved')],
+            ['http://auth.example.com/plaintext', notHttps],
+            ['file:///tmp/authorize', notHttps],
         ]) {
             it(`does not follow a redirect to ${location}`, async () => {
                 const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat').resolves(redirectTo(location))
@@ -1813,7 +1839,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
                     )
                     expect.fail('should have thrown')
                 } catch (e: any) {
-                    expect(e.message).to.include('authorization server')
+                    expect(e.message).to.equal(message)
                 }
                 expect(fetchStub.calledOnce).to.be.true
             })
@@ -1890,7 +1916,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
         })
     })
 
-    it('sends the client registration once, and fails on a redirect', async () => {
+    it('sends the client registration once, as a POST that does not follow a redirect', async () => {
         const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat').resolves({
             ok: true,
             status: 201,
