@@ -2894,6 +2894,43 @@ describe('AgenticChatController', () => {
                 assert.strictEqual(result.body, 'const n = 1\nconst who = "👩\u200D💻"\nconst m = 3')
             })
 
+            for (const [name, lineBreak] of [
+                ['\\r\\n', '\r\n'],
+                ['\\r', '\r'],
+            ]) {
+                it(`keep their invisible characters in a partial result whose last line break is ${name}`, async () => {
+                    await runInlineChat([`const who = "👩💻"${lineBreak}`, 'const m = 3'], 1)
+
+                    const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                        .getCalls()
+                        .map(call => call.args[2].body)
+                    assert.deepStrictEqual(bodies, [
+                        `const who = "👩\u200D💻"${lineBreak}`,
+                        `const who = "👩\u200D💻"${lineBreak}const m = 3`,
+                    ])
+                })
+            }
+
+            it('handle a partial result with a line of 100,000 characters before its last line break in under 2 s', async () => {
+                const longLine = 'x'.repeat(100_000)
+                const start = process.hrtime.bigint()
+                const result = (await runInlineChat(
+                    [`${longLine}\nconst who = "👩💻"`, '\nconst m = 3'],
+                    1
+                )) as InlineChatResult
+                const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6
+
+                assert.ok(elapsedMs < 2000, `the inline chat took ${elapsedMs.toFixed(1)} ms`)
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, [
+                    `${longLine}\nconst who = "👩💻"`,
+                    `${longLine}\nconst who = "👩\u200D💻"\nconst m = 3`,
+                ])
+                assert.strictEqual(result.body, `${longLine}\nconst who = "👩\u200D💻"\nconst m = 3`)
+            })
+
             it('leave a partial last line as the model wrote it when the next text continues it', async () => {
                 const result = (await runInlineChat(['const who = "👩💻"', ' + 1\n'], 1)) as InlineChatResult
 

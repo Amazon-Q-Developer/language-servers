@@ -5355,7 +5355,9 @@ export class AgenticChatController implements ChatHandlers {
                         : []
                 )
                 // In a partial body, a last line with no line break after it is left as the model wrote it
-                const end = partial ? chatResult.body.search(/[^\r\n]*$/) : chatResult.body.length
+                const end = partial
+                    ? Math.max(chatResult.body.lastIndexOf('\n'), chatResult.body.lastIndexOf('\r')) + 1
+                    : chatResult.body.length
                 const { text, shift } = restorer(chatResult.body.slice(0, end), spans)
                 chatResult.body = text + chatResult.body.slice(end)
                 chatResult.codeReference = chatResult.codeReference?.map(reference => {
