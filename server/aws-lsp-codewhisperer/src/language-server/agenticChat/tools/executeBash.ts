@@ -442,6 +442,15 @@ export class ExecuteBash {
             const canonicalWorkspaceFolders = await canonicalizeWorkspaceFolders(
                 getWorkspaceFolderPaths(this.workspace)
             )
+            // The two cwd returns below run before the loop over the commands, so they give the highest
+            // category of all the commands and, for a destructive or mutate command, its warning.
+            const commandCategory = ExecuteBash.highestCategory(allCommands)
+            const commandWarning =
+                commandCategory === CommandCategory.Destructive
+                    ? destructiveCommandWarningMessage
+                    : commandCategory === CommandCategory.Mutate
+                      ? mutateCommandWarningMessage
+                      : undefined
             // On Windows, do not check a UNC or device cwd outside the workspace on disk (see
             // isRemoteWindowsPath), or a cwd with a link to one: the checks below would make Windows
             // connect to its host.
@@ -453,14 +462,14 @@ export class ExecuteBash {
             ) {
                 return {
                     requiresAcceptance: true,
-                    warning: outOfWorkspaceWarningmessage,
-                    commandCategory: highestCommandCategory,
+                    warning: commandWarning ?? outOfWorkspaceWarningmessage,
+                    commandCategory,
                 }
             }
             // On Windows, ask about a cwd with a segment that ends in a period or a space (see
             // hasWindowsTrailingDotOrSpace).
             if (IS_WINDOWS_PLATFORM && params.cwd && hasWindowsTrailingDotOrSpace(params.cwd)) {
-                return { requiresAcceptance: true, commandCategory: highestCommandCategory }
+                return { requiresAcceptance: true, commandCategory, ...(commandWarning && { warning: commandWarning }) }
             }
             // The cwd, when running in it needs approval. An approval of an out-of-workspace prompt
             // allows the cwd for later commands only for a read-only command without shell syntax,
@@ -575,6 +584,14 @@ export class ExecuteBash {
             this.logging.warn(`Error while checking acceptance: ${(error as Error).message}`)
             return { requiresAcceptance: true, commandCategory: CommandCategory.ReadOnly }
         }
+    }
+
+    /** The highest category of the commands; a command that is not in commandCategories counts as ReadOnly */
+    private static highestCategory(commands: string[][]): CommandCategory {
+        return commands.reduce(
+            (highest, cmdArgs) => Math.max(highest, commandCategories.get(cmdArgs[0]) ?? CommandCategory.ReadOnly),
+            CommandCategory.ReadOnly
+        )
     }
 
     /**

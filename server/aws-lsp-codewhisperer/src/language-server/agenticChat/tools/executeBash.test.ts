@@ -6,6 +6,8 @@ import {
     outOfWorkspaceWarningmessage,
     credentialFileWarningMessage,
     binaryFileWarningMessage,
+    destructiveCommandWarningMessage,
+    mutateCommandWarningMessage,
     CommandCategory,
     hasWindowsDrivePath,
     hasWindowsUncPath,
@@ -2291,6 +2293,39 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             assert.equal(result.requiresAcceptance, true)
             assert.equal(result.warning, outOfWorkspaceWarningmessage)
             assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('gives the command category and its warning for a UNC cwd or a cwd with a trailing period', async () => {
+            const cases: Array<[string, CommandCategory, string | undefined, string | undefined]> = [
+                // [command, category, warning for a UNC cwd, warning for a cwd with a trailing period]
+                [
+                    'rm x',
+                    CommandCategory.Destructive,
+                    destructiveCommandWarningMessage,
+                    destructiveCommandWarningMessage,
+                ],
+                ['chmod +x x', CommandCategory.Mutate, mutateCommandWarningMessage, mutateCommandWarningMessage],
+                [
+                    'dir && rm x',
+                    CommandCategory.Destructive,
+                    destructiveCommandWarningMessage,
+                    destructiveCommandWarningMessage,
+                ],
+                ['dir', CommandCategory.ReadOnly, outOfWorkspaceWarningmessage, undefined],
+                ['mkdir x', CommandCategory.ReadOnly, outOfWorkspaceWarningmessage, undefined],
+            ]
+            for (const [command, category, remoteWarning, trailingDotWarning] of cases) {
+                for (const cwd of [path.join(ws, 'share-link'), '\\\\host.invalid\\share']) {
+                    const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                    assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+                    assert.equal(result.commandCategory, category, `${command} in ${cwd}`)
+                    assert.equal(result.warning, remoteWarning, `${command} in ${cwd}`)
+                }
+                const result = await requiresAcceptance(windowsExecuteBash, command, `${ws}\\app.`)
+                assert.equal(result.requiresAcceptance, true, command)
+                assert.equal(result.commandCategory, category, command)
+                assert.equal(result.warning, trailingDotWarning, command)
+            }
         })
 
         it('requires acceptance for a cwd below a chain of two links to a UNC path, without opening the target', async () => {
