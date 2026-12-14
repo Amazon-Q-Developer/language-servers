@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.138](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-codewhisperer/v0.0.137...lsp-codewhisperer/v0.0.138) (2026-12-14)
+
+
+### Bug Fixes
+
+* **amazonq:** ask before running a shell command without a working directory ([#3130](https://github.com/Amazon-Q-Developer/language-servers/issues/3130)) ([c4b930d](https://github.com/Amazon-Q-Developer/language-servers/commit/c4b930dd3a47aa72877cab44f9094956ae1af92f))
+
 ## [0.0.137](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-codewhisperer/v0.0.136...lsp-codewhisperer/v0.0.137) (2026-12-11)
 
 
