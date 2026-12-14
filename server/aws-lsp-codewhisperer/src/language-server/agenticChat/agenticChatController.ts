@@ -5344,7 +5344,7 @@ export class AgenticChatController implements ChatHandlers {
         const chatEventParser = new ChatEventParser(requestId, metric, this.#features.logging)
         // The model reads the selection without invisible characters. Lines that it returns unchanged keep them.
         const restorer = selectedLines ? createLineRestorer(selectedLines) : undefined
-        const restoreLines = (result: Result<ChatResultWithMetadata, string>) => {
+        const restoreLines = (result: Result<ChatResultWithMetadata, string>, partial: boolean) => {
             const chatResult = result.success ? result.data.chatResult : undefined
             if (restorer && chatResult?.body) {
                 // A line that a code reference starts or ends inside stays as the model wrote it
@@ -5353,8 +5353,10 @@ export class AgenticChatController implements ChatHandlers {
                         ? [reference.recommendationContentSpan.start, reference.recommendationContentSpan.end]
                         : []
                 )
-                const { text, shift } = restorer(chatResult.body, spans)
-                chatResult.body = text
+                // In a partial body, a last line with no line break after it is left as the model wrote it
+                const end = partial ? chatResult.body.search(/[^\r\n]*$/) : chatResult.body.length
+                const { text, shift } = restorer(chatResult.body.slice(0, end), spans)
+                chatResult.body = text + chatResult.body.slice(end)
                 chatResult.codeReference = chatResult.codeReference?.map(reference => {
                     const span = reference.recommendationContentSpan
                     return span
@@ -5376,7 +5378,7 @@ export class AgenticChatController implements ChatHandlers {
         }
 
         for await (const chatEvent of chatEventStream!) {
-            const result = restoreLines(chatEventParser.processPartialEvent(chatEvent))
+            const result = restoreLines(chatEventParser.processPartialEvent(chatEvent), true)
 
             // terminate early when there is an error
             if (!result.success) {
@@ -5386,7 +5388,7 @@ export class AgenticChatController implements ChatHandlers {
             await this.#sendProgressToClient(result.data.chatResult, partialResultToken)
         }
 
-        return restoreLines(chatEventParser.getResult())
+        return restoreLines(chatEventParser.getResult(), false)
     }
 
     /**

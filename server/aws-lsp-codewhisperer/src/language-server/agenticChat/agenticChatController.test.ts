@@ -2878,6 +2878,42 @@ describe('AgenticChatController', () => {
                 ])
             })
 
+            it('keep their invisible characters in a partial result only once a line break follows the line', async () => {
+                const result = (await runInlineChat(
+                    ['const n = 1\nconst who = "👩💻"', '\nconst m = 3'],
+                    1
+                )) as InlineChatResult
+
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, [
+                    'const n = 1\nconst who = "👩💻"',
+                    'const n = 1\nconst who = "👩\u200D💻"\nconst m = 3',
+                ])
+                assert.strictEqual(result.body, 'const n = 1\nconst who = "👩\u200D💻"\nconst m = 3')
+            })
+
+            it('leave a partial last line as the model wrote it when the next text continues it', async () => {
+                const result = (await runInlineChat(['const who = "👩💻"', ' + 1\n'], 1)) as InlineChatResult
+
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, ['const who = "👩💻"', 'const who = "👩💻" + 1\n'])
+                assert.strictEqual(result.body, 'const who = "👩💻" + 1\n')
+            })
+
+            it('restore the last line of the final result when no line break follows it', async () => {
+                const result = (await runInlineChat(['const m = 3\n', 'const who = "👩💻"'], 1)) as InlineChatResult
+
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, ['const m = 3\n', 'const m = 3\nconst who = "👩💻"'])
+                assert.strictEqual(result.body, 'const m = 3\nconst who = "👩\u200D💻"')
+            })
+
             it('keep the text that each code reference covers', async () => {
                 const modelBody = 'const who = "👩💻"\nconst word = "coop"\nconst m = 3'
                 const afterRestoredLine = { start: modelBody.indexOf('const m'), end: modelBody.length }
