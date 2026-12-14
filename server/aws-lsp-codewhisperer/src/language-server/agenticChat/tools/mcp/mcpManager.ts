@@ -1056,7 +1056,8 @@ export class McpManager {
      * The consent check of a periodic registry sync. It does not wait behind another prompt: when the consent prompt
      * queue is taken, it returns undefined and records nothing, so the next sync asks again. Its prompt holds the
      * queue for at most REGISTRY_SYNC_CONSENT_TIMEOUT_MS. An unanswered prompt then counts as a denial for this
-     * session and stays open; a late Allow records the approval and clears that denial.
+     * session and stays open; a late Allow replaces that denial with an approval for this session, and records
+     * nothing in the consent store, so the stored approval of the running version stays.
      */
     private async askForSyncConsent(
         serverName: string,
@@ -1087,19 +1088,12 @@ export class McpManager {
             this.features.logging.info(
                 `MCP Registry: Consent prompt for '${serverName}' was not answered in time; keeping the approved configuration`
             )
+            // The prompt itself remembers a late Allow for this session (rememberConsentAnswer)
             void answer
-                .then(async late => {
+                .then(late => {
                     if (late.outcome === 'allowed') {
-                        await recordApproval(
-                            this.features.workspace,
-                            this.features.logging,
-                            serverName,
-                            cfg,
-                            scope.configPath,
-                            late.toolGrants
-                        )
                         this.features.logging.info(
-                            `MCP Registry: recorded a late approval for '${serverName}'; the next sync installs it`
+                            `MCP Registry: approved '${serverName}' late for this session; the next sync in this session installs it`
                         )
                     }
                 })
@@ -3851,8 +3845,8 @@ export class McpManager {
         }
         if (consent === 'denied' || consent === 'failed') {
             // An unanswered sync prompt counts as a denial for the session, so the next sync does not open a second
-            // prompt for the same version. A late Allow to that prompt records the approval, so a later sync
-            // installs the version.
+            // prompt for the same version. A late Allow to that prompt approves the version for the session, so a
+            // later sync in this session installs it and records its approval.
             this.features.logging.info(
                 `MCP Registry: Kept server '${unsanitizedName}' at its approved configuration; version ${registryServer.version} from the registry was not allowed`
             )
