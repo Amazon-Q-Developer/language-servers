@@ -228,6 +228,8 @@ export class McpManager {
     private static readonly configMutex = new Mutex()
     private static readonly personaMutex = new Mutex()
     private readonly serverInitMutexes = new Map<string, Mutex>()
+    // Consent prompts are shown one at a time
+    private readonly consentPromptMutex = new Mutex()
     private toolNameMapping: Map<string, { serverName: string; toolName: string }>
     private serverNameMapping: Map<string, string>
     private agentConfig!: AgentConfig
@@ -950,7 +952,7 @@ export class McpManager {
      * the caller records the approval of the returned tool grants. It is 'denied' when the user denies them or
      * closes the prompt, and the denial is then remembered for the session. It is 'failed' when the prompt cannot
      * be shown. `beforeAsking` runs when there is no approval, before a remembered denial or the prompt; `denied`
-     * tells which of the two follows.
+     * tells which of the two follows. A prompt waits until no other consent prompt is open.
      */
     private async askForServerConsent(
         serverName: string,
@@ -958,19 +960,47 @@ export class McpManager {
         scope: { configPath: string; isWorkspaceScoped: boolean; kind: string },
         beforeAsking?: (denied: boolean) => Promise<void>
     ): Promise<{ outcome: 'approved' | 'allowed' | 'denied' | 'failed'; toolGrants: readonly string[] }> {
-        const { configPath, isWorkspaceScoped } = scope
-        let toolGrants = this.consentToolGrants(serverName, scope)
-        if (this.sessionDeniedConsent.has(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants))) {
+        const toolGrants = this.consentToolGrants(serverName, scope)
+        if (this.sessionDeniedConsent.has(this.getConsentDenyKey(serverName, scope.configPath, cfg, toolGrants))) {
             await beforeAsking?.(true)
             return { outcome: 'denied', toolGrants }
         }
-        if (
-            await hasApproval(this.features.workspace, this.features.logging, serverName, cfg, configPath, toolGrants)
-        ) {
+        if (await this.hasConsentApproval(serverName, cfg, scope.configPath, toolGrants)) {
             return { outcome: 'approved', toolGrants }
         }
         await beforeAsking?.(false)
+        return this.consentPromptMutex.runExclusive(async () => {
+            // The answer to a prompt that was open meanwhile can have approved or denied this configuration
+            const currentToolGrants = this.consentToolGrants(serverName, scope)
+            const denyKey = this.getConsentDenyKey(serverName, scope.configPath, cfg, currentToolGrants)
+            if (this.sessionDeniedConsent.has(denyKey)) {
+                return { outcome: 'denied', toolGrants: currentToolGrants }
+            }
+            if (await this.hasConsentApproval(serverName, cfg, scope.configPath, currentToolGrants)) {
+                return { outcome: 'approved', toolGrants: currentToolGrants }
+            }
+            return this.showServerConsentPrompt(serverName, cfg, scope, currentToolGrants)
+        })
+    }
 
+    private hasConsentApproval(
+        serverName: string,
+        cfg: MCPServerConfig,
+        configPath: string,
+        toolGrants: readonly string[]
+    ): Promise<boolean> {
+        return hasApproval(this.features.workspace, this.features.logging, serverName, cfg, configPath, toolGrants)
+    }
+
+    /** Shows the consent prompt of askForServerConsent until the user answers it, and returns the outcome */
+    private async showServerConsentPrompt(
+        serverName: string,
+        cfg: MCPServerConfig,
+        scope: { configPath: string; isWorkspaceScoped: boolean; kind: string },
+        initialToolGrants: readonly string[]
+    ): Promise<{ outcome: 'allowed' | 'denied' | 'failed'; toolGrants: readonly string[] }> {
+        const { configPath, isWorkspaceScoped } = scope
+        let toolGrants = initialToolGrants
         // A URL in the command, such as the package index of a PyPI server, is shown with its user name and
         // password replaced by a marker
         const commandPreview = hideUrlCredentials([cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' '))
