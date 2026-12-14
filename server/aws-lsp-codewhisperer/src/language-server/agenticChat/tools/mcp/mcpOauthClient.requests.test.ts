@@ -316,13 +316,15 @@ describe('OAuthClient request connections', function () {
 
     it('connects to the address that the lookup of its own connection checked', async () => {
         const lookup = resolveAs({ 'auth.example.test': [['127.0.0.1']] })
-        answer = res => res.writeHead(200, { 'x-two': ['a', 'b'] }).end('{"ok":true}')
+        answer = res => res.writeHead(200, { 'x-two': ['a', 'b'], 'set-cookie': ['c=1', 'd=2'] }).end('{"ok":true}')
 
         const response = await discover(`http://auth.example.test:${port}/meta`, loopbackServer)
 
         assert.equal(response.ok, true)
         assert.equal(response.status, 200)
         assert.equal(response.headers.get('X-Two'), 'a, b')
+        // Node keeps repeated set-cookie headers as a list; get() joins it as fetch does
+        assert.equal(response.headers.get('set-cookie'), 'c=1, d=2')
         assert.equal(response.headers.get('x-missing'), null)
         assert.deepEqual(await response.json(), { ok: true })
         assert.deepEqual(requests, [`auth.example.test:${port}/meta`])
