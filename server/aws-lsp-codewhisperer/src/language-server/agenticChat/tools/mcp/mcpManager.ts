@@ -2226,6 +2226,15 @@ export class McpManager {
     }
 
     /**
+     * Returns a function that gives the agent config in memory back the entries that a server has now, by its name in
+     * its config file. A later addServer of that server saves them, and adds the whole-server tools entry only when
+     * they hold no tools entry. With no agent config the function does nothing.
+     */
+    public getAgentConfigRestorer(serverName: string): () => void {
+        return this.agentConfig ? this.agentConfigRestorer(serverName) : () => {}
+    }
+
+    /**
      * Returns a function that gives the agent config back the entries of one server that it has now: its mcpServers
      * entry and its tools and allowedTools entries. The entries of other servers stay as they are then.
      */

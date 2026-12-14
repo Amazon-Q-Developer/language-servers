@@ -15,6 +15,8 @@ import { TelemetryService } from '../../../../shared/telemetry/telemetryService'
 import { ChokidarFileWatcher } from './chokidarFileWatcher'
 import { getFolderApprovalsPath } from './mcpWorkspaceTrust'
 import { MessageType } from '@aws/language-server-runtimes/protocol'
+import * as fs from 'fs'
+import * as os from 'os'
 import * as path from 'path'
 
 describe('McpEventHandler error handling', () => {
@@ -781,6 +783,107 @@ describe('McpEventHandler error handling', () => {
                 expect([...mgr.getAllServerConfigs().keys()]).to.deep.equal(['a'])
                 expect(Object.keys((mgr as any).agentConfig.mcpServers)).to.deep.equal(['a'])
                 sinon.assert.notCalled(save)
+            })
+        })
+
+        describe('an edit Save whose add fails, with the agent config on disk', () => {
+            let tmpDir: string
+            let agentPath: string
+            let mgr: McpManager
+            let addServer: sinon.SinonStub
+            // t1 is always allowed, t2 is turned off and t3 asks
+            const tools = ['@a/t1', '@other', '@a/t3']
+            const allowedTools = ['@a/t1']
+            const readAgentConfig = () => JSON.parse(fs.readFileSync(agentPath, 'utf8'))
+
+            beforeEach(async () => {
+                tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpEditAddBack-'))
+                const home = path.join(tmpDir, 'home')
+                features.workspace = {
+                    fs: {
+                        exists: (p: string) => Promise.resolve(fs.existsSync(p)),
+                        readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
+                        writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
+                        mkdir: (d: string, opts: any) =>
+                            Promise.resolve(fs.mkdirSync(d, { recursive: opts?.recursive })),
+                        getUserHomeDir: () => home,
+                    },
+                    getAllWorkspaceFolders: () => [],
+                }
+                agentPath = getGlobalAgentConfigPath(home)
+                fs.mkdirSync(path.dirname(agentPath), { recursive: true })
+                const agentConfig = {
+                    name: 'default',
+                    description: '',
+                    mcpServers: { a: { command: 'npx', args: ['a'] }, other: { command: 'uvx', args: [] } },
+                    tools,
+                    allowedTools,
+                    toolsSettings: {},
+                    resources: [],
+                }
+                fs.writeFileSync(agentPath, JSON.stringify(agentConfig, null, 2))
+
+                sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
+                sinon.stub(McpManager.prototype as any, 'initOneServer').callsFake(async function (
+                    this: any,
+                    name: any
+                ) {
+                    this.setState(name, McpServerStatus.ENABLED, 0)
+                })
+                mgr = await McpManager.init([], features)
+                ;(mgr as any).mcpServers.set('a', { command: 'npx', args: ['a'], __configPath__: agentPath })
+                ;(mgr as any).serverNameMapping.set('a', 'a')
+                ;(mgr as any).agentConfig = JSON.parse(JSON.stringify(agentConfig))
+                ;(mgr as any).setState('a', McpServerStatus.ENABLED, 0)
+                addServer = sinon.stub(mgr, 'addServer').callThrough()
+                addServer.onFirstCall().rejects(new Error('MCP: server is busy'))
+
+                await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
+            })
+
+            afterEach(() => {
+                fs.rmSync(tmpDir, { recursive: true, force: true })
+            })
+
+            const saveA = () =>
+                eventHandler.onMcpServerClick({
+                    id: 'save-mcp',
+                    optionsValues: {
+                        name: 'a',
+                        transport: 'stdio',
+                        command: 'node',
+                        args: [],
+                        env_variables: [],
+                        timeout: '60',
+                        scope: 'global',
+                    },
+                } as any)
+
+            it('keeps the tools and allowedTools entries of the server, in memory and in the file, and shows why', async () => {
+                const result: any = await saveA()
+
+                expect(result.id).to.equal('edit-mcp')
+                expect(result.header.status.title).to.equal('MCP: server is busy')
+                sinon.assert.calledTwice(addServer)
+                expect((mgr as any).agentConfig.tools).to.have.members(tools)
+                expect((mgr as any).agentConfig.allowedTools).to.have.members(allowedTools)
+                const saved = readAgentConfig()
+                expect(saved.tools).to.have.members(tools)
+                expect(saved.allowedTools).to.have.members(allowedTools)
+                expect(saved.mcpServers.a).to.include({ command: 'npx' })
+                expect(mgr.getAllServerConfigs().get('a')).to.include({ command: 'npx' })
+            })
+
+            it('leaves no entries of the server in memory when it cannot be added back either', async () => {
+                addServer.onSecondCall().rejects(new Error('MCP: still busy'))
+
+                await saveA()
+
+                sinon.assert.calledTwice(addServer)
+                expect((mgr as any).agentConfig.tools).to.deep.equal(['@other'])
+                expect((mgr as any).agentConfig.allowedTools).to.deep.equal([])
+                expect(Object.keys((mgr as any).agentConfig.mcpServers)).to.deep.equal(['other'])
+                expect(readAgentConfig().tools).to.deep.equal(['@other'])
             })
         })
 

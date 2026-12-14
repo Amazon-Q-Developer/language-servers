@@ -1018,13 +1018,15 @@ export class McpEventHandler {
                         normalizePathFromUri(newAgentPath, this.#features.logging)
                     )
                     const oldName = McpManager.instance.getConfiguredServerName(serverToRemove)
+                    // Taken before the removal removes the old server's tools and allowedTools entries
+                    const restoreOldEntries = McpManager.instance.getAgentConfigRestorer(oldName)
                     await McpManager.instance.removeServer(serverToRemove)
                     try {
                         await McpManager.instance.addServer(serverName, config, configPath, isLegacyMcpServer)
                     } catch (error) {
                         // The edit was not saved: add the old server back
                         if (serverConfig) {
-                            await this.#addRemovedServerBack(oldName, serverConfig)
+                            await this.#addRemovedServerBack(oldName, serverConfig, restoreOldEntries)
                         }
                         throw error
                     }
@@ -1118,18 +1120,22 @@ export class McpEventHandler {
     }
 
     /**
-     * Adds a server that an edit removed back to the config file it came from, after the edited server could not be
-     * added. Best effort: a failure is logged. The server gets its whole-server tool entry, and a workspace server
-     * asks for consent again, because the removal removed its approval.
+     * Adds a server that an edit removed back to the config file it came from, with the tools and allowedTools
+     * entries that `restoreEntries` gives back, after the edited server could not be added. Best effort: a failure
+     * is logged. A workspace server asks for consent again, because the removal removed its approval.
      */
-    async #addRemovedServerBack(serverName: string, cfg: MCPServerConfig): Promise<void> {
+    async #addRemovedServerBack(serverName: string, cfg: MCPServerConfig, restoreEntries: () => void): Promise<void> {
         const { __configPath__: configPath, ...fields } = cfg
         if (!configPath) {
             return
         }
+        // addServer saves the entries that are in memory, so they go back before it runs
+        const undoRestore = McpManager.instance.getAgentConfigRestorer(serverName)
+        restoreEntries()
         try {
             await McpManager.instance.addServer(serverName, fields, configPath, configPath.endsWith('mcp.json'))
         } catch (error) {
+            undoRestore()
             this.#features.logging.error(`Failed to add back MCP server '${serverName}' after a failed edit: ${error}`)
         }
     }
