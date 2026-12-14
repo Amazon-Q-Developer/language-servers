@@ -248,7 +248,8 @@ export function isRemoteWindowsPath(windowsPath: string, workspaceFolders: strin
     }
     return !workspaceFolders.some(folder => {
         const relativePath = win32.relative(win32.resolve(folder), resolvedPath)
-        return !relativePath.startsWith('..') && !win32.isAbsolute(relativePath)
+        const isAbove = relativePath === '..' || /^\.\.[\\/]/.test(relativePath)
+        return !isAbove && !win32.isAbsolute(relativePath)
     })
 }
 
