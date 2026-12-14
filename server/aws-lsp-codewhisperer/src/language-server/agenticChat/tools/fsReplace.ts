@@ -9,7 +9,7 @@ import {
 import { EmptyPathError, EmptyDiffsError, FileNotExistsError, TextNotFoundError, MultipleMatchesError } from '../errors'
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import * as os from 'os'
-import { sanitizeInputWithOffsets } from '../../../shared/utils'
+import { restoreSanitizedLines, sanitizeInputWithOffsets } from '../../../shared/utils'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -171,12 +171,15 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         const normalizedNewStr = diff.newStr.split(/\r\n|\r|\n/).join(lineEnding)
 
         // Use string indexOf and substring for safer replacement with special characters
-        const [startIndex, endIndex] =
-            findExactMatch(fileContent, normalizedOldStr, diff.oldStr) ??
-            findSanitizedMatch(fileContent, normalizedOldStr, diff.oldStr)
+        const exactMatch = findExactMatch(fileContent, normalizedOldStr, diff.oldStr)
+        const [startIndex, endIndex] = exactMatch ?? findSanitizedMatch(fileContent, normalizedOldStr, diff.oldStr)
+        // A match in the text that the model reads keeps removed characters on lines that newStr leaves unchanged
+        const replacement = exactMatch
+            ? normalizedNewStr
+            : restoreSanitizedLines(normalizedNewStr, fileContent.substring(startIndex, endIndex))
 
         // Perform the replacement using string operations instead of regex
-        fileContent = fileContent.substring(0, startIndex) + normalizedNewStr + fileContent.substring(endIndex)
+        fileContent = fileContent.substring(0, startIndex) + replacement + fileContent.substring(endIndex)
     }
     return fileContent
 }

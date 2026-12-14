@@ -326,6 +326,22 @@ describe('FsReplace Tool', function () {
             assert.strictEqual(result, 'say("\u{1F469}\u200D\u{1F4BB} bye")\nend')
         })
 
+        it('keeps them on the matched lines that newStr leaves unchanged, and a changed line gets none', async function () {
+            const result = await replace('say("👩\u200D💻")\nx = a\u200Bb', 'say("👩💻")\nx = ab', 'say("👩💻")\nx = c')
+
+            assert.strictEqual(result, 'say("👩\u200D💻")\nx = c')
+        })
+
+        it('removes a character that an exact match names in oldStr and newStr leaves out', async function () {
+            const result = await replace(
+                'say("👩\u200D💻")\nx = a\u200Bb',
+                'say("👩\u200D💻")\nx = a\u200Bb',
+                'say("👩💻")\nx = ab'
+            )
+
+            assert.strictEqual(result, 'say("👩💻")\nx = ab')
+        })
+
         it('replaces text with a tag character inside it', async function () {
             const result = await replace('a\u{E0041}b c', 'ab', 'x')
 
