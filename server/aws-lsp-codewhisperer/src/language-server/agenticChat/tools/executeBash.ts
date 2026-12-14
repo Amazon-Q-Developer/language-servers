@@ -236,7 +236,7 @@ export function hasWindowsTrailingDotOrSpace(windowsPath: string): boolean {
  * True for a UNC or device path (`\\host\share`, `//host/share`, `\\?\C:\...`) that is not in a
  * workspace folder. Such a path is not checked on disk, because a file system call on it makes Windows
  * connect to the host that it names. A path in a workspace folder on a share is on a host that the IDE
- * already uses.
+ * already uses. A mapped network drive letter (`Z:\`) is not detected as a network path.
  *
  * The function uses Windows path rules on every host so it can be unit-tested anywhere; the caller
  * applies it only on Windows.
@@ -256,13 +256,19 @@ export function isRemoteWindowsPath(windowsPath: string, workspaceFolders: strin
 const maxLinksToRead = 40
 
 /**
- * True when a symbolic link in `inputPath`, or in the target of such a link, points to a path that
- * {@link isRemoteWindowsPath} reports. It walks the path one part at a time with lstat and readlink,
- * which read a link without opening its target, and returns false at the first part that does not
- * exist. It throws ELOOP after {@link maxLinksToRead} links.
+ * True when a link in `inputPath`, or in the target of such a link, leads to a path that
+ * {@link isRemoteWindowsPath} reports, or has a target that starts with two separators or with `\??\`
+ * and does not lead to a UNC or device path in a workspace folder. The path that is tested is the
+ * link target with the rest of `inputPath`, so a link to a share root above a workspace folder is not
+ * reported for a path in that folder. A mapped network drive letter is not detected as a network path.
  *
- * The function is platform-independent so it can be unit-tested on any host; the caller applies it
- * only on Windows.
+ * It walks the path one part at a time with lstat and readlink. On Windows, lstat reads a symbolic
+ * link, or a junction to a drive path, without opening its target, and follows some other reparse
+ * points, such as a volume mount point. It returns false at the first part that gives ENOENT or ENOTDIR,
+ * rethrows other errors, and throws ELOOP after {@link maxLinksToRead} links.
+ *
+ * The walk splits and joins paths with the host's path rules and tests link targets with Windows
+ * path rules. It is meant for Windows; the caller applies it only on Windows.
  */
 export async function linksToRemoteWindowsPath(inputPath: string, workspaceFolders: string[]): Promise<boolean> {
     const pathParts = (absolutePath: string) => {
