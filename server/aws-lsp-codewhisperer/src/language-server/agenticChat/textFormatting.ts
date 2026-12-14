@@ -63,8 +63,7 @@ function shownCommand(command: string): string {
 
 /** Start of a shell code block that shows the full command, for output to follow */
 export function shellCommandBlockStart(command: string): string {
-    const shown = shownCommand(command)
-    return `${codeFence(shown)}shell\n${shown}`
+    return `${codeFence(command)}shell\n${shownCommand(command)}`
 }
 
 /** A shell code block that shows the full command */
