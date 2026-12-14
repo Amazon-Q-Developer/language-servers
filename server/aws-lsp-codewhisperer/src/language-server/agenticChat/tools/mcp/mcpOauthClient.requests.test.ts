@@ -4,6 +4,7 @@
  */
 
 import { strict as assert } from 'assert'
+import * as crypto from 'crypto'
 import { EventEmitter } from 'events'
 import * as http from 'http'
 import * as https from 'https'
@@ -28,6 +29,40 @@ function resolveAs(answers: Record<string, string[][]>): sinon.SinonStub {
             family: address.includes(':') ? 6 : 4,
         }))
     })
+}
+
+/** A key and a self-signed certificate (ECDSA P-256) for the common name `name`, made with Node's crypto */
+function selfSignedCertificate(name: string): { key: string; cert: string } {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    // A DER element; the lengths here stay below 64 KiB
+    const der = (tag: number, ...parts: Buffer[]) => {
+        const body = Buffer.concat(parts)
+        const length =
+            body.length < 0x80
+                ? [body.length]
+                : body.length < 0x100
+                  ? [0x81, body.length]
+                  : [0x82, body.length >> 8, body.length & 0xff]
+        return Buffer.concat([Buffer.from([tag, ...length]), body])
+    }
+    const sequence = (...parts: Buffer[]) => der(0x30, ...parts)
+    const ecdsaWithSha256 = sequence(Buffer.from('06082a8648ce3d040302', 'hex'))
+    const commonName = sequence(der(0x31, sequence(Buffer.from('0603550403', 'hex'), der(0x0c, Buffer.from(name)))))
+    const validity = sequence(der(0x17, Buffer.from('250101000000Z')), der(0x17, Buffer.from('491231235959Z')))
+    const certificate = sequence(
+        der(0x02, Buffer.from([1])), // serial number
+        ecdsaWithSha256,
+        commonName, // issuer
+        validity,
+        commonName, // subject
+        publicKey.export({ type: 'spki', format: 'der' })
+    )
+    const signature = crypto.sign('sha256', certificate, privateKey)
+    const base64 = sequence(certificate, ecdsaWithSha256, der(0x03, Buffer.from([0]), signature)).toString('base64')
+    return {
+        key: String(privateKey.export({ type: 'pkcs8', format: 'pem' })),
+        cert: `-----BEGIN CERTIFICATE-----\n${base64.match(/.{1,64}/g)!.join('\n')}\n-----END CERTIFICATE-----\n`,
+    }
 }
 
 // Exercise fetchCompat itself: requests must stop at the original endpoint.
@@ -717,6 +752,26 @@ describe('OAuthClient scope of the MCP server', function () {
         assert.equal(connections, 1)
     })
 
+    it('counts a host name as public when its certificate does not match, with NODE_TLS_REJECT_UNAUTHORIZED=0', async () => {
+        const tlsServer = tls.createServer(selfSignedCertificate('other.example.test'), socket => socket.end())
+        await new Promise<void>(resolve => tlsServer.listen(0, '127.0.0.1', resolve))
+        const before = process.env.NODE_TLS_REJECT_UNAUTHORIZED
+        process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
+        try {
+            resolveAs({ 'mcp.example.test': [['127.0.0.1']] })
+            const tlsPort = (tlsServer.address() as AddressInfo).port
+
+            assert.equal(await serverScope(`https://mcp.example.test:${tlsPort}/mcp`), 'public')
+        } finally {
+            if (before === undefined) {
+                delete process.env.NODE_TLS_REJECT_UNAUTHORIZED
+            } else {
+                process.env.NODE_TLS_REJECT_UNAUTHORIZED = before
+            }
+            await new Promise<void>(resolve => tlsServer.close(() => resolve()))
+        }
+    })
+
     it('counts a host name as public when its address is blocked, without a connection', async () => {
         resolveAs({ 'mcp.example.test': [['169.254.169.254']] })
         const connect = sinon.spy(tls, 'connect')
@@ -808,8 +863,8 @@ describe('OAuthClient scope of the MCP server', function () {
             assert.equal(options?.host, 'mcp.example.test')
             assert.equal(options?.port, 443)
             assert.equal(options?.servername, 'mcp.example.test')
-            // The certificate check is not turned off
-            assert.equal(options?.rejectUnauthorized, undefined)
+            // The certificate check is on, whatever NODE_TLS_REJECT_UNAUTHORIZED says
+            assert.equal(options?.rejectUnauthorized, true)
             sinon.assert.calledOnce(socket.destroy)
         })
 
