@@ -6141,8 +6141,9 @@ describe('registry sync of a new version of an installed registry server', () =>
             sinon.assert.notCalled(removeServerSpy)
         })
 
-        it('records a late Allow to a timed-out sync prompt, and the next sync installs the version', async () => {
+        it('approves a late Allow to a timed-out sync prompt for the session only, and the next sync installs the version', async () => {
             const mgr = await buildSyncMgr()
+            const runningKey = [...approvals][0]
             const clock = sinon.useFakeTimers()
             try {
                 const first = reinstall(mgr)
@@ -6155,8 +6156,10 @@ describe('registry sync of a new version of an installed registry server', () =>
             } finally {
                 clock.restore()
             }
-            expect(approvals.size).to.equal(2)
+            // The consent store keeps only the approval of the running version
+            expect([...approvals]).to.deep.equal([runningKey])
             expect(mgr.sessionDeniedConsent.size).to.equal(0)
+            expect(mgr.sessionApprovedConsent.size).to.equal(1)
 
             let error: Error | undefined
             try {
@@ -6168,6 +6171,10 @@ describe('registry sync of a new version of an installed registry server', () =>
             sinon.assert.calledOnce(showMessageStub)
             sinon.assert.calledOnce(removeServerSpy)
             sinon.assert.calledOnce(addRegistryServerSpy)
+            // The reinstall records the approval of the new version
+            expect(approvals.size).to.equal(1)
+            expect([...approvals][0]).to.not.equal(runningKey)
+            expect([...approvals][0]).to.match(/^docs-server\|/)
         })
 
         it('keeps the denial after a late Deny to a timed-out sync prompt', async () => {
@@ -6287,6 +6294,102 @@ describe('registry sync of a new version of an installed registry server', () =>
         expect(tools).to.include('@docs-server/search')
         // A reinstall that reset the entry to the whole server would re-enable every tool
         expect(tools).to.not.include('@docs-server')
+    })
+})
+
+describe('a late Allow of a new registry version, with the real consent store', () => {
+    const fakeHome = '/home/testuser'
+    const globalAgent = mcpUtils.getGlobalAgentConfigPath(fakeHome)
+    const { McpServerConfigConverter } = require('./mcpServerConfigConverter')
+    const consentStore = require('./mcpConsentStore')
+    const registryServer = (version: string) => ({
+        name: 'docs-server',
+        description: 'Searches the team docs',
+        version,
+        packages: [{ registryType: 'npm', identifier: '@example/docs-server', transport: { type: 'stdio' } }],
+    })
+
+    afterEach(async () => {
+        sinon.restore()
+        try {
+            await McpManager.instance.close()
+        } catch {}
+    })
+
+    it('keeps the approval of the running version, and the next sync installs the new version and records its approval', async () => {
+        const files = new Map<string, string>()
+        const workspace = {
+            ...fakeWorkspace,
+            fs: {
+                ...fakeWorkspace.fs,
+                getUserHomeDir: () => fakeHome,
+                exists: async (p: string) => files.has(p),
+                readFile: async (p: string) => {
+                    if (!files.has(p)) {
+                        throw Object.assign(new Error(`no file ${p}`), { code: 'ENOENT' })
+                    }
+                    return Buffer.from(files.get(p)!)
+                },
+                writeFile: async (p: string, data: string) => {
+                    files.set(p, data)
+                },
+            },
+        }
+        const answers: ((choice: { title: string }) => void)[] = []
+        const showMessageRequest = sinon.stub().callsFake(() => new Promise(resolve => answers.push(resolve)))
+        const mgr: any = await McpManager.init([], {
+            ...features,
+            workspace,
+            lsp: { window: { showMessageRequest, showDocument: sinon.stub().resolves({}) } },
+        } as any)
+        await mgr.setWorkspaceTrust('trusted')
+        sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+        // Stops the start right after the consent gate
+        sinon.stub(mgr, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
+        const running: MCPServerConfig = {
+            ...new McpServerConfigConverter().convertRegistryServer(registryServer('1.2.3')),
+            __configPath__: globalAgent,
+            __registryServer__: true,
+            __cachedVersion__: '1.2.3',
+        }
+        mgr.mcpServers.set('docs-server', running)
+        mgr.serverNameMapping.set('docs-server', 'docs-server')
+        mgr.agentConfig = {
+            name: 'default',
+            description: 'default',
+            mcpServers: { 'docs-server': { type: 'registry' } },
+            tools: ['@docs-server'],
+            allowedTools: [],
+            toolsSettings: {},
+            resources: [],
+        }
+        await consentStore.recordApproval(workspace, fakeLogging, 'docs-server', running, globalAgent)
+        mgr.isPeriodicSync = true
+
+        const clock = sinon.useFakeTimers()
+        try {
+            const first = mgr.reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
+            await clock.tickAsync(60_001)
+            expect(await first).to.be.false
+            answers[0]({ title: 'Allow for this server' })
+            await clock.tickAsync(0)
+        } finally {
+            clock.restore()
+        }
+
+        expect(await consentStore.hasApproval(workspace, fakeLogging, 'docs-server', running, globalAgent)).to.be.true
+
+        const error = await mgr.reinstallServer('docs-server', 'docs-server', registryServer('1.2.4')).then(
+            () => undefined,
+            (e: Error) => e
+        )
+
+        expect(error?.message).to.equal('PASSED_THE_GATE')
+        sinon.assert.calledOnce(showMessageRequest)
+        const installed: MCPServerConfig = mgr.mcpServers.get('docs-server')
+        expect(installed.__cachedVersion__).to.equal('1.2.4')
+        expect(await consentStore.hasApproval(workspace, fakeLogging, 'docs-server', installed, globalAgent)).to.be.true
+        expect(await consentStore.hasApproval(workspace, fakeLogging, 'docs-server', running, globalAgent)).to.be.false
     })
 })
 
