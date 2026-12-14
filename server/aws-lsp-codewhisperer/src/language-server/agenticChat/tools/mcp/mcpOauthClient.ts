@@ -12,6 +12,7 @@ import * as https from 'https'
 import { isIPv4, isIPv6, LookupFunction } from 'net'
 import * as os from 'os'
 import { Logger, Workspace, Lsp } from '@aws/language-server-runtimes/server-interface'
+import { checkResourceAllowed, resourceUrlFromServerUrl } from '@modelcontextprotocol/sdk/shared/auth-utils.js'
 
 interface Token {
     access_token: string
@@ -23,6 +24,7 @@ interface Token {
 }
 
 interface Meta {
+    issuer?: string
     authorization_endpoint: string
     token_endpoint: string
     registration_endpoint?: string
@@ -440,6 +442,9 @@ export class OAuthClient {
                     this.assertSecureEndpoint(metaUrl.toString(), 'resource metadata')
                 }
                 const raw = await this.json<any>(metaUrl.toString(), rs, 'resource metadata')
+                if (!this.resourceMatches(raw?.resource, rs)) {
+                    throw new Error(`the resource of the resource metadata at ${metaUrl} is not ${rs.href}`)
+                }
                 return await this.fetchASFromResourceMeta(raw, metaUrl.toString(), rs)
             }
         } catch (e) {
@@ -473,18 +478,58 @@ export class OAuthClient {
         }
 
         for (const url of urlsToTry) {
+            let prm: any
             try {
                 const resp = await this.discoveryFetch(url, rs, 'resource metadata', {
                     headers: { 'MCP-Protocol-Version': '2025-03-26' },
                 })
-                if (resp.ok) {
-                    return await resp.json()
+                if (!resp.ok) {
+                    continue
                 }
+                prm = await resp.json()
             } catch {
-                // Try next URL
+                continue // Try next URL
             }
+            if (this.resourceMatches(prm?.resource, rs)) {
+                return prm
+            }
+            this.logger.info(`OAuth: ignoring the resource metadata at ${url}: its resource is not ${rs.href}`)
         }
         return undefined
+    }
+
+    /**
+     * Whether the `resource` of protected resource metadata (RFC 9728 section 3.3) covers the MCP server at `rs`,
+     * by the rule of the MCP SDK: the same origin, and a path that is the path of `rs` or a parent of it.
+     */
+    private static resourceMatches(resource: unknown, rs: URL): boolean {
+        if (typeof resource !== 'string') {
+            return false
+        }
+        try {
+            return checkResourceAllowed({
+                requestedResource: resourceUrlFromServerUrl(rs),
+                configuredResource: resource,
+            })
+        } catch {
+            return false // not a URL
+        }
+    }
+
+    /**
+     * Whether authorization server metadata names the issuer that its metadata URL was built from (RFC 8414
+     * section 3.3). The URLs are compared after parsing, without one trailing slash of the path.
+     */
+    private static issuerMatches(issuer: unknown, expected: string | URL): boolean {
+        if (typeof issuer !== 'string') {
+            return false
+        }
+        const normalize = (u: URL) => u.origin + u.pathname.replace(/\/$/, '') + u.search + u.hash
+        try {
+            return normalize(new URL(issuer)) === normalize(new URL(expected))
+        } catch {
+            return false // not a URL
+        }
     }
 
     /**
@@ -506,12 +551,33 @@ export class OAuthClient {
         }
 
         for (const url of urlsToTry) {
-            try {
-                return await this.json<Meta>(url, rs, 'authorization server')
-            } catch {
-                // Try next URL
+            const meta = await this.authorizationServerMetadata(url, asUrl, rs)
+            if (meta) {
+                return meta
             }
         }
+        return undefined
+    }
+
+    /**
+     * The authorization server metadata at `url`, or undefined when the request fails or the metadata does not name
+     * `issuer`, the issuer that the URL was built from.
+     */
+    private static async authorizationServerMetadata(
+        url: string,
+        issuer: string | URL,
+        rs: URL
+    ): Promise<Meta | undefined> {
+        let meta: Meta
+        try {
+            meta = await this.json<Meta>(url, rs, 'authorization server')
+        } catch {
+            return undefined
+        }
+        if (this.issuerMatches(meta?.issuer, issuer)) {
+            return meta
+        }
+        this.logger.info(`OAuth: ignoring the authorization server metadata at ${url}: its issuer is not ${issuer}`)
         return undefined
     }
 
@@ -527,10 +593,9 @@ export class OAuthClient {
         this.assertSecureEndpoint(String(asBase), 'authorization server')
 
         for (const p of ['.well-known/oauth-authorization-server', '.well-known/openid-configuration']) {
-            try {
-                return await this.json<Meta>(new URL(p, asBase).toString(), rs, 'authorization server')
-            } catch {
-                // next
+            const meta = await this.authorizationServerMetadata(new URL(p, asBase).toString(), String(asBase), rs)
+            if (meta) {
+                return meta
             }
         }
         this.logger.warn(`OAuth: no well-known on ${asBase}, falling back to static endpoints`)
