@@ -921,6 +921,8 @@ describe('removeServer()', () => {
             folders = [{ uri: pathToFileURL(workspaceDir).href, name: 'ws' }]
             realFeatures = {
                 ...features,
+                // The consent prompt of a reinstall is answered with Allow
+                lsp: { window: { showMessageRequest: sinon.stub().resolves({ title: 'Allow for this server' }) } },
                 workspace: {
                     ...features.workspace,
                     fs: {
@@ -971,18 +973,31 @@ describe('removeServer()', () => {
             expect(await checkAgentConfig()).to.be.instanceOf(mcpUtils.ConfigWriteRefusedError)
         })
 
+        /** Reinstalls a server with version 2.0.0 as a periodic registry sync does */
+        async function reinstallAtVersion2(name: string): Promise<boolean> {
+            ;(mgr as any).isPeriodicSync = true
+            try {
+                return await (mgr as any).reinstallServer(name, name, {
+                    name,
+                    version: '2.0.0',
+                    remotes: [{ type: 'streamable-http', url: 'https://example.com/mcp' }],
+                })
+            } finally {
+                ;(mgr as any).isPeriodicSync = false
+            }
+        }
+
         it('reinstalls the only registry server of that folder there, so the folder keeps it', async () => {
             await mgr.removeServer('y')
 
-            await (mgr as any).reinstallServer('x', 'x', {
-                name: 'x',
-                version: '2.0.0',
-                remotes: [{ type: 'streamable-http', url: 'https://example.com/mcp' }],
-            })
+            expect(await reinstallAtVersion2('x')).to.be.true
 
-            expect(readAgentConfig().mcpServers).to.deep.equal({ x: { type: 'registry' } })
+            sinon.assert.calledOnce(realFeatures.lsp.window.showMessageRequest)
+            // The reinstall keeps the timeout of the running server
+            expect(readAgentConfig().mcpServers).to.deep.equal({ x: { type: 'registry', timeout: 0 } })
             expect(readAgentConfig().tools).to.deep.equal(['@x'])
             expect(mgr.getAllServerConfigs().get('x')?.__configPath__).to.equal(agentPath)
+            expect(mgr.getAllServerConfigs().get('x')?.__cachedVersion__).to.equal('2.0.0')
         })
 
         it('reinstalls there a registry server that was added to that folder after discovery', async () => {
@@ -994,15 +1009,14 @@ describe('removeServer()', () => {
             await mgr.addRegistryServer('z', { url: 'https://example.com/mcp' } as MCPServerConfig, otherAgentPath)
             folders = []
 
-            await (mgr as any).reinstallServer('z', 'z', {
-                name: 'z',
-                version: '2.0.0',
-                remotes: [{ type: 'streamable-http', url: 'https://example.com/mcp' }],
-            })
+            expect(await reinstallAtVersion2('z')).to.be.true
 
+            sinon.assert.calledOnce(realFeatures.lsp.window.showMessageRequest)
             const saved = JSON.parse(fs.readFileSync(otherAgentPath, 'utf-8'))
             expect(saved.mcpServers).to.deep.equal({ z: { type: 'registry' } })
-            expect(saved.tools).to.include('@z')
+            expect(saved.tools.filter((tool: string) => tool.startsWith('@'))).to.deep.equal(['@z'])
+            expect(mgr.getAllServerConfigs().get('z')?.__configPath__).to.equal(otherAgentPath)
+            expect(mgr.getAllServerConfigs().get('z')?.__cachedVersion__).to.equal('2.0.0')
         })
     })
 })
