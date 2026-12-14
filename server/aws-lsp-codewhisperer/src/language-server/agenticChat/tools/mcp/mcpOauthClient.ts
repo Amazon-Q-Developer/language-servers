@@ -55,6 +55,9 @@ const SCOPE_RANK: Record<Exclude<AddressScope, 'blocked'>, number> = { public: 0
 /** Redirects that the client follows for one discovery request */
 const MAX_DISCOVERY_REDIRECTS = 5
 
+/** The endpoints that a sign-in pins. A cached client registration is reused only while all of them stay the same. */
+const PINNED_ENDPOINTS = ['authorization_endpoint', 'token_endpoint', 'registration_endpoint'] as const
+
 /** Idle time of a request connection after which the request fails */
 const REQUEST_TIMEOUT_MS = 300_000
 
@@ -280,6 +283,12 @@ export class OAuthClient {
             }
 
             const meta = await this.discoverAS(mcpBase)
+            const changed = pinned ? this.changedEndpoints(pinned, meta) : []
+            if (changed.length > 0) {
+                this.logger.info(
+                    `OAuth: the ${changed.join(', ')} changed since the last sign-in; the cached client registration is not reused`
+                )
+            }
 
             // Use scopes from discovery metadata, fall back to OIDC defaults
             const scopes =
@@ -310,6 +319,11 @@ export class OAuthClient {
         await this.listen(server, 0, 'localhost')
         const port = (server.address() as any).port as number
         return { server, redirectUri: `http://localhost:${port}/oauth/callback` }
+    }
+
+    /** The names of the pinned endpoints that differ between two sets of endpoints, such as 'token endpoint' */
+    private static changedEndpoints(pinned: Meta, meta: Meta): string[] {
+        return PINNED_ENDPOINTS.filter(name => pinned[name] !== meta[name]).map(name => name.replace('_', ' '))
     }
 
     /** The port of a callback URI, or undefined when the URI does not parse */
@@ -538,17 +552,19 @@ export class OAuthClient {
         const existing = await this.read<Registration>(file)
         if (existing && (!existing.expires_at || existing.expires_at * 1000 > Date.now())) {
             // A registration belongs to the authorization server that issued it, and to the callback port that it was
-            // registered with. Reuse it only with the token endpoint that it was issued for. For a registration saved
-            // before that was recorded, that is the token endpoint that the last sign-in pinned. With nothing pinned,
-            // the token endpoint of the registration is not known, so the sign-in registers again.
+            // registered with. Reuse it only when the last sign-in pinned the same authorization, token and
+            // registration endpoints that discovery found now, and the registration was issued for that token
+            // endpoint. A registration saved before that was recorded counts as issued for the pinned one. With
+            // nothing pinned, the endpoints of the registration are not known, so the sign-in registers again.
+            const samePin = pinned !== undefined && this.changedEndpoints(pinned, meta).length === 0
             const issuedFor = existing.token_endpoint ?? pinned?.token_endpoint
             const samePort = this.callbackPort(existing.redirect_uri) === this.callbackPort(redirectUri)
-            if (samePort && issuedFor !== undefined && issuedFor === meta.token_endpoint) {
+            if (samePort && samePin && issuedFor === meta.token_endpoint) {
                 this.logger.info(`OAuth: reusing cached client_id ${existing.client_id}`)
                 return existing
             }
             this.logger.info(
-                'OAuth: the cached client registration is for another token endpoint or callback port; registering again'
+                'OAuth: the cached client registration is for other endpoints or another callback port; registering again'
             )
         }
 
