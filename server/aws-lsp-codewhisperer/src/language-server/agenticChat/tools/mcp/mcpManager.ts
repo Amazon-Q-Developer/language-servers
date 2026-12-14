@@ -622,7 +622,11 @@ export class McpManager {
     }
 
     private async startServersAwaitingTrust(): Promise<void> {
-        const names = [...this.serversAwaitingTrust]
+        const held = [...this.serversAwaitingTrust].map(name => [name, this.mcpServers.get(name)] as const)
+        // startServerAwaitingTrust logs its errors
+        const names = (
+            await this.startServersWaitingForPrompt(held, ([name]) => this.startServerAwaitingTrust(name))
+        ).map(([name]) => name)
         for (let i = 0; i < names.length; i += MAX_CONCURRENT_SERVER_STARTS) {
             await Promise.all(
                 names.slice(i, i + MAX_CONCURRENT_SERVER_STARTS).map(name => this.startServerAwaitingTrust(name))
@@ -818,14 +822,10 @@ export class McpManager {
             serversToInit.push([name, cfg])
         }
 
-        // A server that waits for a consent prompt takes no start slot and discovery does not wait for it: it waits
-        // in the prompt queue and starts when the prompt is answered
-        const waitsForPrompt = await Promise.all(serversToInit.map(([name, cfg]) => this.needsConsentPrompt(name, cfg)))
-        for (const [name, cfg] of serversToInit.filter((_, i) => waitsForPrompt[i])) {
-            // initOneServer logs the error
-            void this.initOneServer(name, cfg, AuthIntent.Silent).catch(() => {})
-        }
-        const serversToStart = serversToInit.filter((_, i) => !waitsForPrompt[i])
+        // initOneServer logs its errors
+        const serversToStart = await this.startServersWaitingForPrompt(serversToInit, ([name, cfg]) =>
+            this.initOneServer(name, cfg, AuthIntent.Silent)
+        )
 
         // Process servers in batches of 5 at a time
         const MAX_CONCURRENT_SERVERS = MAX_CONCURRENT_SERVER_STARTS
@@ -1109,6 +1109,23 @@ export class McpManager {
     private async needsConsentPrompt(serverName: string, cfg: MCPServerConfig): Promise<boolean> {
         const scope = this.consentScope(cfg)
         return !!scope && !(await this.knownConsentAnswer(serverName, cfg, scope))
+    }
+
+    /**
+     * Starts each server whose start waits for a consent prompt without waiting for it, and returns the others.
+     * Such a server takes no start slot: it waits in the prompt queue. `start` logs its own errors.
+     */
+    private async startServersWaitingForPrompt<T extends readonly [string, MCPServerConfig | undefined]>(
+        servers: readonly T[],
+        start: (server: T) => Promise<void>
+    ): Promise<T[]> {
+        const waitsForPrompt = await Promise.all(
+            servers.map(([name, cfg]) => (cfg ? this.needsConsentPrompt(name, cfg) : false))
+        )
+        for (const server of servers.filter((_, i) => waitsForPrompt[i])) {
+            void start(server).catch(() => {})
+        }
+        return servers.filter((_, i) => !waitsForPrompt[i])
     }
 
     /** Remembers for this session that the user allowed or denied a configuration, by its session key */
