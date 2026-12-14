@@ -945,11 +945,13 @@ export class McpManager {
     /**
      * Start a server process, connect client, and register its tools.
      * Errors are logged but do not stop discovery of other servers.
+     * `fromUserAction` is set for a start by a user action in the MCP view, whose consent prompt shows at once.
      */
     private async initOneServer(
         serverName: string,
         cfg: MCPServerConfig,
-        authIntent: AuthIntent = AuthIntent.Silent
+        authIntent: AuthIntent = AuthIntent.Silent,
+        options: { fromUserAction?: boolean } = {}
     ): Promise<void> {
         // Get or create mutex for this server to prevent concurrent initialization
         if (!this.serverInitMutexes.has(serverName)) {
@@ -959,7 +961,7 @@ export class McpManager {
 
         return serverMutex.runExclusive(async () => {
             try {
-                await this.initOneServerInternal(serverName, cfg, authIntent)
+                await this.initOneServerInternal(serverName, cfg, authIntent, options)
             } catch (error) {
                 this.features.logging.error(`MCP: [${serverName}] initialization failed: ${error}`)
                 throw error
@@ -1441,7 +1443,8 @@ export class McpManager {
     private async initOneServerInternal(
         serverName: string,
         cfg: MCPServerConfig,
-        authIntent: AuthIntent = AuthIntent.Silent
+        authIntent: AuthIntent = AuthIntent.Silent,
+        options: { fromUserAction?: boolean } = {}
     ): Promise<void> {
         const DEFAULT_SERVER_INIT_TIMEOUT_MS = 120_000
 
@@ -1482,7 +1485,7 @@ export class McpManager {
                         this.setState(serverName, McpServerStatus.INITIALIZING, 0)
                     }
                 },
-                interactive: authIntent === AuthIntent.Interactive,
+                interactive: options.fromUserAction === true,
             })
             if (outcome === 'failed') {
                 this.setState(serverName, McpServerStatus.FAILED, 0, 'consent prompt failed')
@@ -2081,7 +2084,7 @@ export class McpManager {
         // view, or a registry sync reinstall that has an approval. A denial earlier in the session does not keep the
         // server off without a question.
         this.forgetSessionDenials(sanitizedName, configPath)
-        await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive)
+        await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive, { fromUserAction: true })
     }
 
     /** Forgets the consent denials of this session for a server from one config file */
@@ -2288,7 +2291,7 @@ export class McpManager {
 
         try {
             // Add server tools to tools list after initialization
-            await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive)
+            await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive, { fromUserAction: true })
         } catch (err) {
             this.features.logging.error(
                 `Failed to add MCP server '${serverName}': ${err instanceof Error ? err.message : String(err)}`
@@ -2569,7 +2572,7 @@ export class McpManager {
                 this.setState(serverName, McpServerStatus.DISABLED, 0)
                 this.emitToolsChanged(serverName)
             } else {
-                await this.initOneServer(serverName, newCfg, AuthIntent.Interactive)
+                await this.initOneServer(serverName, newCfg, AuthIntent.Interactive, { fromUserAction: true })
             }
         } catch (err) {
             restoreAgentConfig?.()
@@ -2848,7 +2851,9 @@ export class McpManager {
                 this.setState(serverName, McpServerStatus.DISABLED, 0)
             } else {
                 if (!this.clients.has(serverName) && serverName !== BUILT_IN_TOOLS_UI_SERVER_NAME) {
-                    await this.initOneServer(serverName, this.mcpServers.get(serverName)!, AuthIntent.Silent)
+                    await this.initOneServer(serverName, this.mcpServers.get(serverName)!, AuthIntent.Silent, {
+                        fromUserAction: true,
+                    })
                 }
             }
 

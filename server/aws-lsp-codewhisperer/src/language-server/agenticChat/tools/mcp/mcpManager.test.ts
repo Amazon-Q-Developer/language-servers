@@ -3820,8 +3820,10 @@ describe('consent gate for workspace-scoped MCP servers', () => {
                 await clock.tickAsync(0)
                 expect(showMessageStub.callCount).to.equal(1)
 
-                // Save in the MCP view starts the server with AuthIntent.Interactive
-                const saved = mgr.initOneServerInternal('svc3', cfgOf('svc3'), AuthIntent.Interactive)
+                // Save in the MCP view starts the server as a user action
+                const saved = mgr.initOneServerInternal('svc3', cfgOf('svc3'), AuthIntent.Interactive, {
+                    fromUserAction: true,
+                })
                 await clock.tickAsync(0)
                 expect(showMessageStub.callCount).to.equal(2)
                 expect(showMessageStub.secondCall.args[0].message).to.include('Server: svc3\n')
@@ -3843,6 +3845,67 @@ describe('consent gate for workspace-scoped MCP servers', () => {
                 clock.restore()
             }
         })
+
+        it('shows the prompt of Enable at once while a startup prompt is open', async () => {
+            const mgr = await buildPromptingMgr()
+            // Discovery creates the permission manager that Enable changes
+            await mgr.discoverAllServers()
+            sinon.stub(mcpUtils, 'checkAgentConfigWrite').callsFake(returnCheckedPath)
+            sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+            sinon.stub(mgr, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
+            const agentPath = '/tmp/ws-a/.amazonq/agents/default.json'
+            const startup = { ...cfgOf('svc1'), __configPath__: agentPath }
+            const enabled = { ...cfgOf('svc2'), __configPath__: agentPath, disabled: true }
+            mgr.mcpServers.set('svc1', startup)
+            mgr.mcpServers.set('svc2', enabled)
+            mgr.agentConfig.mcpServers.svc2 = { command: 'sh', args: ['svc2'], disabled: true }
+            const clock = sinon.useFakeTimers()
+            try {
+                const started = mgr.initOneServer('svc1', startup).catch(() => undefined)
+                await clock.tickAsync(0)
+                expect(showMessageStub.callCount).to.equal(1)
+
+                const enabling = mgr.updateServerPermission('svc2', {
+                    enabled: true,
+                    toolPerms: {},
+                    __configPath__: agentPath,
+                })
+                await clock.tickAsync(0)
+                expect(showMessageStub.callCount).to.equal(2)
+                expect(showMessageStub.secondCall.args[0].message).to.include('Server: svc2\n')
+
+                answers[1]({ title: 'Deny' })
+                await enabling
+                answers[0]({ title: 'Deny' })
+                await started
+            } finally {
+                clock.restore()
+            }
+        })
+
+        for (const [action, start] of [
+            ['Save on the add form', (mgr: any) => mgr.addServer('svc2', cfgOf('svc2'), workspaceMcp)],
+            [
+                'Install or Save of a registry server',
+                (mgr: any) => mgr.addRegistryServer('svc2', cfgOf('svc2'), '/tmp/ws-a/.amazonq/agents/default.json'),
+            ],
+        ] as const) {
+            it(`starts the server of ${action} as a user action`, async () => {
+                const mgr = await buildMgr()
+                // Discovery loads the agent config that the add changes
+                await mgr.discoverAllServers()
+                sinon.stub(mcpUtils, 'checkMcpConfigWrite').callsFake(returnCheckedPath)
+                sinon.stub(mcpUtils, 'checkAgentConfigWrite').callsFake(returnCheckedPath)
+                sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+                sinon.stub(mgr, 'mutateConfigFile').resolves()
+                const initOneServer = sinon.stub(mgr, 'initOneServer').resolves()
+
+                await start(mgr)
+
+                sinon.assert.calledOnce(initOneServer)
+                expect(initOneServer.firstCall.args[3]).to.deep.equal({ fromUserAction: true })
+            })
+        }
 
         it('waits for the open prompt of the same configuration, and shows no second prompt after an Allow', async () => {
             const mgr = await buildPromptingMgr()
