@@ -37,6 +37,7 @@ import {
     saveServerSpecificAgentConfig,
     getAgentConfigPathForMcpConfig,
     isPermissionForServer,
+    readAgentConfigToChange,
     sanitizeName,
     describeStdioLaunchForLog,
     describeUrlForLog,
@@ -1957,7 +1958,7 @@ export class McpManager {
         // A plain install enables the whole server; a registry reinstall passes the exact tool entries the user
         // had, so a tool the user turned off stays off.
         const toolsToRegister = serverTools ?? [serverPrefix]
-        const restoreAgentConfig = this.agentConfigRestorer()
+        const restoreAgentConfig = this.agentConfigRestorer(serverName)
         try {
             this.agentConfig.mcpServers[serverName] = registryServerConfig
             for (const tool of toolsToRegister) {
@@ -2044,8 +2045,10 @@ export class McpManager {
 
     /**
      * Add a new server: persist config, register in memory, and initialize.
-     * @throws ConfigWriteRefusedError if a config file that the add writes may not be written, before anything
-     * changes. Other errors are reported as the server state.
+     * @throws an error when the server is not added: ConfigWriteRefusedError if a config file that the add writes
+     * may not be written, the read or parse error of an agent config that cannot be read, a failed write, a name of
+     * an enabled server, or registry mode. A failed write undoes the earlier write (best effort) and the agent config
+     * in memory. An error in starting the added server is reported as the server state.
      */
     public async addServer(
         serverName: string,
@@ -2053,8 +2056,11 @@ export class McpManager {
         configPath: string,
         isLegacyMcpServer: boolean = false
     ): Promise<void> {
+        const sanitizedName = sanitizeName(serverName)
         // Set while the agent config in memory has changes that are not saved yet
         let restoreAgentConfig: (() => void) | undefined
+        // Set while the mcp.json has the new entry and the agent config is not saved yet
+        let restoreMcpConfig: (() => Promise<void>) | undefined
         try {
             // Reject manual server addition when registry is active
             if (this.isRegistryModeActive()) {
@@ -2063,7 +2069,6 @@ export class McpManager {
                 )
             }
 
-            const sanitizedName = sanitizeName(serverName)
             if (
                 this.mcpServers.has(sanitizedName) &&
                 this.getServerState(sanitizedName)?.status == McpServerStatus.ENABLED
@@ -2071,23 +2076,22 @@ export class McpManager {
                 throw new Error(`MCP: server '${sanitizedName}' already exists`)
             }
 
-            // Check every config file that the add writes before anything changes
+            // Check every config file that the add writes, and read the agent config that it changes, before
+            // anything changes
             if (isLegacyMcpServer) {
                 await checkMcpConfigWrite(this.features.workspace, this.features.logging, configPath)
             }
-            await checkAgentConfigWrite(
-                this.features.workspace,
-                this.features.logging,
-                isLegacyMcpServer ? getAgentConfigPathForMcpConfig(configPath) : configPath
-            )
-            restoreAgentConfig = this.agentConfigRestorer()
+            await this.checkAgentConfigSave(isLegacyMcpServer ? getAgentConfigPathForMcpConfig(configPath) : configPath)
+            restoreAgentConfig = this.agentConfigRestorer(serverName)
 
             if (isLegacyMcpServer) {
                 // Handle legacy MCP config file
+                let previousEntry: unknown
                 await this.mutateConfigFile(configPath, (json: any) => {
                     if (!json.mcpServers) {
                         json.mcpServers = {}
                     }
+                    previousEntry = json.mcpServers[serverName]
                     json.mcpServers[serverName] = {
                         command: cfg.command,
                         url: cfg.url,
@@ -2099,6 +2103,7 @@ export class McpManager {
                         disabled: cfg.disabled ?? false,
                     }
                 })
+                restoreMcpConfig = () => this.restoreMcpConfigEntry(configPath, serverName, previousEntry)
 
                 // Move tool permissions to corresponding agent path
                 const agentPath = getAgentConfigPathForMcpConfig(configPath)
@@ -2185,91 +2190,133 @@ export class McpManager {
                     configPath
                 )
             }
-            restoreAgentConfig = undefined
-
-            const newCfg: MCPServerConfig = { ...cfg, __configPath__: configPath }
-            this.mcpServers.set(sanitizedName, newCfg)
-            this.serverNameMapping.set(sanitizedName, serverName)
-
-            // Add server tools to tools list after initialization
-            await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive)
         } catch (err) {
             restoreAgentConfig?.()
+            await restoreMcpConfig?.()
             this.features.logging.error(
                 `Failed to add MCP server '${serverName}': ${err instanceof Error ? err.message : String(err)}`
             )
-            if (err instanceof ConfigWriteRefusedError) {
-                // The server was not added, so it has no state to fail
-                throw err
-            }
+            // The server was not added, so it has no state to fail
+            throw err
+        }
+
+        const newCfg: MCPServerConfig = { ...cfg, __configPath__: configPath }
+        this.mcpServers.set(sanitizedName, newCfg)
+        this.serverNameMapping.set(sanitizedName, serverName)
+
+        try {
+            // Add server tools to tools list after initialization
+            await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive)
+        } catch (err) {
+            this.features.logging.error(
+                `Failed to add MCP server '${serverName}': ${err instanceof Error ? err.message : String(err)}`
+            )
             this.handleError(serverName, err)
-            return
         }
     }
 
-    /** Returns a function that gives the agent config back the mcpServers, tools and allowedTools that it has now */
-    private agentConfigRestorer(): () => void {
+    /**
+     * Returns a function that gives the agent config back the entries of one server that it has now: its mcpServers
+     * entry and its tools and allowedTools entries. The entries of other servers stay as they are then.
+     */
+    private agentConfigRestorer(serverName: string): () => void {
         const config = this.agentConfig
-        const mcpServers = { ...config.mcpServers }
-        const tools = [...config.tools]
-        const allowedTools = [...config.allowedTools]
+        const hadServer = Object.prototype.hasOwnProperty.call(config.mcpServers, serverName)
+        const server = config.mcpServers[serverName]
+        const isServerEntry = (tool: string) => isPermissionForServer(tool, serverName)
+        // The server's entries with their positions, which they get back
+        const entriesOf = (list: string[]) =>
+            list.flatMap((tool, index) => (isServerEntry(tool) ? [{ tool, index }] : []))
+        const withEntries = (list: string[], entries: { tool: string; index: number }[]) => {
+            const restored = list.filter(tool => !isServerEntry(tool))
+            for (const { tool, index } of entries) {
+                restored.splice(Math.min(index, restored.length), 0, tool)
+            }
+            return restored
+        }
+        const tools = entriesOf(config.tools)
+        const allowedTools = entriesOf(config.allowedTools)
         return () => {
+            const mcpServers = { ...config.mcpServers }
+            if (hadServer) {
+                mcpServers[serverName] = server
+            } else {
+                delete mcpServers[serverName]
+            }
             config.mcpServers = mcpServers
-            config.tools = tools
-            config.allowedTools = allowedTools
+            config.tools = withEntries(config.tools, tools)
+            config.allowedTools = withEntries(config.allowedTools, allowedTools)
+        }
+    }
+
+    /**
+     * Checks that a change may write the agent config at `agentPath`, and reads that file as its save will, so that
+     * a refused file or one that cannot be read or parsed fails the change before anything changes
+     */
+    private async checkAgentConfigSave(agentPath: string): Promise<void> {
+        await checkAgentConfigWrite(this.features.workspace, this.features.logging, agentPath)
+        await readAgentConfigToChange(this.features.workspace, normalizePathFromUri(agentPath, this.features.logging))
+    }
+
+    /**
+     * Gives a server in an mcp.json back the entry that it had before a change whose later step failed, or removes
+     * the entry if it had none. Best effort: a failure is logged.
+     */
+    private async restoreMcpConfigEntry(configPath: string, serverName: string, entry: unknown): Promise<void> {
+        try {
+            await this.mutateConfigFile(configPath, (json: any) => {
+                if (!json.mcpServers || typeof json.mcpServers !== 'object') {
+                    json.mcpServers = {}
+                }
+                if (entry === undefined) {
+                    delete json.mcpServers[serverName]
+                } else {
+                    json.mcpServers[serverName] = entry
+                }
+            })
+        } catch (e: any) {
+            this.features.logging.warn(`MCP: could not undo the change of '${serverName}' in ${configPath}: ${e}`)
         }
     }
 
     /**
      * Remove a server: shutdown client, remove tools, and delete disk entry.
      * @param skipAgentConfigRemoval - If true, only removes from mcpManager but keeps in agent config
-     * @throws ConfigWriteRefusedError if a config file that the removal writes may not be written. The files are
-     * checked before anything changes, so the server keeps running with its state, and the caller tells the user.
+     * @throws ConfigWriteRefusedError if a config file that the removal writes may not be written, and the read or
+     * parse error if the agent config that it changes cannot be read, before anything changes. The config files are
+     * written before the server is stopped; a failed write undoes the earlier one (best effort), so the server keeps
+     * running with its state. The caller tells the user.
      */
     public async removeServer(serverName: string, skipAgentConfigRemoval: boolean = false): Promise<void> {
         const cfg = this.mcpServers.get(serverName)
         const unsanitizedName = this.serverNameMapping.get(serverName)
-        const permission = this.mcpServerPermissions.get(serverName)
         if (!cfg || !cfg.__configPath__) {
             throw new Error(`MCP: server '${serverName}' not found`)
         }
+        const configPath = cfg.__configPath__
         // A change that removes the server may add it back to the same file, after the server left the map
-        this.knownConfigPaths.add(cfg.__configPath__)
+        this.knownConfigPaths.add(configPath)
 
         // Check if this is a legacy MCP server (from MCP config file)
-        const isLegacyMcpServer = cfg.__configPath__?.endsWith('mcp.json')
-        const agentPath = isLegacyMcpServer ? getAgentConfigPathForMcpConfig(cfg.__configPath__) : cfg.__configPath__
+        const isLegacyMcpServer = configPath.endsWith('mcp.json')
+        const agentPath = isLegacyMcpServer ? getAgentConfigPathForMcpConfig(configPath) : configPath
         const removesFromAgentConfig = !skipAgentConfigRemoval && !!unsanitizedName && !!this.agentConfig
 
-        // Check every config file that the removal writes before anything changes, so that a refused one leaves
-        // the server as it was
+        // Check every config file that the removal writes, and read the agent config that it changes, before
+        // anything changes, so that a refused or unreadable one leaves the server as it was
         if (isLegacyMcpServer && unsanitizedName) {
-            await checkMcpConfigWrite(this.features.workspace, this.features.logging, cfg.__configPath__)
+            await checkMcpConfigWrite(this.features.workspace, this.features.logging, configPath)
         }
         if (removesFromAgentConfig) {
-            await checkAgentConfigWrite(this.features.workspace, this.features.logging, agentPath)
+            await this.checkAgentConfigSave(agentPath)
         }
 
-        const client = this.clients.get(serverName)
-        if (client) {
-            await client.close()
-            this.clients.delete(serverName)
-        }
-        this.forgetServerLaunch(serverName)
-        this.mcpTools = this.mcpTools.filter(t => t.serverName !== serverName)
-        this.mcpServerStates.delete(serverName)
-
-        // Clean up any persisted consent approval for this server
-        if (cfg.__configPath__) {
-            const normalizedPath = normalizePathFromUri(cfg.__configPath__, this.features.logging)
-            await removeApproval(this.features.workspace, this.features.logging, serverName, normalizedPath)
-            this.forgetSessionApprovals(serverName, normalizedPath)
-        }
-
+        let removedMcpEntry: unknown
         if (isLegacyMcpServer && unsanitizedName) {
             // Remove from MCP config file
-            await this.mutateConfigFile(cfg.__configPath__, (json: any) => {
+            await this.mutateConfigFile(configPath, (json: any) => {
                 if (json.mcpServers && json.mcpServers[unsanitizedName]) {
+                    removedMcpEntry = json.mcpServers[unsanitizedName]
                     delete json.mcpServers[unsanitizedName]
                 }
             })
@@ -2277,47 +2324,52 @@ export class McpManager {
 
         // Remove from agent config (unless skipAgentConfigRemoval is true)
         if (removesFromAgentConfig) {
-            // Remove server from mcpServers
-            delete this.agentConfig.mcpServers[unsanitizedName!]
+            const restoreAgentConfig = this.agentConfigRestorer(unsanitizedName!)
+            try {
+                // Remove the server and its tools and allowedTools entries
+                delete this.agentConfig.mcpServers[unsanitizedName!]
+                const isServerEntry = (tool: string) =>
+                    tool === `@${unsanitizedName}` || tool.startsWith(`@${unsanitizedName}/`)
+                this.agentConfig.tools = this.agentConfig.tools.filter(tool => !isServerEntry(tool))
+                this.agentConfig.allowedTools = this.agentConfig.allowedTools.filter(tool => !isServerEntry(tool))
 
-            // Remove server tools from tools list
-            this.agentConfig.tools = this.agentConfig.tools.filter(tool => {
-                if (tool.startsWith('@')) {
-                    if (tool === `@${unsanitizedName}`) {
-                        return false
-                    }
-                    if (tool.startsWith(`@${unsanitizedName}/`)) {
-                        return false
-                    }
+                // Save server removal to agent config
+                await saveServerSpecificAgentConfig(
+                    this.features.workspace,
+                    this.features.logging,
+                    unsanitizedName!,
+                    null, // null indicates server should be removed
+                    [],
+                    [],
+                    agentPath,
+                    isLegacyMcpServer
+                )
+            } catch (err) {
+                restoreAgentConfig()
+                if (removedMcpEntry !== undefined) {
+                    await this.restoreMcpConfigEntry(configPath, unsanitizedName!, removedMcpEntry)
                 }
-                return true
-            })
-
-            // Remove server tools from allowedTools
-            this.agentConfig.allowedTools = this.agentConfig.allowedTools.filter(tool => {
-                if (tool.startsWith('@')) {
-                    if (tool === `@${unsanitizedName}`) {
-                        return false
-                    }
-                    if (tool.startsWith(`@${unsanitizedName}/`)) {
-                        return false
-                    }
-                }
-                return true
-            })
-
-            // Save server removal to agent config
-            await saveServerSpecificAgentConfig(
-                this.features.workspace,
-                this.features.logging,
-                unsanitizedName!,
-                null, // null indicates server should be removed
-                [],
-                [],
-                agentPath,
-                isLegacyMcpServer
-            )
+                throw err
+            }
         }
+
+        const client = this.clients.get(serverName)
+        if (client) {
+            try {
+                await client.close()
+            } catch (e: any) {
+                this.features.logging.warn(`MCP: failed to close the client of removed server '${serverName}': ${e}`)
+            }
+            this.clients.delete(serverName)
+        }
+        this.forgetServerLaunch(serverName)
+        this.mcpTools = this.mcpTools.filter(t => t.serverName !== serverName)
+        this.mcpServerStates.delete(serverName)
+
+        // Clean up any persisted consent approval for this server
+        const normalizedPath = normalizePathFromUri(configPath, this.features.logging)
+        await removeApproval(this.features.workspace, this.features.logging, serverName, normalizedPath)
+        this.forgetSessionApprovals(serverName, normalizedPath)
 
         this.mcpServers.delete(serverName)
         this.serverNameMapping.delete(serverName)
@@ -2326,14 +2378,20 @@ export class McpManager {
 
     /**
      * Update a server: persist changes, teardown old client/tools, and re-init if enabled.
-     * @throws ConfigWriteRefusedError if the agent config at `agentPath` may not be written, before anything changes.
-     * The server keeps its state. Other errors are reported as the server state.
+     * @throws ConfigWriteRefusedError if the agent config at `agentPath` may not be written, and the read or parse
+     * error if it cannot be read, before anything changes. The server keeps its state. Other errors are reported as
+     * the server state.
      */
     public async updateServer(
         serverName: string,
         configUpdates: Partial<Omit<MCPServerConfig, '__configPath__'>>,
         agentPath: string
     ): Promise<void> {
+        // The agent config is checked and read before anything changes, so a refused file or one that cannot be read
+        // or parsed fails the update and the server keeps its state
+        if (this.mcpServers.has(serverName) && this.agentConfig && this.serverNameMapping.get(serverName)) {
+            await this.checkAgentConfigSave(agentPath)
+        }
         // Set while the agent config in memory has changes that are not saved yet
         let restoreAgentConfig: (() => void) | undefined
         try {
@@ -2346,8 +2404,7 @@ export class McpManager {
 
             // Update agent config
             if (this.agentConfig && unsanitizedServerName) {
-                await checkAgentConfigWrite(this.features.workspace, this.features.logging, agentPath)
-                restoreAgentConfig = this.agentConfigRestorer()
+                restoreAgentConfig = this.agentConfigRestorer(unsanitizedServerName)
                 const existingConfig = this.agentConfig.mcpServers[unsanitizedServerName]
                 const updatedConfig = { ...(isMCPServerConfig(existingConfig) ? existingConfig : {}) }
                 if (configUpdates.url !== undefined) updatedConfig.url = configUpdates.url
@@ -2553,11 +2610,28 @@ export class McpManager {
 
     /**
      * Update permission for given server: if only tool permission changes, does not teardown and re-init.
-     * @throws ConfigWriteRefusedError if a config file that the change writes may not be written. The files are
-     * checked before this changes anything, so the server keeps its state, and the caller tells the user. Other
-     * errors are reported as the server state.
+     * @throws ConfigWriteRefusedError if a config file that the change writes may not be written, and the read or
+     * parse error if the agent config that it changes cannot be read. The files are checked before this changes
+     * anything, so the server keeps its state, and the caller tells the user. Other errors are reported as the
+     * server state.
      */
     public async updateServerPermission(serverName: string, perm: MCPServerPermission): Promise<void> {
+        // Check the config files that the change writes before this changes anything, so that a refused or
+        // unreadable one leaves the tool permissions and the server state as they are: the mcp.json of a legacy
+        // server, and the agent config that the permissions are saved to
+        const checkedConfig = this.mcpServers.get(serverName)
+        if (checkedConfig) {
+            const isLegacy = checkedConfig.__configPath__?.endsWith('mcp.json')
+            if (isLegacy) {
+                await checkMcpConfigWrite(this.features.workspace, this.features.logging, checkedConfig.__configPath__!)
+            }
+            const permissionAgentPath = isLegacy
+                ? getAgentConfigPathForMcpConfig(checkedConfig.__configPath__!)
+                : perm.__configPath__
+            if (permissionAgentPath) {
+                await this.checkAgentConfigSave(permissionAgentPath)
+            }
+        }
         try {
             const unsanitizedServerName = this.serverNameMapping.get(serverName) || serverName
 
@@ -2571,19 +2645,6 @@ export class McpManager {
 
             // Check if this is a legacy MCP server (from MCP config file)
             const isLegacyMcpServer = serverConfig.__configPath__?.endsWith('mcp.json')
-
-            // Check the config files that the change writes before this changes anything, so that a refused one
-            // leaves the tool permissions and the server state as they are: the mcp.json of a legacy server, and the
-            // agent config that the permissions are saved to
-            if (isLegacyMcpServer) {
-                await checkMcpConfigWrite(this.features.workspace, this.features.logging, serverConfig.__configPath__!)
-            }
-            const permissionAgentPath = isLegacyMcpServer
-                ? getAgentConfigPathForMcpConfig(serverConfig.__configPath__!)
-                : perm.__configPath__
-            if (permissionAgentPath) {
-                await checkAgentConfigWrite(this.features.workspace, this.features.logging, permissionAgentPath)
-            }
 
             // For agent config servers, use the permission manager
             const previousToolGrants = this.getToolGrants(serverName)
@@ -2910,6 +2971,11 @@ export class McpManager {
     /**
      * get server's tool permission
      */
+    /** The name of a server in its config file, which can differ from the sanitized name that it is stored under */
+    public getConfiguredServerName(serverName: string): string {
+        return this.serverNameMapping.get(serverName) ?? serverName
+    }
+
     public getMcpServerPermissions(serverName: string): MCPServerPermission | undefined {
         return this.mcpServerPermissions.get(serverName)
     }
@@ -2955,7 +3021,7 @@ export class McpManager {
             // Remove from agent config
             if (unsanitizedName && this.agentConfig) {
                 await checkAgentConfigWrite(this.features.workspace, this.features.logging, cfg.__configPath__)
-                restoreAgentConfig = this.agentConfigRestorer()
+                restoreAgentConfig = this.agentConfigRestorer(unsanitizedName)
                 // Remove server from mcpServers
                 delete this.agentConfig.mcpServers[unsanitizedName]
 

@@ -719,6 +719,62 @@ describe('McpEventHandler error handling', () => {
                 ])
             })
 
+            const saveB = () =>
+                eventHandler.onMcpServerClick({
+                    id: 'save-mcp',
+                    optionsValues: {
+                        name: 'b',
+                        transport: 'http',
+                        url: 'https://example.com/mcp',
+                        timeout: '60',
+                        scope: 'global',
+                    },
+                } as any)
+
+            it('refuses Save when a server with the new name appeared after the rename, and removes nothing', async () => {
+                // A config reload loads a server under the new name before Save
+                ;(mgr as any).mcpServers.set('b', { command: 'uvx', args: [], __configPath__: agentPath })
+                const removeServer = sinon.spy(mgr, 'removeServer')
+
+                const result: any = await saveB()
+
+                expect(result.id).to.equal('edit-mcp')
+                expect(result.header.status.title).to.equal('Server name "b" already exists')
+                sinon.assert.notCalled(removeServer)
+                sinon.assert.notCalled(save)
+                expect([...mgr.getAllServerConfigs().keys()]).to.deep.equal(['a', 'b'])
+            })
+
+            it('adds the old server back and shows why when the edited server cannot be added', async () => {
+                const addServer = sinon.stub(mgr, 'addServer')
+                addServer.onFirstCall().rejects(new Error('MCP: server is busy'))
+                addServer.onSecondCall().callsFake(async (name: string, cfg: MCPServerConfig, configPath: string) => {
+                    ;(mgr as any).mcpServers.set(name, { ...cfg, __configPath__: configPath })
+                })
+
+                const result: any = await saveB()
+
+                expect(result.id).to.equal('edit-mcp')
+                expect(result.header.status.title).to.equal('MCP: server is busy')
+                sinon.assert.calledTwice(addServer)
+                expect(addServer.secondCall.args).to.deep.equal(['a', { command: 'npx', args: [] }, agentPath, false])
+            })
+
+            it('removes nothing when the agent config where the server goes cannot be parsed', async () => {
+                ;(features.workspace.fs.readFile as sinon.SinonStub).resolves(Buffer.from('{"tools": ['))
+                const removeServer = sinon.spy(mgr, 'removeServer')
+                try {
+                    const result: any = await saveB()
+
+                    expect(result.id).to.equal('edit-mcp')
+                    expect(result.header.status.status).to.equal('error')
+                    sinon.assert.notCalled(removeServer)
+                    expect([...mgr.getAllServerConfigs().keys()]).to.deep.equal(['a'])
+                } finally {
+                    ;(features.workspace.fs.readFile as sinon.SinonStub).resolves(Buffer.from('{}'))
+                }
+            })
+
             it('leaves the server under its old name after Cancel', async () => {
                 await eventHandler.onListMcpServers({})
 
@@ -821,14 +877,46 @@ describe('McpEventHandler error handling', () => {
                 sinon.assert.notCalled(showMessage)
             })
 
-            it('only logs a change that fails for another reason, as before', async () => {
-                sinon.stub(McpManager.instance, 'removeServer').rejects(new Error('boom'))
+            it('tells the user why a server was not deleted for another reason, as Save does', async () => {
+                sinon.stub(McpManager.instance, 'removeServer').rejects(new Error('Unexpected end of JSON input'))
 
                 await eventHandler.onMcpServerClick({ id: 'mcp-delete-server', title: 'srv' })
 
-                sinon.assert.notCalled(showMessage)
+                sinon.assert.calledOnceWithExactly(showMessage, {
+                    type: MessageType.Error,
+                    message: 'Unexpected end of JSON input',
+                })
                 expect(features.logging.error.calledWithMatch('Failed to delete MCP server')).to.be.true
             })
+
+            for (const id of ['mcp-enable-server', 'mcp-disable-server']) {
+                it(`tells the user why ${id} did not change the server for another reason`, async () => {
+                    sinon.stub(McpManager.instance, 'getMcpServerPermissions').returns({ enabled: true, toolPerms: {} })
+                    sinon
+                        .stub(McpManager.instance, 'updateServerPermission')
+                        .rejects(new Error('Unexpected end of JSON input'))
+
+                    await eventHandler.onMcpServerClick({ id, title: 'srv' })
+
+                    sinon.assert.calledOnceWithExactly(showMessage, {
+                        type: MessageType.Error,
+                        message: 'Unexpected end of JSON input',
+                    })
+                })
+
+                it(`leaves the stored permission as it is when ${id} is refused`, async () => {
+                    const stored = { enabled: id === 'mcp-disable-server', toolPerms: {} }
+                    sinon.stub(McpManager.instance, 'getMcpServerPermissions').returns(stored)
+                    const update = sinon
+                        .stub(McpManager.instance, 'updateServerPermission')
+                        .rejects(new mcpUtils.ConfigWriteRefusedError(reason))
+
+                    await eventHandler.onMcpServerClick({ id, title: 'srv' })
+
+                    expect(stored).to.deep.equal({ enabled: id === 'mcp-disable-server', toolPerms: {} })
+                    expect(update.firstCall.args[1].enabled).to.equal(id === 'mcp-enable-server')
+                })
+            }
 
             it('logs the reason when it cannot be shown', async () => {
                 showMessage.rejects(new Error('no window'))
@@ -1076,14 +1164,44 @@ describe('McpEventHandler error handling', () => {
                     sinon.assert.notCalled(addServer)
                 })
 
-                it('may take the name of a server that failed to start, as before', async () => {
-                    await setupServers(new Map([['a', serverA]]), { a: McpServerStatus.FAILED })
-                    sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
-                    const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
+                for (const [target, stored, status] of [
+                    ['a', 'a', McpServerStatus.DISABLED],
+                    ['my server', 'myserver', McpServerStatus.DISABLED],
+                    ['a', 'a', McpServerStatus.FAILED],
+                ] as const) {
+                    it(`is refused under "${target}" when a loaded server "${stored}" is ${status}`, async () => {
+                        await setupServers(new Map([[stored, { ...serverA, disabled: true }]]), { [stored]: status })
+                        sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
+                        const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
 
+                        const result: any = await addAs(target)
+
+                        expect(result.header.status.title).to.equal(`Server name "${target}" already exists`)
+                        sinon.assert.notCalled(addServer)
+                    })
+                }
+
+                it('may be saved again under its name after it was added by this form and failed to start', async () => {
+                    const configs = new Map<string, MCPServerConfig>()
+                    await setupServers(configs, {})
+                    const mgr = McpManager.instance
+                    sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
+                    sinon.stub(mgr, 'removeServerFromConfigFile').resolves()
+                    // The add leaves the server in memory as FAILED
+                    const addServer = sinon.stub(mgr, 'addServer').callsFake(async () => {
+                        configs.set('a', serverA)
+                        mgr.getAllServerStates().set('a', {
+                            status: McpServerStatus.FAILED,
+                            toolsCount: 0,
+                            lastError: 'spawn npx ENOENT',
+                        })
+                    })
+
+                    const failed: any = await addAs('a')
                     await addAs('a')
 
-                    sinon.assert.calledOnce(addServer)
+                    expect(failed.id).to.equal('add-new-mcp')
+                    sinon.assert.calledTwice(addServer)
                 })
             })
 
@@ -1179,15 +1297,20 @@ describe('McpEventHandler error handling', () => {
                 } as any
 
                 async function save(hold: 'waiting' | undefined, lastError: string) {
-                    await setupServers(
-                        new Map([['held', { command: 'npx', disabled: false }]]),
-                        { held: McpServerStatus.DISABLED },
-                        { held: lastError }
-                    )
+                    const configs = new Map<string, MCPServerConfig>()
+                    await setupServers(configs, {})
                     const mgr = McpManager.instance
                     sinon.stub(mgr, 'getTrustHold').returns(hold)
                     sinon.stub(mgr, 'getWorkspaceTrust').returns('restricted')
-                    sinon.stub(mgr, 'addServer').resolves()
+                    // The server exists once the add form has added it
+                    sinon.stub(mgr, 'addServer').callsFake(async () => {
+                        configs.set('held', { command: 'npx', disabled: false })
+                        mgr.getAllServerStates().set('held', {
+                            status: McpServerStatus.DISABLED,
+                            toolsCount: 0,
+                            lastError,
+                        })
+                    })
                     const removeFromFile = sinon.stub(mgr, 'removeServerFromConfigFile').resolves()
                     const result = await eventHandler.onMcpServerClick(saveParams)
                     return { result, removeFromFile }
@@ -1703,6 +1826,24 @@ describe('McpEventHandler error handling', () => {
             const again = await confirm('docs-server')
             sinon.assert.calledOnce(addRegistryServer)
             expect(again.header.title).to.equal('Install MCP Server')
+        })
+
+        it('records no approval and tells the user when the agent config may not be written', async () => {
+            const reason = 'The agent config was not saved because it is outside the workspace folder'
+            sinon.stub(mcpUtils, 'checkAgentConfigWrite').rejects(new mcpUtils.ConfigWriteRefusedError(reason))
+            const showMessage = sinon.stub().resolves()
+            features.lsp.window = { showMessage }
+            try {
+                await preview('docs-server 1.2.3')
+
+                await confirm('docs-server')
+
+                sinon.assert.notCalled(recordApproval)
+                sinon.assert.notCalled(addRegistryServer)
+                sinon.assert.calledOnceWithExactly(showMessage, { type: MessageType.Error, message: reason })
+            } finally {
+                delete features.lsp.window
+            }
         })
 
         it('does not install the server when its approval cannot be recorded', async () => {

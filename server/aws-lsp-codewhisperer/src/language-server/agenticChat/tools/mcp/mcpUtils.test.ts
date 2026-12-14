@@ -540,7 +540,9 @@ describe('saveAgentConfig', () => {
             this.skip()
         }
         const errors: string[] = []
+        const warnings: string[] = []
         logger.error = (message: string) => errors.push(message)
+        logger.warn = (message: string) => warnings.push(message)
         const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
         const config = {
             name: 'test-agent',
@@ -558,7 +560,9 @@ describe('saveAgentConfig', () => {
         expect(error).to.be.instanceOf(ConfigWriteRefusedError)
         expect(error.message).to.include('was not saved because it is outside the workspace folder')
         expect(fs.readdirSync(outsideDir)).to.deep.equal([])
-        expect(errors.filter(message => message.includes('was not saved'))).to.have.length(1)
+        // The refusal is logged once, as a warning
+        expect(warnings.filter(message => message.includes('was not saved'))).to.have.length(1)
+        expect(errors).to.deep.equal([])
     })
 
     it('does not write an agent config that is also reachable under another name', async function () {
@@ -2523,7 +2527,9 @@ describe('saveServerSpecificAgentConfig', () => {
             this.skip()
         }
         const errors: string[] = []
+        const warnings: string[] = []
         logger.error = (message: string) => errors.push(message)
+        logger.warn = (message: string) => warnings.push(message)
         const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
 
         const error = await rejectionOf(
@@ -2540,7 +2546,9 @@ describe('saveServerSpecificAgentConfig', () => {
 
         expect(error.message).to.include('was not saved because it is outside the workspace folder')
         expect(fs.readdirSync(outsideDir)).to.deep.equal([])
-        expect(errors.filter(message => message.includes('was not saved'))).to.have.length(1)
+        // The refusal is logged once, as a warning
+        expect(warnings.filter(message => message.includes('was not saved'))).to.have.length(1)
+        expect(errors).to.deep.equal([])
     })
 
     it('does not write an agent config that is also reachable under another name', async function () {
