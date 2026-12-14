@@ -12,6 +12,7 @@ import * as sinon from 'sinon'
 import { LocalProjectContextController } from '../../../shared/localProjectContextController'
 import { URI } from 'vscode-uri'
 import { withCheckedFileOperations } from './checkedFileFixtures.test'
+import { FileExistsWithSameContentError } from '../errors'
 
 describe('FsWrite Tool', function () {
     let tempFolder: testFolder.TestFolder
@@ -138,6 +139,84 @@ describe('FsWrite Tool', function () {
             assert.strictEqual(content, 'Goodbye')
 
             assert.deepStrictEqual({ output: output.output }, expectedOutput)
+        })
+    })
+
+    describe('when the file has characters that the model does not see', function () {
+        const existing = 'who = "👩\u200D💻"\nword = "co\u00ADop"\nn = 1\nzw = "a\u200Bb"\n'
+        // The text that the model reads for `existing`
+        const modelView = 'who = "👩💻"\nword = "coop"\nn = 1\nzw = "ab"\n'
+
+        async function create(fileText: string, filePath: string) {
+            const params: CreateParams = { command: 'create', fileText, path: filePath }
+            const fsWrite = new FsWrite(features)
+            const target = await resolveCanonicalPath(params.path)
+            await fsWrite.validate(params, target)
+            await fsWrite.invoke(params, target)
+            return features.workspace.fs.readFile(filePath)
+        }
+
+        it('keeps them on the lines that a rewrite leaves unchanged, and changed lines get none', async function () {
+            const filePath = await tempFolder.write('restore.txt', existing)
+
+            const content = await create('who = "👩💻"\nword = "coop"\nn = 2\nzw = "ac"\n', filePath)
+
+            assert.strictEqual(content, 'who = "👩\u200D💻"\nword = "co\u00ADop"\nn = 2\nzw = "ac"\n')
+        })
+
+        it('treats a rewrite equal to what the model read as the same content and writes nothing', async function () {
+            const filePath = await tempFolder.write('restore.txt', existing)
+            const params: CreateParams = { command: 'create', fileText: modelView, path: filePath }
+
+            await assert.rejects(
+                new FsWrite(features).validate(params, await resolveCanonicalPath(params.path)),
+                FileExistsWithSameContentError
+            )
+            assert.strictEqual(await features.workspace.fs.readFile(filePath), existing)
+        })
+
+        it('still treats an exact copy as the same content', async function () {
+            const filePath = await tempFolder.write('restore.txt', existing)
+            const params: CreateParams = { command: 'create', fileText: existing, path: filePath }
+
+            await assert.rejects(
+                new FsWrite(features).validate(params, await resolveCanonicalPath(params.path)),
+                FileExistsWithSameContentError
+            )
+        })
+
+        it('keeps them on unchanged lines and creates a new file when the target has no checked identity', async function () {
+            const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+            Object.defineProperty(process, 'platform', { value: 'win32' })
+            try {
+                const filePath = await tempFolder.write('restore.txt', existing)
+                const newPath = path.join(tempFolder.path, 'new.txt')
+                const fsWrite = new FsWrite(features)
+
+                await fsWrite.invoke(
+                    { command: 'create', fileText: 'who = "👩💻"\nn = 2\n', path: filePath },
+                    { path: filePath, state: 'unverified' }
+                )
+                await fsWrite.invoke(
+                    { command: 'create', fileText: modelView, path: newPath },
+                    { path: newPath, state: 'unverified' }
+                )
+
+                assert.strictEqual(await features.workspace.fs.readFile(filePath), 'who = "👩\u200D💻"\nn = 2\n')
+                assert.strictEqual(await features.workspace.fs.readFile(newPath), modelView)
+            } finally {
+                Object.defineProperty(process, 'platform', platform)
+            }
+        })
+
+        it('writes a new file as given', async function () {
+            const filePath = path.join(tempFolder.path, 'new.txt')
+
+            assert.strictEqual(await create(modelView, filePath), modelView)
+            assert.strictEqual(
+                await create('x = "a\u200Bb"\n', path.join(tempFolder.path, 'new2.txt')),
+                'x = "a\u200Bb"\n'
+            )
         })
     })
 

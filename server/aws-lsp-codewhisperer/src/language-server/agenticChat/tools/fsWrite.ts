@@ -10,6 +10,7 @@ import { EmptyPathError, MissingContentError, FileExistsWithSameContentError, Em
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import { LocalProjectContextController } from '../../../shared/localProjectContextController'
 import { URI } from 'vscode-uri'
+import { restoreSanitizedLines, sanitizeInput } from '../../../shared/utils'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -63,7 +64,8 @@ export class FsWrite {
                         : targetPath.state === 'existing'
                 if (fileExists) {
                     const oldContent = await readCheckedFile(this.workspace, targetPath, this.logging)
-                    if (oldContent === params.fileText) {
+                    // The model reads the file without invisible characters, so that form is the same content too
+                    if (oldContent === params.fileText || sanitizeInput(oldContent) === params.fileText) {
                         throw new FileExistsWithSameContentError()
                     }
                 }
@@ -123,11 +125,16 @@ export class FsWrite {
 
     private async handleCreate(params: CreateParams, targetPath: CheckedTarget) {
         const content = params.fileText
+        const fileExists =
+            targetPath.state === 'unverified'
+                ? await this.workspace.fs.exists(targetPath.path)
+                : targetPath.state === 'existing'
+        // The model reads the file without invisible characters. Lines that it writes unchanged keep them.
         const outcome = await updateCheckedFile(
             this.workspace,
             targetPath,
-            () => content,
-            { create: true, readExisting: false },
+            existing => (fileExists ? restoreSanitizedLines(content, existing) : content),
+            { create: true, readExisting: fileExists },
             this.logging
         )
 
