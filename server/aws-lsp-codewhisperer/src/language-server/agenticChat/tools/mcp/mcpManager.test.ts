@@ -4263,6 +4263,20 @@ describe('consent gate for workspace-scoped MCP servers', () => {
             expect(message).to.not.include('Remove the credential')
         })
 
+        it('names a package index that is not one URL, and says to set it to a URL', async () => {
+            const message = await messageFor({ env: { PIP_INDEX_URL: 'https://a.example\t@b.example/simple' } })
+
+            expect(message).to.include('Package index: https://***/simple\n')
+            expect(message).to.include(
+                '\nA package index above holds a tab or line break inside a URL, or text that is not a URL, which this prompt cannot show exactly, so such a URL is shown without its user name, password, host and port. ' +
+                    cannotAllow +
+                    'Set each package index in the configuration file to a URL with no tab or line break, or to a list of such URLs where the variable holds a list, and save it again. ' +
+                    sameCheck
+            )
+            expect(message).to.not.include('backslash')
+            expect(message).to.not.include('Remove the credential')
+        })
+
         it('names both when one URL hides a credential and another an authority with a backslash', async () => {
             const message = await messageFor({
                 args: ['--default-index=https://$(id)@pypi.example.com/simple'],
@@ -5149,6 +5163,102 @@ describe('consent gate for MCP registry servers', () => {
         const message = showMessageStub.firstCall.args[0].message as string
         expect(message).to.include('This value comes from your MCP registry, so it cannot be corrected from here.')
         expect(message).to.not.include("server's own settings")
+    })
+
+    describe('a package index that is not one URL', () => {
+        const notOneUrlSentence =
+            'A package index above holds a tab or line break inside a URL, or text that is not a URL, which this prompt cannot show exactly, so such a URL is shown without its user name, password, host and port. '
+        const promptFor = async (env: Record<string, string>) => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            await (mgr as any).initOneServerInternal('docs-server', { ...localCfg(), env })
+            const request = showMessageStub.firstCall.args[0]
+            return {
+                message: request.message as string,
+                titles: request.actions.map((a: { title: string }) => a.title),
+            }
+        }
+
+        for (const name of ['PIP_INDEX_URL', 'NPM_CONFIG_REGISTRY']) {
+            it(`reads ${name} as one URL, so a tab inside it gets no Allow`, async () => {
+                const { message, titles } = await promptFor({ [name]: 'https://a.example\t@b.example/simple' })
+
+                expect(titles).to.deep.equal(['Deny'])
+                expect(message).to.include('Package index: https://***/simple\n')
+                expect(message).to.include(
+                    '\n' +
+                        notOneUrlSentence +
+                        'The command that runs would therefore differ from the command above, so this server cannot be allowed here.\n' +
+                        'This value comes from your MCP registry, so it cannot be corrected from here. '
+                )
+                expect(message).to.not.match(/a\.example|b\.example/)
+            })
+        }
+
+        for (const lineBreak of ['\n', '\r']) {
+            it(`gives no Allow to a single package index URL with the line break ${JSON.stringify(lineBreak)}`, async () => {
+                const { message, titles } = await promptFor({
+                    UV_DEFAULT_INDEX: `https://a.example/simple${lineBreak}`,
+                })
+
+                expect(titles).to.deep.equal(['Deny'])
+                expect(message).to.include(notOneUrlSentence)
+            })
+        }
+
+        for (const [separator, label] of [
+            [' ', 'a space'],
+            ['\t', 'a tab'],
+        ]) {
+            it(`shows each URL of PIP_EXTRA_INDEX_URL separated by ${label} and still offers Allow`, async () => {
+                const { message, titles } = await promptFor({
+                    PIP_EXTRA_INDEX_URL: `https://a.example/simple${separator}https://b.example/simple`,
+                })
+
+                expect(titles).to.deep.equal(['Allow for this server', 'Deny'])
+                expect(message).to.include('Package index: https://a.example/simple https://b.example/simple\n')
+                expect(message).to.not.include('cannot be allowed here')
+            })
+        }
+
+        it('gives no Allow to a list whose part is not a URL', async () => {
+            const { message, titles } = await promptFor({
+                PIP_EXTRA_INDEX_URL: 'https://a.example/simple not-a-url',
+            })
+
+            expect(titles).to.deep.equal(['Deny'])
+            expect(message).to.include('Package index: https://a.example/simple (not a URL)\n')
+            expect(message).to.include(notOneUrlSentence)
+        })
+
+        it('splits UV_EXTRA_INDEX_URL at spaces only, so a tab between two URLs gets no Allow', async () => {
+            const { message, titles } = await promptFor({
+                UV_EXTRA_INDEX_URL: 'https://a.example/simple https://b.example/x\thttps://c.example/simple',
+            })
+
+            expect(titles).to.deep.equal(['Deny'])
+            expect(message).to.include(
+                'Package index: https://a.example/simple https://***/x\\u0009https://c.example/simple\n'
+            )
+            expect(message).to.include(notOneUrlSentence)
+        })
+
+        it("says where to change such a package index that the user set in the server's own settings", async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+
+            await (mgr as any).initOneServerInternal('docs-server', {
+                ...localCfg(),
+                __additionalEnv__: { PIP_INDEX_URL: 'https://a.example\t@b.example/simple' },
+            })
+
+            const message = showMessageStub.firstCall.args[0].message as string
+            expect(message).to.include(notOneUrlSentence)
+            expect(message).to.include(
+                "A package index above is set by an environment variable in the server's own settings. "
+            )
+            expect(message).to.not.include('comes from your MCP registry')
+        })
     })
 
     // An input twice as long takes about twice as long, where a quadratic pattern would take four times as long. The
