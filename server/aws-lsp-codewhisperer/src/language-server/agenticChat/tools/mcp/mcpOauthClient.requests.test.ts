@@ -911,12 +911,16 @@ describe('OAuthClient scope of the MCP server', function () {
         let socket: EventEmitter & { remoteAddress?: string; destroy: sinon.SinonStub }
         let options: tls.ConnectionOptions | undefined
 
-        /** Replaces tls.connect: the socket runs the lookup, then emits `event` */
-        function connectWith(event: 'secureConnect' | 'error', remoteAddress?: (handed: string) => string) {
+        /** Replaces tls.connect: the socket runs the lookup (with `all`, in the list form), then emits `event` */
+        function connectWith(
+            event: 'secureConnect' | 'error',
+            remoteAddress?: (handed: string) => string,
+            all = false
+        ) {
             socket = Object.assign(new EventEmitter(), { destroy: sinon.stub() })
             sinon.stub(tls, 'connect').callsFake(((o: tls.ConnectionOptions) => {
                 options = o
-                o.lookup!(String(o.host), {}, (error: Error | null, address: unknown) => {
+                o.lookup!(String(o.host), { all }, (error: Error | null, address: unknown) => {
                     if (!error) {
                         socket.remoteAddress = remoteAddress ? remoteAddress(String(address)) : String(address)
                     }
@@ -950,6 +954,16 @@ describe('OAuthClient scope of the MCP server', function () {
             assert.equal(options?.host, 'mcp.example.test.')
             assert.equal(options?.port, 8443)
             assert.equal(options?.servername, 'mcp.example.test')
+        })
+
+        it('returns an address that its lookup handed to the socket in a list of addresses', async () => {
+            resolveAs({ 'mcp.example.test': [['10.0.0.2', '10.0.0.3']] })
+            connectWith('secureConnect', () => '10.0.0.3', true)
+
+            assert.equal(
+                await (OAuthClient as any).checkedServerAddress(new URL('https://mcp.example.test/mcp')),
+                '10.0.0.3'
+            )
         })
 
         it('returns nothing for an address that its lookup did not hand to the socket', async () => {
@@ -1020,10 +1034,11 @@ describe('OAuthClient connect timeout', function () {
         sockets = []
         let onConnection: (socket: net.Socket) => void
         connected = new Promise(resolve => (onConnection = resolve))
-        // Accepts connections and never answers
+        // Accepts connections and never answers. It reads and drops what the client sends, so that it sees the close.
         listener = net.createServer(socket => {
             sockets.push(socket)
             socket.on('error', () => {})
+            socket.resume()
             onConnection(socket)
         })
         await new Promise<void>((resolve, reject) => {
@@ -1034,6 +1049,17 @@ describe('OAuthClient connect timeout', function () {
         OAuthClient.initialize({} as any, { info: () => {}, warn: () => {} } as any, {} as any)
         clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     })
+
+    /** Whether a promise is still pending after the callbacks that are already queued have run */
+    async function isPending(promise: Promise<unknown>): Promise<boolean> {
+        let settled = false
+        promise.then(
+            () => (settled = true),
+            () => (settled = true)
+        )
+        await new Promise(resolve => setImmediate(resolve))
+        return !settled
+    }
 
     afterEach(async () => {
         clock.restore()
@@ -1056,6 +1082,7 @@ describe('OAuthClient connect timeout', function () {
         const socket = await connected
 
         clock.tick(9_999)
+        assert.equal(await isPending(request), true)
         clock.tick(1)
 
         await assert.rejects(request, /^Error: OAuth: could not connect to the token endpoint in time$/)
@@ -1095,7 +1122,9 @@ describe('OAuthClient connect timeout', function () {
 
         const address = (OAuthClient as any).checkedServerAddress(new URL(`https://mcp.example.test:${port}/mcp`))
         const socket = await connected
-        clock.tick(10_000)
+        clock.tick(9_999)
+        assert.equal(await isPending(address), true)
+        clock.tick(1)
 
         assert.equal(await address, undefined)
         await closed(socket)
