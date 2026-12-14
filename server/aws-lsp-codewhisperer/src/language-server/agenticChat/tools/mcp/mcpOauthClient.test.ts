@@ -1622,10 +1622,9 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
                 'mixed.example.com': ['93.184.216.36', '192.168.0.10'],
                 'mcp.corp.example.com': ['10.0.0.2'],
                 'sso.corp.example.com': ['10.0.0.3'],
-                // MCP server names that add addresses close to this computer to a public one
-                'mcp.mixed.example.com': ['93.184.216.34', '127.0.0.1'],
-                'mcp.metadata.example.com': ['93.184.216.34', '169.254.169.254'],
+                'mcp.rebind.example.com': ['127.0.0.1'],
                 'mcp.split.example.com': ['10.0.0.4', '127.0.0.1'],
+                'mcp.metadata.example.com': ['169.254.169.254'],
             }
             const found = addresses[String(host)]
             if (!found) {
@@ -1633,6 +1632,16 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             }
             return found.map(address => ({ address, family: 4 }))
         })
+        // The address that the checked connection to each MCP server reaches; other connections fail
+        const connected: Record<string, string> = {
+            'mcp.example.com': '93.184.216.34',
+            'mcp.corp.example.com': '10.0.0.2',
+            'mcp.split.example.com': '10.0.0.4',
+            'mcp.metadata.example.com': '169.254.169.254',
+        }
+        sinon
+            .stub(OAuthClient as any, 'checkedServerAddress')
+            .callsFake(async (rs: unknown) => connected[(rs as URL).hostname])
     })
 
     afterEach(() => sinon.restore())
@@ -1708,13 +1717,16 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             ['http://localhost:3000/mcp', 'https://[fe80::1]/token', false],
             // The host that the user chose is allowed
             ['https://10.9.9.9/mcp', 'https://10.9.9.9:8443/token', true],
-            // The address of the MCP server farthest from this computer decides where it may send the client
-            ['https://mcp.mixed.example.com/mcp', 'http://127.0.0.1:8080/token', false],
-            ['https://mcp.mixed.example.com/mcp', 'https://10.0.0.5/token', false],
-            ['https://mcp.metadata.example.com/mcp', 'https://10.0.0.5/token', false],
+            // An IP address in the MCP server URL gives its own scope
+            ['https://10.9.9.9/mcp', 'https://10.0.0.5/token', true],
+            ['https://169.254.1.1/mcp', 'https://10.0.0.5/token', false],
+            // For a host name, the address that the checked connection reached decides, not the DNS answer
+            ['https://mcp.rebind.example.com/mcp', 'http://127.0.0.1:8080/token', false],
             ['https://mcp.split.example.com/mcp', 'https://10.0.0.5/token', true],
             ['https://mcp.split.example.com/mcp', 'http://127.0.0.1:8080/token', false],
-            ['https://169.254.1.1/mcp', 'https://10.0.0.5/token', false],
+            ['https://mcp.metadata.example.com/mcp', 'https://10.0.0.5/token', false],
+            // A host name over http has no checked connection, so it counts as public
+            ['http://mcp.corp.example.com/mcp', 'https://sso.corp.example.com/token', false],
         ]
         for (const [server, target, allowed] of cases) {
             it(`${allowed ? 'allows' : 'rejects'} ${target} for the MCP server ${server}`, async () => {
