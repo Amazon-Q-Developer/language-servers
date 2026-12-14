@@ -3306,7 +3306,7 @@ describe('addRegistryServer with additional headers/env', () => {
     })
 })
 
-describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
+describe('consent gate for workspace-scoped MCP servers', () => {
     const fakeHome = '/home/testuser'
     const globalMcp = mcpUtils.getGlobalMcpConfigPath(fakeHome)
     const workspaceMcp = '/tmp/ws-a/.amazonq/mcp.json'
@@ -4536,9 +4536,9 @@ describe('consent gate for MCP registry servers', () => {
         )
     })
 
-    // A preview replaces a user name and password with a marker so no credential reaches a dialog or a log.
-    // Text that is not a plain credential sits in the same position, so removing it would show a command that
-    // differs from the command that runs. The prompt for such a configuration offers no way to allow it.
+    // A preview replaces the user name and password of a URL with a marker; a URL with a backslash before its '@' is
+    // shown as written (the test above). Text that is not a plain credential sits in the same position, so removing
+    // it would show a command that differs from the command that runs. Such a prompt offers no way to allow it.
     for (const [description, credentials, leak] of [
         ['a command substitution', '$(id)', '$(id)'],
         ['a variable expansion', '${NPM_TOKEN}', 'NPM_TOKEN'],
@@ -4958,22 +4958,37 @@ describe('consent gate for MCP registry servers', () => {
         expect(message).to.not.include("server's own settings")
     })
 
-    it('builds the consent prompt for a long command argument in linear time', async () => {
-        const mgr = await buildMgr()
-        showMessageStub.resolves({ title: 'Deny' })
-        const cfg: MCPServerConfig = {
-            command: 'uvx',
-            args: ['a.'.repeat(100000)],
-            __configPath__: globalAgent,
-            __registryServer__: true,
-        }
+    // An input twice as long takes about twice as long, where a quadratic pattern would take four times as long. The
+    // best of three runs is compared, so a pause of the test host does not decide the result.
+    for (const [description, argument] of [
+        ['a long command argument', (n: number) => 'a.'.repeat(n)],
+        ['a long URL with no user name or password', (n: number) => 'x://' + 'a'.repeat(n)],
+    ] as const) {
+        it(`builds the consent prompt for ${description} in linear time`, async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const timeFor = async (n: number): Promise<number> => {
+                const cfg: MCPServerConfig = {
+                    command: 'uvx',
+                    args: [argument(n)],
+                    __configPath__: globalAgent,
+                    __registryServer__: true,
+                }
+                let best = Infinity
+                for (let run = 0; run < 3; run++) {
+                    const start = process.hrtime.bigint()
+                    await (mgr as any).showServerConsentPrompt('docs-server', cfg, (mgr as any).consentScope(cfg), [])
+                    best = Math.min(best, Number(process.hrtime.bigint() - start))
+                }
+                return best
+            }
 
-        const start = Date.now()
-        await (mgr as any).initOneServerInternal('docs-server', cfg)
+            const ratio = (await timeFor(400000)) / (await timeFor(200000))
 
-        expect(Date.now() - start).to.be.lessThan(1000)
-        expect(showMessageStub.calledOnce).to.be.true
-    })
+            expect(ratio).to.be.lessThan(3)
+            expect(showMessageStub.callCount).to.equal(6)
+        })
+    }
 
     for (const [kind, configPath] of [
         ['a registry server', globalAgent],
@@ -5057,16 +5072,22 @@ describe('consent gate for MCP registry servers', () => {
             resources: [],
         }
         showMessageStub.resolves({ title: 'Allow for this server' })
+        const setConsentedToolGrants = sinon.spy(mgr as any, 'setConsentedToolGrants')
 
-        try {
-            await (mgr as any).initOneServerInternal('docs-server', localCfg())
-        } catch {}
+        const error = await (mgr as any).initOneServerInternal('docs-server', localCfg()).then(
+            () => undefined,
+            (e: Error) => e
+        )
 
+        // The stubbed start after the consent gate ends the start
+        expect(error?.message).to.equal('PASSED_THE_GATE')
         const message = showMessageStub.firstCall.args[0].message as string
         expect(message).to.not.match(/Tools that run without asking|always allow/)
         expect(hasApprovalStub.firstCall.args[5]).to.deep.equal([])
         sinon.assert.calledOnce(recordApprovalStub)
         expect(recordApprovalStub.firstCall.args[5]).to.deep.equal([])
+        // A registry server's approval covers no tool grants, so none is recorded as consented
+        sinon.assert.notCalled(setConsentedToolGrants)
     })
 
     it('asks again in the same session when the registry changes a configuration that the user denied', async () => {
@@ -5781,6 +5802,20 @@ describe('registry sync of a new version of an installed registry server', () =>
         )
     })
 
+    /**
+     * Runs a reinstall that the user allows. The stubbed start after the consent gate ends it with PASSED_THE_GATE,
+     * after the reinstall removed the server and added it again.
+     */
+    async function allowedReinstall(mgr: any, server: unknown): Promise<void> {
+        const error = await mgr.reinstallServer('docs-server', 'docs-server', server).then(
+            () => undefined,
+            (e: Error) => e
+        )
+        expect(error?.message).to.equal('PASSED_THE_GATE')
+        sinon.assert.calledOnce(removeServerSpy)
+        sinon.assert.calledOnce(addRegistryServerSpy)
+    }
+
     it('passes the user environment to the converter so an OCI server keeps its container -e flags on reinstall', async () => {
         const mgr = await buildMgr()
         const running = (mgr as any).mcpServers.get('docs-server')
@@ -5793,9 +5828,7 @@ describe('registry sync of a new version of an installed registry server', () =>
             packages: [{ registryType: 'oci', identifier: 'example/docs-server', transport: { type: 'stdio' } }],
         }
 
-        try {
-            await (mgr as any).reinstallServer('docs-server', 'docs-server', ociServer)
-        } catch {}
+        await allowedReinstall(mgr, ociServer)
 
         // The container only receives env passed as -e flags, which the converter builds only when given the env
         const passedCfg = addRegistryServerSpy.firstCall.args[1] as MCPServerConfig
@@ -5809,9 +5842,7 @@ describe('registry sync of a new version of an installed registry server', () =>
         running.timeout = 12345
         showMessageStub.resolves({ title: 'Allow for this server' })
 
-        try {
-            await (mgr as any).reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
-        } catch {}
+        await allowedReinstall(mgr, registryServer('1.2.4'))
 
         const passedCfg = addRegistryServerSpy.firstCall.args[1] as MCPServerConfig
         expect(passedCfg.timeout).to.equal(12345)
@@ -5823,9 +5854,7 @@ describe('registry sync of a new version of an installed registry server', () =>
         ;(mgr as any).agentConfig.tools = ['@docs-server/search']
         showMessageStub.resolves({ title: 'Allow for this server' })
 
-        try {
-            await (mgr as any).reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
-        } catch {}
+        await allowedReinstall(mgr, registryServer('1.2.4'))
 
         const tools = (mgr as any).agentConfig.tools
         expect(tools).to.include('@docs-server/search')

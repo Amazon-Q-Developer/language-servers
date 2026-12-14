@@ -462,6 +462,8 @@ describe('saveAgentConfig', () => {
     let logger: any
 
     beforeEach(() => {
+        // No server is loaded unless a test says so
+        setConfigPathsOfLoadedServers(undefined)
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'saveAgentTest-'))
         workspace = {
             fs: {
@@ -646,6 +648,8 @@ describe('checkMcpConfigWrite', () => {
     let logger: any
 
     beforeEach(() => {
+        // No server is loaded unless a test says so
+        setConfigPathsOfLoadedServers(undefined)
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'checkMcpConfigWrite-'))
         wsDir = path.join(tmpDir, 'repo')
         fs.mkdirSync(wsDir)
@@ -915,11 +919,18 @@ describe('checkMcpConfigWrite', () => {
         })
 
         it('refuses a path whose .. names another folder than the one that a loaded server comes from', async () => {
+            // The .. names tmpDir; the loaded server comes from wsDir
             const mcpPath = [wsDir, '..', '.amazonq', 'mcp.json'].join(path.sep)
 
             const error = await rejectionOf(checkMcpConfigWrite(workspace, logger, mcpPath))
 
             expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+
+            // The same path is the own mcp.json of tmpDir, so a loaded server from tmpDir lets it be written there
+            setConfigPathsOfLoadedServers(() => [path.join(tmpDir, '.amazonq', 'mcp.json')])
+            expect(await checkMcpConfigWrite(workspace, logger, mcpPath)).to.equal(
+                path.join(fs.realpathSync.native(tmpDir), '.amazonq', 'mcp.json')
+            )
         })
 
         it('allows its own mcp.json, inside that folder', async () => {
@@ -1520,6 +1531,8 @@ describe('migrateToAgentConfig', () => {
     let mockAgent: any
 
     beforeEach(() => {
+        // No server is loaded unless a test says so
+        setConfigPathsOfLoadedServers(undefined)
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'migrateTest-'))
         workspace = {
             fs: {
@@ -2153,6 +2166,8 @@ describe('saveServerSpecificAgentConfig', () => {
     let logger: any
 
     beforeEach(() => {
+        // No server is loaded unless a test says so
+        setConfigPathsOfLoadedServers(undefined)
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'saveServerSpecificTest-'))
         workspace = {
             fs: {
@@ -2730,8 +2745,8 @@ describe('saveServerSpecificAgentConfig', () => {
         const folderB = path.join(tmpDir, 'b')
         fs.mkdirSync(path.join(folderA, '.vscode'), { recursive: true })
         fs.mkdirSync(path.join(folderB, '.amazonq', 'agents'), { recursive: true })
-        // A file that is not valid JSON, which the save would replace with a new agent config
-        const settings = '{\n  // tab size\n  "editor.tabSize": 2\n}\n'
+        // A JSON object, which the save would change and write if the folder check let it
+        const settings = '{\n  "editor.tabSize": 2\n}\n'
         fs.writeFileSync(path.join(folderA, '.vscode', 'settings.json'), settings)
         workspace.getAllWorkspaceFolders = () => [
             { uri: URI.file(folderA).toString() },
@@ -3178,7 +3193,7 @@ describe('loadAgentConfig permission entries from a workspace agent config', () 
 
         const { errors } = await load()
 
-        // The same text as for one entry: the error does not grow with the entries
+        // The count and the fixed text of the error for one entry, with no entry listed, so it does not grow with them
         expect(errors.get(wsAgentPath)).to.equal(ignoredPermissionsError('2000 permission entries'))
     })
 
@@ -3244,7 +3259,7 @@ describe('loadAgentConfig permission entries from a workspace agent config', () 
         }
     })
 
-    it('treats a global agent config path that differs only in case as global in every check on Windows', async () => {
+    it('loads a global agent config path that differs only in case as the global config on Windows, in both orders', async () => {
         const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
         Object.defineProperty(process, 'platform', { value: 'win32' })
         try {
@@ -3711,7 +3726,9 @@ describe('isGlobalConfigPath()', () => {
                 let writeAllowed: boolean
                 try {
                     writeAllowed = (await check(workspace, logger, otherCase)) === otherCase
-                } catch {
+                } catch (error) {
+                    // Only a refusal counts as a write that is not allowed
+                    expect(error, `${value}: ${otherCase}`).to.be.instanceOf(ConfigWriteRefusedError)
                     writeAllowed = false
                 }
                 expect(isGlobalConfigPath(otherCase, home), `${value}: ${otherCase}`).to.equal(writeAllowed)

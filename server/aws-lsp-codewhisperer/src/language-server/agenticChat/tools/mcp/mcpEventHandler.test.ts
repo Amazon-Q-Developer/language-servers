@@ -1031,7 +1031,6 @@ describe('McpEventHandler error handling', () => {
                         ['b', serverB],
                     ])
                     await setupServers(configs, { a: McpServerStatus.ENABLED, b: status })
-                    const updateServerMap = sinon.stub(McpManager.instance, 'updateServerMap')
 
                     await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
                     const result: any = await eventHandler.onMcpServerClick({
@@ -1040,7 +1039,6 @@ describe('McpEventHandler error handling', () => {
                         optionsValues: { name: 'b', transport: 'http', url: 'https://example.com/mcp' },
                     } as any)
 
-                    sinon.assert.notCalled(updateServerMap)
                     expect(configs.get('a')).to.equal(serverA)
                     expect(configs.get('b')).to.equal(serverB)
                     expect(result.id).to.equal('edit-mcp')
@@ -1059,7 +1057,6 @@ describe('McpEventHandler error handling', () => {
                     ['myserver', { command: 'uvx', disabled: false }],
                 ])
                 await setupServers(configs, { a: McpServerStatus.ENABLED, myserver: McpServerStatus.ENABLED })
-                const updateServerMap = sinon.stub(McpManager.instance, 'updateServerMap')
 
                 await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
                 const result: any = await eventHandler.onMcpServerClick({
@@ -1068,7 +1065,6 @@ describe('McpEventHandler error handling', () => {
                     optionsValues: { name: 'my server', transport: 'http', url: 'https://example.com/mcp' },
                 } as any)
 
-                sinon.assert.notCalled(updateServerMap)
                 expect(result.header.status.title).to.equal('Server name "my server" already exists')
             })
 
@@ -1211,7 +1207,6 @@ describe('McpEventHandler error handling', () => {
                     ['b', { command: 'uvx', disabled: false }],
                 ])
                 await setupServers(configs, { a: McpServerStatus.ENABLED, b: McpServerStatus.ENABLED })
-                sinon.stub(McpManager.instance, 'updateServerMap')
                 const removeServer = sinon.stub(McpManager.instance, 'removeServer').resolves()
                 const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
                 await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })

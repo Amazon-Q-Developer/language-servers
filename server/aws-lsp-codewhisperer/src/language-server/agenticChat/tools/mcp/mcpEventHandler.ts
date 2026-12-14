@@ -549,8 +549,9 @@ export class McpEventHandler {
 
         if (existingValues.name) {
             const serverName = existingValues.name
-            const sanitizedServerName =
-                this.#renameInEdit?.to === serverName ? this.#renameInEdit.from : sanitizeName(serverName)
+            // A server renamed on this form is stored under its old name, which is already sanitized
+            const storedName = this.#storedServerName(serverName)
+            const sanitizedServerName = storedName === serverName ? sanitizeName(serverName) : storedName
             let serverConfig
             try {
                 serverConfig = McpManager.instance.getAllServerConfigs().get(sanitizedServerName)

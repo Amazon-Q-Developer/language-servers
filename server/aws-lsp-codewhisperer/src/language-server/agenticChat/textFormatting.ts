@@ -46,7 +46,8 @@ export function codeFence(text: string): string {
  * longer than any run of backticks in the text, so the text cannot end the span. Give the text on
  * one line: if the text has a line end, a delimiter of three or more backticks could open a fenced
  * code block, and markdown turns line ends in a code span into spaces anyway. Escape <, > and &
- * first if the text can contain them, as formatServerConfigForReview does.
+ * first if the text can contain them, as formatServerConfigForReview does. Give a non-empty text:
+ * markdown does not read an empty span ('``') as a code span.
  */
 export function codeSpan(text: string): string {
     const delimiter = '`'.repeat(longestBacktickRun(text) + 1)
