@@ -2312,6 +2312,23 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             expect(meta.token_endpoint).to.equal('https://mcp.example.com/mcp/access_token')
         })
 
+        it('finds the metadata of an authorization server with a path from the WWW-Authenticate header', async () => {
+            const meta = {
+                issuer: 'https://as.example.com/tenant',
+                authorization_endpoint: 'https://as.example.com/tenant/authorize',
+                token_endpoint: 'https://as.example.com/tenant/token',
+            }
+            serve({ 'https://as.example.com/.well-known/oauth-authorization-server/tenant': meta })
+
+            const result = await (OAuthClient as any).fetchASFromResourceMeta(
+                { resource: server.href, authorization_server: 'https://as.example.com/tenant' },
+                'https://mcp.example.com/prm',
+                server
+            )
+
+            expect(result).to.deep.equal(meta)
+        })
+
         it('checks the issuer for an authorization server from the WWW-Authenticate header', async () => {
             for (const [issuer, used] of [
                 ['https://other.example.com', false],

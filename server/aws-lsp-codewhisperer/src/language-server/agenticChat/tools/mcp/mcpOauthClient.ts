@@ -622,13 +622,11 @@ export class OAuthClient {
         if (!asBase) {
             throw new Error(`resource_metadata at ${metaUrl} lacked authorization_server(s)`)
         }
-        this.assertSecureEndpoint(String(asBase), 'authorization server')
+        const asUrl = this.assertSecureEndpoint(String(asBase), 'authorization server')
 
-        for (const p of ['.well-known/oauth-authorization-server', '.well-known/openid-configuration']) {
-            const meta = await this.authorizationServerMetadata(new URL(p, asBase).toString(), String(asBase), rs)
-            if (meta) {
-                return meta
-            }
+        const meta = await this.discoverAuthorizationServerMetadata(asUrl, rs)
+        if (meta) {
+            return meta
         }
         this.logger.warn(`OAuth: no well-known on ${asBase}, falling back to static endpoints`)
         return {
