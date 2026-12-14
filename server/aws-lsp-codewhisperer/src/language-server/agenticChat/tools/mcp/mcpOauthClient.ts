@@ -8,7 +8,8 @@ import { promises as dns } from 'dns'
 import * as path from 'path'
 import { URL, URLSearchParams } from 'url'
 import * as http from 'http'
-import { isIPv4, isIPv6 } from 'net'
+import * as https from 'https'
+import { isIPv4, isIPv6, LookupFunction } from 'net'
 import * as os from 'os'
 import { Logger, Workspace, Lsp } from '@aws/language-server-runtimes/server-interface'
 
@@ -53,6 +54,30 @@ const SCOPE_RANK: Record<Exclude<AddressScope, 'blocked'>, number> = { public: 0
 
 /** Redirects that the client follows for one discovery request */
 const MAX_DISCOVERY_REDIRECTS = 5
+
+/** Idle time of a request connection after which the request fails */
+const REQUEST_TIMEOUT_MS = 300_000
+
+/** The HTTP statuses of a redirect */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+/** A request of fetchCompat. 'manual' returns a redirect response, 'error' fails on it. */
+interface HttpRequest {
+    method?: string
+    headers?: Record<string, string>
+    body?: string | URLSearchParams
+    redirect: 'manual' | 'error'
+}
+
+/** The parts of a fetch Response that this client reads */
+interface HttpResponse {
+    ok: boolean
+    status: number
+    headers: { get(name: string): string | null }
+    body: { cancel(): Promise<void> }
+    text(): Promise<string>
+    json(): Promise<any>
+}
 
 function ipv4Scope([a, b, c]: number[]): AddressScope {
     if (a === 127) {
@@ -121,6 +146,26 @@ function addressScope(address: string): AddressScope | undefined {
     }
     const groups = isIPv6(address) ? ipv6Groups(address) : undefined
     return groups ? ipv6Scope(groups) : undefined
+}
+
+/** The scopes of resolved addresses, or undefined when none of them is an IP address */
+function scopesOf(addresses: { address: string }[]): AddressScope[] | undefined {
+    const scopes = addresses.map(a => addressScope(a.address)).filter((s): s is AddressScope => s !== undefined)
+    return scopes.length > 0 ? scopes : undefined
+}
+
+/** The scope of a target with these scopes: 'blocked' if any is blocked, else the one closest to this computer */
+function closestScope(scopes: AddressScope[] | undefined): AddressScope | undefined {
+    if (scopes === undefined) {
+        return undefined
+    }
+    if (scopes.includes('blocked')) {
+        return 'blocked'
+    }
+    return (scopes as Exclude<AddressScope, 'blocked'>[]).reduce<Exclude<AddressScope, 'blocked'> | undefined>(
+        (closest, s) => (closest === undefined || SCOPE_RANK[s] > SCOPE_RANK[closest] ? s : closest),
+        undefined
+    )
 }
 
 export class OAuthClient {
@@ -556,12 +601,12 @@ export class OAuthClient {
         const authMethod = this.selectAuthMethod(reg, meta)
         this.applyAuth(authMethod, reg, headers, formParams)
 
-        const res = await this.fetchCompat(meta.token_endpoint, {
-            method: 'POST',
-            redirect: 'error',
-            headers,
-            body: new URLSearchParams(formParams),
-        })
+        const res = await this.fetchCompat(
+            meta.token_endpoint,
+            { method: 'POST', redirect: 'error', headers, body: new URLSearchParams(formParams) },
+            rs,
+            'token endpoint'
+        )
         if (!res.ok) {
             const msg = await res.text().catch(() => '')
             this.logger.warn(`OAuth: refresh grant HTTP ${res.status} — ${msg?.slice(0, 300)}`)
@@ -641,12 +686,12 @@ export class OAuthClient {
         const authMethod = this.selectAuthMethod(reg, meta)
         this.applyAuth(authMethod, reg, tokenHeaders, tokenParams)
 
-        const res2 = await this.fetchCompat(meta.token_endpoint, {
-            method: 'POST',
-            redirect: 'error',
-            headers: tokenHeaders,
-            body: new URLSearchParams(tokenParams),
-        })
+        const res2 = await this.fetchCompat(
+            meta.token_endpoint,
+            { method: 'POST', redirect: 'error', headers: tokenHeaders, body: new URLSearchParams(tokenParams) },
+            rs,
+            'token endpoint'
+        )
         if (!res2.ok) {
             const txt = await res2.text().catch(() => '')
             throw new Error(`Token exchange failed (HTTP ${res2.status}): ${txt?.slice(0, 300)}`)
@@ -660,14 +705,19 @@ export class OAuthClient {
      * Any other request, such as the client registration, is sent once, after the target check, and fails on a
      * redirect.
      */
-    private static async json<T>(url: string, rs: URL, label: string, init?: RequestInit): Promise<T> {
+    private static async json<T>(
+        url: string,
+        rs: URL,
+        label: string,
+        init?: Omit<HttpRequest, 'redirect'>
+    ): Promise<T> {
         const method = (init?.method ?? 'GET').toUpperCase()
         let r: any
         if (method === 'GET') {
             r = await this.discoveryFetch(url, rs, label, init)
         } else {
             await this.assertAllowedTarget(new URL(url), rs, label)
-            r = await this.fetchCompat(url, { ...init, redirect: 'error' })
+            r = await this.fetchCompat(url, { ...init, redirect: 'error' }, rs, label)
         }
         if (!r.ok) {
             const txt = await r.text().catch(() => '')
@@ -814,13 +864,23 @@ export class OAuthClient {
      *
      * A host name is checked by the addresses that it resolves to now: one blocked address blocks it, and otherwise
      * the address closest to this computer decides. A name that does not resolve is refused. A URL on the host name
-     * of the MCP server is allowed, because the user chose that host.
+     * of the MCP server is allowed, because the user chose that host. fetchCompat applies the same rule again to the
+     * addresses that a request connects to.
      */
     private static async assertAllowedTarget(target: URL, rs: URL, label: string): Promise<void> {
         if (target.hostname === rs.hostname) {
             return
         }
-        const targetScope = await this.hostScope(target.hostname)
+        await this.assertAllowedScopes(await this.hostScopes(target.hostname), rs, label)
+    }
+
+    /** Throws unless the MCP server at `rs` may send the client to a target with these address scopes */
+    private static async assertAllowedScopes(
+        scopes: AddressScope[] | undefined,
+        rs: URL,
+        label: string
+    ): Promise<void> {
+        const targetScope = closestScope(scopes)
         if (targetScope === 'public') {
             return
         }
@@ -843,17 +903,7 @@ export class OAuthClient {
      * does not resolve.
      */
     private static async hostScope(hostname: string): Promise<AddressScope | undefined> {
-        const scopes = await this.hostScopes(hostname)
-        if (scopes === undefined) {
-            return undefined
-        }
-        if (scopes.includes('blocked')) {
-            return 'blocked'
-        }
-        return (scopes as Exclude<AddressScope, 'blocked'>[]).reduce<Exclude<AddressScope, 'blocked'> | undefined>(
-            (closest, s) => (closest === undefined || SCOPE_RANK[s] > SCOPE_RANK[closest] ? s : closest),
-            undefined
-        )
+        return closestScope(await this.hostScopes(hostname))
     }
 
     /**
@@ -885,14 +935,43 @@ export class OAuthClient {
         if (host === 'localhost' || host.endsWith('.localhost')) {
             return ['loopback']
         }
-        let addresses: { address: string }[]
         try {
-            addresses = await this.lookupHost(host)
+            return scopesOf(await this.lookupHost(host))
         } catch {
             return undefined
         }
-        const scopes = addresses.map(a => addressScope(a.address)).filter((s): s is AddressScope => s !== undefined)
-        return scopes.length > 0 ? scopes : undefined
+    }
+
+    /**
+     * The lookup of the connection of a request for the MCP server at `rs`. It resolves the host name once and
+     * passes the addresses to the connection only if assertAllowedScopes allows them, so the request connects only
+     * to addresses that passed the check. The host name of the MCP server is not checked, as in assertAllowedTarget.
+     */
+    private static connectLookup(rs: URL, label: string): LookupFunction {
+        return (hostname, options, callback) => {
+            const resolve = async () => {
+                const addresses = await this.lookupHost(hostname)
+                if (hostname !== rs.hostname) {
+                    await this.assertAllowedScopes(scopesOf(addresses), rs, label)
+                }
+                return addresses
+            }
+            resolve().then(
+                addresses => {
+                    if (addresses.length === 0) {
+                        callback(
+                            Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { code: 'ENOTFOUND' }),
+                            ''
+                        )
+                    } else if (options.all) {
+                        callback(null, addresses)
+                    } else {
+                        callback(null, addresses[0].address, addresses[0].family)
+                    }
+                },
+                error => callback(error, '')
+            )
+        }
     }
 
     /** Resolves a host name to all its addresses. A separate method so that tests can replace it. */
@@ -905,20 +984,24 @@ export class OAuthClient {
      * redirects itself, so that every URL passes assertAllowedTarget, a redirect does not switch from https to
      * http, and a redirect to another host over http needs a loopback address, as assertSecureEndpoint requires.
      */
-    private static async discoveryFetch(url: string, rs: URL, label: string, init: RequestInit = {}): Promise<any> {
+    private static async discoveryFetch(
+        url: string,
+        rs: URL,
+        label: string,
+        init: Omit<HttpRequest, 'redirect'> = {}
+    ): Promise<any> {
         let current = new URL(url)
         for (let redirects = 0; ; redirects++) {
             await this.assertAllowedTarget(current, rs, label)
-            const response = await this.fetchCompat(current.toString(), { ...init, redirect: 'manual' })
+            const response = await this.fetchCompat(current.toString(), { ...init, redirect: 'manual' }, rs, label)
             const status = typeof response?.status === 'number' ? response.status : 0
             const location = status >= 300 && status < 400 ? response.headers?.get?.('location') : undefined
             if (!location) {
                 return response
             }
-            // Release the connection of the redirect response: a web stream with the built-in fetch, a Node stream
-            // with the fallback
+            // Release the connection of the redirect response: a body with cancel(), or a Node stream
             try {
-                const body = response.body
+                const body: any = response.body
                 await (typeof body?.cancel === 'function' ? body.cancel() : body?.destroy?.())
             } catch {
                 // The body is not needed
@@ -957,14 +1040,81 @@ export class OAuthClient {
         })
     }
 
-    /** Fetch compatibility: use global fetch on Node >= 18, otherwise dynamically import('node-fetch'). */
-    private static async fetchCompat(url: string, init?: RequestInit): Promise<any> {
-        const globalObj = globalThis as any
-        if (typeof globalObj.fetch === 'function') {
-            return globalObj.fetch(url as any, init as any)
+    /**
+     * Sends one HTTP or HTTPS request for the MCP server at `rs`, on a new connection, and never follows a redirect.
+     * The connection resolves a host name through connectLookup; an IP address is used as it is. TLS checks the
+     * certificate against the host name of the URL.
+     */
+    private static fetchCompat(url: string, init: HttpRequest, rs: URL, label: string): Promise<HttpResponse> {
+        const target = new URL(url)
+        const transport = target.protocol === 'https:' ? https : target.protocol === 'http:' ? http : undefined
+        if (!transport) {
+            return Promise.reject(new Error(`OAuth: ${label} must use HTTP or HTTPS`))
         }
-        const mod = await (Function('return import("node-fetch")')() as Promise<any>)
-        const f = mod.default ?? mod
-        return f(url as any, init as any)
+        const body = init.body === undefined ? undefined : Buffer.from(init.body.toString())
+        const headers: Record<string, string> = {
+            accept: '*/*',
+            'accept-encoding': 'identity',
+            'user-agent': 'node',
+            ...init.headers,
+        }
+        if (body) {
+            headers['content-length'] = String(body.length)
+        }
+        return new Promise((resolve, reject) => {
+            const request = transport.request(
+                target,
+                {
+                    method: init.method ?? 'GET',
+                    headers,
+                    agent: false,
+                    lookup: this.connectLookup(rs, label),
+                    timeout: REQUEST_TIMEOUT_MS,
+                },
+                response => {
+                    // An error of a response that nobody reads is not an unhandled 'error' event
+                    response.on('error', () => {})
+                    const status = response.statusCode ?? 0
+                    if (init.redirect === 'error' && REDIRECT_STATUSES.has(status)) {
+                        response.destroy()
+                        reject(new Error(`OAuth: the ${label} answered with a redirect, which is not followed`))
+                        return
+                    }
+                    let text: Promise<string> | undefined
+                    const readText = () => (text ??= this.readBody(response))
+                    resolve({
+                        ok: status >= 200 && status < 300,
+                        status,
+                        headers: {
+                            get: (name: string) => {
+                                const value = response.headers[name.toLowerCase()]
+                                return value === undefined ? null : Array.isArray(value) ? value.join(', ') : value
+                            },
+                        },
+                        body: { cancel: async () => void response.destroy() },
+                        text: readText,
+                        json: async () => JSON.parse(await readText()),
+                    })
+                }
+            )
+            request.on('timeout', () => request.destroy(new Error(`OAuth: the ${label} did not respond in time`)))
+            request.on('error', reject)
+            request.end(body)
+        })
+    }
+
+    /** The body of a response as UTF-8 text */
+    private static readBody(response: http.IncomingMessage): Promise<string> {
+        return new Promise((resolve, reject) => {
+            const chunks: Buffer[] = []
+            response.on('data', (chunk: Buffer) => chunks.push(chunk))
+            response.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+            response.on('error', reject)
+            response.on('close', () => {
+                if (!response.complete) {
+                    reject(new Error('OAuth: the response ended before its body was complete'))
+                }
+            })
+        })
     }
 }
