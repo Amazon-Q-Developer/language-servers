@@ -2124,6 +2124,27 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             )
         })
 
+        it('returns false for a path in a workspace folder below the share root that a link points to', async () => {
+            fs.symlinkSync('\\\\host.invalid\\share', path.join(ws, 'root-link'))
+            const folders = [ws, '\\\\host.invalid\\share\\proj']
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'root-link', 'proj'), folders), false)
+            assert.equal(
+                await linksToRemoteWindowsPath(path.join(ws, 'root-link', 'proj', 'notes.txt'), folders),
+                false
+            )
+        })
+
+        it('returns true for a path outside the workspace folder below the share root that a link points to', async () => {
+            fs.symlinkSync('\\\\host.invalid\\share', path.join(ws, 'root-link'))
+            const folders = [ws, '\\\\host.invalid\\share\\proj']
+            const hostPaths = spyOnHostPaths()
+            for (const below of [[], ['other', 'notes.txt'], ['project', 'notes.txt']]) {
+                const linkedPath = path.join(ws, 'root-link', ...below)
+                assert.equal(await linksToRemoteWindowsPath(linkedPath, folders), true, linkedPath)
+            }
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
         it('rethrows an lstat error other than ENOENT and ENOTDIR', async () => {
             sinon.stub(fs.promises, 'lstat').rejects(Object.assign(new Error('denied'), { code: 'EACCES' }))
             await assert.rejects(linksToRemoteWindowsPath(path.join(ws, 'notes.txt'), [ws]), { code: 'EACCES' })
