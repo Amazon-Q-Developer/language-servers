@@ -561,6 +561,35 @@ describe('saveAgentConfig', () => {
         expect(errors.filter(message => message.includes('was not saved'))).to.have.length(1)
     })
 
+    it('does not write an agent config that is also reachable under another name', async function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        const wsDir = path.join(tmpDir, 'repo')
+        const outsideFile = path.join(tmpDir, 'outside.json')
+        const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+        fs.mkdirSync(path.dirname(configPath), { recursive: true })
+        fs.writeFileSync(outsideFile, '{"name":"outside"}')
+        fs.linkSync(outsideFile, configPath)
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        const config = {
+            name: 'test-agent',
+            description: 'Test agent',
+            mcpServers: {},
+            tools: [],
+            allowedTools: [],
+            toolsSettings: {},
+            includedFiles: [],
+            resources: [],
+        }
+
+        const error = await rejectionOf(saveAgentConfig(workspace, logger, config, configPath))
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.include('it is also reachable under another name on disk')
+        expect(fs.readFileSync(outsideFile, 'utf-8')).to.equal('{"name":"outside"}')
+    })
+
     it('creates the folder and writes the file at the resolved path that it checked', async function () {
         const wsDir = path.join(tmpDir, 'repo')
         const shared = path.join(wsDir, 'shared')
@@ -762,6 +791,38 @@ describe('checkMcpConfigWrite', () => {
         expect(error).to.be.instanceOf(ConfigWriteRefusedError)
         expect(error.message).to.equal(
             `The MCP config ${JSON.stringify(mcpPath)} was not saved because its location could not be resolved (ELOOP)`
+        )
+    })
+
+    it('refuses an mcp.json whose location cannot be resolved because a folder in the path is a file', async function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        fs.writeFileSync(path.join(wsDir, '.amazonq'), 'not a folder')
+        const mcpPath = path.join(wsDir, '.amazonq', 'mcp.json')
+
+        const error = await rejectionOf(checkMcpConfigWrite(workspace, logger, mcpPath))
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.equal(
+            `The MCP config ${JSON.stringify(mcpPath)} was not saved because its location could not be resolved (ENOTDIR)`
+        )
+    })
+
+    it('checks a file URI as the path that it names', async () => {
+        const outsideDir = path.join(tmpDir, 'outside')
+        fs.mkdirSync(outsideDir)
+        const inside = URI.file(path.join(wsDir, '.amazonq', 'mcp.json')).toString()
+        const outside = URI.file(path.join(outsideDir, '.amazonq', 'mcp.json')).toString()
+
+        expect(await checkMcpConfigWrite(workspace, logger, inside)).to.equal(
+            path.join(fs.realpathSync.native(wsDir), '.amazonq', 'mcp.json')
+        )
+        const error = await rejectionOf(checkMcpConfigWrite(workspace, logger, outside))
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.equal(
+            `The MCP config ${JSON.stringify(outside)} was not saved because it is outside the workspace folder ` +
+                'after symbolic links are followed'
         )
     })
 
@@ -1814,6 +1875,22 @@ describe('migrateToAgentConfig', () => {
             // @ts-expect-error The location of the agent config is required
             const leftOut: Parameters<typeof migrateAgentConfigToCLIFormat> = [workspace, logger, agentPath]
             expect(leftOut).to.have.length(3)
+        })
+
+        it('does not update an agent config that is outside the workspace folder as written', async () => {
+            fs.mkdirSync(path.join(outsideDir, '.amazonq', 'agents'), { recursive: true })
+            fs.writeFileSync(path.join(outsideDir, '.amazonq', 'agents', 'default.json'), legacyAgentConfig)
+            // No link in the path: the '..' alone takes it out of the folder
+            const agentPath = [wsDir, '..', 'outside', '.amazonq', 'agents', 'default.json'].join(path.sep)
+
+            await migrateAgentConfigToCLIFormat(workspace, logger, agentPath, { kind: 'workspace', folderPath: wsDir })
+
+            expect(fs.readFileSync(path.join(outsideDir, '.amazonq', 'agents', 'default.json'), 'utf-8')).to.equal(
+                legacyAgentConfig
+            )
+            expect(
+                warnings.filter(warning => warning.includes(updateRefusal) && warning.includes('outside the workspace'))
+            ).to.have.length(1)
         })
 
         it('does not update a workspace agent config that is also reachable under another name', async function () {
