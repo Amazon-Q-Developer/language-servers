@@ -176,9 +176,14 @@ function bareHost(hostname: string): string {
         .toLowerCase()
 }
 
+/** Whether a bare host is `localhost` or a name under `.localhost` */
+function isLocalhostName(host: string): boolean {
+    return host === 'localhost' || host.endsWith('.localhost')
+}
+
 /** The scope of a bare host that is an IP address or a localhost name, or undefined for another host name */
 function literalScope(host: string): AddressScope | undefined {
-    if (host === 'localhost' || host.endsWith('.localhost')) {
+    if (isLocalhostName(host)) {
         return 'loopback'
     }
     return addressScope(host)
@@ -1154,7 +1159,8 @@ export class OAuthClient {
      * The lookup of the connection of a request for the MCP server at `rs`. It resolves the host name once and
      * passes the addresses to the connection only if assertAllowedScopes allows them, so the request connects only
      * to addresses that passed the check. The host name of the MCP server is not checked against the scope of the
-     * MCP server, as in assertAllowedTarget, but it fails when one of its addresses is blocked. Every address of the
+     * MCP server, as in assertAllowedTarget, but it fails when one of its addresses is blocked, or, for a localhost
+     * name, when one of its addresses is not loopback. Every address of the
      * name is checked; only those of `options.family` (4 or 6), if set, go to the connection. Node calls no lookup for
      * an IP address, so an IP address in a URL is used as it is.
      */
@@ -1167,6 +1173,14 @@ export class OAuthClient {
                 } else if (closestScope(scopesOf(addresses)) === 'blocked') {
                     throw new Error(
                         `OAuth: ${label} is on a link-local or reserved address, which the client does not connect to`
+                    )
+                } else if (
+                    isLocalhostName(bareHost(hostname)) &&
+                    addresses.some(a => addressScope(a.address) !== 'loopback')
+                ) {
+                    // The scope of a localhost name comes from the name, so its addresses must be loopback
+                    throw new Error(
+                        `OAuth: ${label} has a localhost name with an address that is not loopback, which the client does not connect to`
                     )
                 }
                 const family = options.family === 'IPv4' ? 4 : options.family === 'IPv6' ? 6 : options.family

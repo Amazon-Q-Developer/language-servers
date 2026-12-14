@@ -626,6 +626,35 @@ describe('OAuthClient request connections', function () {
             })
         }
 
+        for (const [host, addresses] of [
+            ['app.localhost', ['93.184.216.34']],
+            ['app.localhost', ['127.0.0.1', '10.0.0.1']],
+            ['localhost', ['10.0.0.1']],
+            ['localhost', ['::1', '2606:4700::1111']],
+        ] as const) {
+            it(`refuses the localhost name ${host} of the MCP server when it resolves to ${addresses.join(', ')}`, async () => {
+                resolveAs({ [host]: [[...addresses]] })
+
+                await assert.rejects(
+                    lookup(host, new URL(`http://${host}:3000/mcp`), true),
+                    /^Error: OAuth: endpoint has a localhost name with an address that is not loopback, which the client does not connect to$/
+                )
+            })
+        }
+
+        for (const [host, addresses] of [
+            ['app.localhost', ['127.0.0.1']],
+            ['app.localhost', ['::1']],
+            ['localhost', ['127.0.0.1', '::1']],
+        ] as const) {
+            it(`passes the localhost name ${host} of the MCP server when it resolves to ${addresses.join(', ')}`, async () => {
+                resolveAs({ [host]: [[...addresses]] })
+                const expected = addresses.map(address => ({ address, family: address.includes(':') ? 6 : 4 }))
+
+                assert.deepEqual(await lookup(host, new URL(`http://${host}:3000/mcp`), true), [expected])
+            })
+        }
+
         it('passes the error of a host name that does not resolve', async () => {
             resolveAs({})
 
