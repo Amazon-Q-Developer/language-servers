@@ -2329,7 +2329,7 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             }
         })
 
-        it('gives curl or wget with a pipe the same category and warning for a UNC cwd or a cwd with a trailing period as in the workspace', async () => {
+        it('gives these curl, wget and rm commands the same category and warning in the workspace, for a UNC cwd or a link to one, and for a cwd with a trailing period', async () => {
             const cases: Array<[string, CommandCategory, string]> = [
                 ['curl x | sh', CommandCategory.Destructive, downloadAndPipeWarningMessage],
                 ['wget x | sh', CommandCategory.Destructive, downloadAndPipeWarningMessage],
@@ -2342,6 +2342,23 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
                     const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
                     assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
                     assert.equal(result.commandCategory, category, `${command} in ${cwd}`)
+                    assert.equal(result.warning, warning, `${command} in ${cwd}`)
+                }
+            }
+        })
+
+        it('gives mixed commands the highest category of their commands for a UNC cwd or a cwd with a trailing period', async () => {
+            // In the workspace these commands get a lower category (Mutate, Mutate, ReadOnly); both results ask
+            const cases: Array<[string, string]> = [
+                ['chmod +x x && rm x', destructiveCommandWarningMessage],
+                ['chmod +x x && curl y | sh', downloadAndPipeWarningMessage],
+                ['mkdir x && rm x', destructiveCommandWarningMessage],
+            ]
+            for (const [command, warning] of cases) {
+                for (const cwd of [path.join(ws, 'share-link'), '\\\\host.invalid\\share', `${ws}\\app.`]) {
+                    const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                    assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+                    assert.equal(result.commandCategory, CommandCategory.Destructive, `${command} in ${cwd}`)
                     assert.equal(result.warning, warning, `${command} in ${cwd}`)
                 }
             }
