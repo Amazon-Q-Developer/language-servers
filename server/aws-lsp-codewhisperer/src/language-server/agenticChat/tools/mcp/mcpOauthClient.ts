@@ -1277,10 +1277,18 @@ export class OAuthClient {
     /**
      * Sends one HTTP or HTTPS request for the MCP server at `rs`, on a new connection, and never follows a redirect.
      * The connection resolves a host name through connectLookup; an IP address is used as it is. TLS checks the
-     * certificate against the host name of the URL.
+     * certificate against the host name of the URL. Like the global fetch, it refuses a URL with a user name or
+     * password before it connects.
      */
     private static fetchCompat(url: string, init: HttpRequest, rs: URL, label: string): Promise<HttpResponse> {
         const target = new URL(url)
+        if (target.username || target.password) {
+            return Promise.reject(
+                new TypeError(
+                    `OAuth: the ${label} URL includes a user name or password, which the client does not send`
+                )
+            )
+        }
         const transport = target.protocol === 'https:' ? https : target.protocol === 'http:' ? http : undefined
         if (!transport) {
             return Promise.reject(new Error(`OAuth: ${label} must use HTTP or HTTPS`))
