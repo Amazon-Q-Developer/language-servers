@@ -4407,6 +4407,78 @@ describe('consent gate for MCP registry servers', () => {
         })
     }
 
+    // Each character that can make hidden text shell syntax, as written and percent-encoded, and percent escapes that
+    // cannot be decoded
+    const notPlainCredentials = [
+        ...[...'$`(){};|&<>\'"'].flatMap(char => [
+            `index-user${char}x`,
+            `index-user%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}x`,
+        ]),
+        'index-user%zz',
+        'index-user%E0%A4%A',
+    ]
+    for (const credentials of notPlainCredentials) {
+        it(`offers no way to allow a command URL whose user name is ${JSON.stringify(credentials)}`, async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = {
+                command: 'uvx',
+                args: [`--default-index=https://${credentials}@pypi.example.com/simple`],
+                __configPath__: globalAgent,
+                __registryServer__: true,
+            }
+
+            await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+            const request = showMessageStub.firstCall.args[0]
+            expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
+            expect(request.message).to.include('Command: uvx --default-index=https://***@pypi.example.com/simple\n')
+            expect(request.message).to.include('cannot be allowed here')
+            expect(recordApprovalStub.called).to.be.false
+        })
+
+        it(`offers no way to allow a package index whose user name is ${JSON.stringify(credentials)}`, async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = {
+                ...localCfg(),
+                env: { NPM_CONFIG_REGISTRY: `https://${credentials}@npm.example.com/` },
+            }
+
+            await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+            const request = showMessageStub.firstCall.args[0]
+            expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
+            expect(request.message).to.include('Package index: https://***@npm.example.com/\n')
+            expect(request.message).to.include('cannot be allowed here')
+            expect(recordApprovalStub.called).to.be.false
+        })
+    }
+
+    it('offers no way to allow when one of several package index URLs holds text that is not a credential', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = {
+            command: 'uvx',
+            args: ['docs-server@1.2.4'],
+            env: {
+                PIP_EXTRA_INDEX_URL:
+                    'https://plain-user:plain-pass@one.example.com/simple https://$(id)@two.example.com/simple',
+            },
+            __configPath__: globalAgent,
+            __registryServer__: true,
+        }
+
+        await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+        const request = showMessageStub.firstCall.args[0]
+        expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
+        expect(request.message).to.include(
+            'Package index: https://***@one.example.com/simple https://***@two.example.com/simple\n'
+        )
+        expect(request.message).to.not.match(/plain-user|plain-pass|\$\(id\)/)
+    })
+
     it('refuses an allow answer to a prompt that offered none, so a client cannot start the server', async () => {
         const mgr = await buildMgr()
         // The Allow action is not in the prompt, so only a client defect or a client that ignores the action
@@ -4694,6 +4766,30 @@ describe('consent gate for MCP registry servers', () => {
         sinon.assert.calledWith(recordApprovalStub, sinon.match.any, sinon.match.any, 'docs-server', cfg, globalAgent)
     })
 
+    it('asks about no tool grants for a registry server, and records its approval with none', async () => {
+        const mgr = await buildMgr()
+        ;(mgr as any).agentConfig = {
+            name: 'default',
+            description: 'default',
+            mcpServers: {},
+            tools: ['@docs-server'],
+            allowedTools: ['@docs-server', '@docs-server/search'],
+            toolsSettings: {},
+            resources: [],
+        }
+        showMessageStub.resolves({ title: 'Allow for this server' })
+
+        try {
+            await (mgr as any).initOneServerInternal('docs-server', localCfg())
+        } catch {}
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.not.match(/Tools that run without asking|always allow/)
+        expect(hasApprovalStub.firstCall.args[5]).to.deep.equal([])
+        sinon.assert.calledOnce(recordApprovalStub)
+        expect(recordApprovalStub.firstCall.args[5]).to.deep.equal([])
+    })
+
     it('asks again in the same session when the registry changes a configuration that the user denied', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
@@ -4874,6 +4970,54 @@ describe('registry sync of a new version of an installed registry server', () =>
         sinon.assert.notCalled(addRegistryServerSpy)
         expect((mgr as any).mcpServers.get('docs-server')).to.equal(running)
         expect(approvals.size).to.equal(1)
+    })
+
+    it('keeps the approved version running while it asks about a new one, and after a denial', async () => {
+        const mgr = await buildMgr()
+        const running = (mgr as any).mcpServers.get('docs-server')
+        const client = { close: sinon.stub().resolves() }
+        ;(mgr as any).clients.set('docs-server', client)
+        ;(mgr as any).mcpTools.push({ serverName: 'docs-server', toolName: 'search', description: '', inputSchema: {} })
+        ;(mgr as any).setState('docs-server', McpServerStatus.ENABLED, 1)
+        let duringPrompt: unknown
+        showMessageStub.callsFake(async () => {
+            duringPrompt = {
+                client: (mgr as any).clients.get('docs-server'),
+                tools: (mgr as any).mcpTools.length,
+                status: mgr.getServerState('docs-server')?.status,
+            }
+            return { title: 'Deny' }
+        })
+
+        const updated = await (mgr as any).checkAndUpdateVersion(
+            'docs-server',
+            'docs-server',
+            registryServer('1.2.4'),
+            running
+        )
+
+        expect(updated).to.be.false
+        expect(duringPrompt).to.deep.equal({ client, tools: 1, status: McpServerStatus.ENABLED })
+        sinon.assert.notCalled(client.close)
+        expect((mgr as any).clients.get('docs-server')).to.equal(client)
+        expect(mgr.getServerState('docs-server')?.status).to.equal(McpServerStatus.ENABLED)
+    })
+
+    it('records the approval of the new version with no tool grants', async () => {
+        const mgr = await buildMgr()
+        ;(mgr as any).agentConfig.allowedTools = ['@docs-server', '@docs-server/search']
+        showMessageStub.resolves({ title: 'Allow for this server' })
+        const running = (mgr as any).mcpServers.get('docs-server')
+
+        await (mgr as any).checkAndUpdateVersion('docs-server', 'docs-server', registryServer('1.2.4'), running)
+
+        const consentStore = require('./mcpConsentStore')
+        const recorded = (consentStore.recordApproval as sinon.SinonStub).getCalls()
+        expect(recorded).to.have.length.greaterThan(0)
+        expect(recorded.map(call => call.args[5])).to.deep.equal(recorded.map(() => []))
+        const asked = (consentStore.hasApproval as sinon.SinonStub).getCalls()
+        expect(asked.map(call => call.args[5])).to.deep.equal(asked.map(() => []))
+        expect(showMessageStub.firstCall.args[0].message).to.not.match(/Tools that run without asking|always allow/)
     })
 
     it('does not ask again in the same session after the user denied the new version', async () => {
