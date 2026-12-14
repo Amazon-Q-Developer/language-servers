@@ -5,7 +5,7 @@
 
 import { expect } from 'chai'
 import * as sinon from 'sinon'
-import { AGENT_TOOLS_CHANGED, MCP_SERVER_STATUS_CHANGED, McpManager } from './mcpManager'
+import { AGENT_TOOLS_CHANGED, AuthIntent, MCP_SERVER_STATUS_CHANGED, McpManager } from './mcpManager'
 import * as mcpUtils from './mcpUtils'
 import { McpPermissionType, McpServerStatus, type MCPServerConfig, type MCPServerPermission } from './mcpTypes'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -3613,6 +3613,83 @@ describe('consent gate for workspace-scoped MCP servers (P417451767)', () => {
             expect(showMessageStub.callCount).to.equal(1)
         })
 
+        it('shows the prompt of a Save at once while a startup prompt is open, and the next startup prompt after 60 s', async () => {
+            const mgr = await buildPromptingMgr()
+            sinon.stub(mgr, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
+            const clock = sinon.useFakeTimers()
+            try {
+                const first = ask(mgr, 'svc1')
+                const second = ask(mgr, 'svc2')
+                await clock.tickAsync(0)
+                expect(showMessageStub.callCount).to.equal(1)
+
+                // Save in the MCP view starts the server with AuthIntent.Interactive
+                const saved = mgr.initOneServerInternal('svc3', cfgOf('svc3'), AuthIntent.Interactive)
+                await clock.tickAsync(0)
+                expect(showMessageStub.callCount).to.equal(2)
+                expect(showMessageStub.secondCall.args[0].message).to.include('Server: svc3\n')
+                answers[1]({ title: 'Deny' })
+                await saved
+
+                await clock.tickAsync(59_999)
+                expect(showMessageStub.callCount).to.equal(2)
+                await clock.tickAsync(1)
+                expect(showMessageStub.callCount).to.equal(3)
+                expect(showMessageStub.thirdCall.args[0].message).to.include('Server: svc2\n')
+
+                // The first prompt stays open, and its answer still counts
+                answers[0]({ title: 'Allow for this server' })
+                expect((await first).outcome).to.equal('allowed')
+                answers[2]({ title: 'Deny' })
+                expect((await second).outcome).to.equal('denied')
+            } finally {
+                clock.restore()
+            }
+        })
+
+        it('waits for the open prompt of the same configuration, and shows no second prompt after an Allow', async () => {
+            const mgr = await buildPromptingMgr()
+
+            const first = ask(mgr, 'svc1')
+            const again = ask(mgr, 'svc1')
+            await settle()
+            answers[0]({ title: 'Allow for this server' })
+
+            expect((await first).outcome).to.equal('allowed')
+            expect((await again).outcome).to.equal('allowed')
+            expect(showMessageStub.callCount).to.equal(1)
+        })
+
+        it('does not ask again about a configuration that the user allowed before its approval was recorded', async () => {
+            const mgr = await buildPromptingMgr()
+
+            const first = ask(mgr, 'svc1')
+            await settle()
+            answers[0]({ title: 'Allow for this server' })
+            expect((await first).outcome).to.equal('allowed')
+
+            // The consent store has no approval yet; the caller records it
+            expect((await ask(mgr, 'svc1')).outcome).to.equal('allowed')
+            expect(showMessageStub.callCount).to.equal(1)
+        })
+
+        it('asks again about a configuration allowed in this session after removeServer removes its approvals', async () => {
+            const mgr = await buildPromptingMgr()
+            const first = ask(mgr, 'svc1')
+            await settle()
+            answers[0]({ title: 'Allow for this server' })
+            await first
+            mgr.mcpServers.set('svc1', cfgOf('svc1'))
+
+            await mgr.removeServer('svc1')
+            const again = ask(mgr, 'svc1')
+            await settle()
+
+            expect(showMessageStub.callCount).to.equal(2)
+            answers[1]({ title: 'Deny' })
+            expect((await again).outcome).to.equal('denied')
+        })
+
         it('does not ask again about a configuration that was approved while it waited', async () => {
             const mgr = await buildPromptingMgr()
             let approvedNow = false
@@ -5311,6 +5388,145 @@ describe('registry sync of a new version of an installed registry server', () =>
 
         sinon.assert.notCalled(removeServerSpy)
         sinon.assert.notCalled(addRegistryServerSpy)
+    })
+
+    describe('a periodic sync and other consent prompts', () => {
+        const wikiServer = (version: string) => ({
+            name: 'wiki-server',
+            description: 'Searches the team wiki',
+            version,
+            packages: [{ registryType: 'npm', identifier: '@example/wiki-server', transport: { type: 'stdio' } }],
+        })
+        const reinstall = (mgr: any): Promise<boolean> =>
+            mgr.reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
+        let answers: ((choice: { title: string }) => void)[]
+
+        async function buildSyncMgr(): Promise<any> {
+            const mgr = await buildMgr()
+            mgr.isPeriodicSync = true
+            answers = []
+            showMessageStub.callsFake(() => new Promise(resolve => answers.push(resolve)))
+            return mgr
+        }
+
+        it('skips a server while another registry server prompt is open, records nothing, and asks at a later sync', async () => {
+            const mgr = await buildSyncMgr()
+            const wikiCfg: MCPServerConfig = {
+                ...new McpServerConfigConverter().convertRegistryServer(wikiServer('2.0.0')),
+                __configPath__: globalAgent,
+                __registryServer__: true,
+            }
+            const clock = sinon.useFakeTimers()
+            try {
+                const startup = mgr.askForServerConsent('wiki-server', wikiCfg, mgr.consentScope(wikiCfg))
+                await clock.tickAsync(0)
+                sinon.assert.calledOnce(showMessageStub)
+
+                expect(await reinstall(mgr)).to.be.false
+                sinon.assert.calledOnce(showMessageStub)
+                expect(mgr.sessionDeniedConsent.size).to.equal(0)
+
+                answers[0]({ title: 'Deny' })
+                await startup
+                const later = reinstall(mgr)
+                await clock.tickAsync(0)
+                sinon.assert.calledTwice(showMessageStub)
+                expect(showMessageStub.secondCall.args[0].message).to.include('@example/docs-server@1.2.4')
+                answers[1]({ title: 'Deny' })
+                expect(await later).to.be.false
+            } finally {
+                clock.restore()
+            }
+            sinon.assert.notCalled(removeServerSpy)
+        })
+
+        it('starts the 60 s wait of each sync prompt when the prompt shows', async () => {
+            const mgr = await buildSyncMgr()
+            const wikiRunning: MCPServerConfig = {
+                ...new McpServerConfigConverter().convertRegistryServer(wikiServer('1.0.0')),
+                __configPath__: globalAgent,
+                __registryServer__: true,
+                __cachedVersion__: '1.0.0',
+            }
+            mgr.mcpServers.set('wiki-server', wikiRunning)
+            mgr.serverNameMapping.set('wiki-server', 'wiki-server')
+            approvals.add(`wiki-server|${globalAgent}|${fingerprintServerConfig(wikiRunning)}`)
+            mgr.currentRegistry = {
+                servers: [registryServer('1.2.4'), wikiServer('1.0.1')],
+                lastFetched: new Date(),
+                url: 'https://registry.example.com/registry.json',
+            }
+            const clock = sinon.useFakeTimers()
+            try {
+                const sync = mgr.syncWithRegistry()
+                await clock.tickAsync(0)
+                sinon.assert.calledOnce(showMessageStub)
+
+                await clock.tickAsync(60_000)
+                // The first prompt timed out and stays open; the second shows now and is not denied yet
+                expect(mgr.sessionDeniedConsent.size).to.equal(1)
+                sinon.assert.calledTwice(showMessageStub)
+                expect(showMessageStub.secondCall.args[0].message).to.include('@example/wiki-server@1.0.1')
+
+                await clock.tickAsync(59_999)
+                expect(mgr.sessionDeniedConsent.size).to.equal(1)
+                await clock.tickAsync(1)
+                await sync
+                expect(mgr.sessionDeniedConsent.size).to.equal(2)
+            } finally {
+                clock.restore()
+            }
+            sinon.assert.notCalled(removeServerSpy)
+        })
+
+        it('records a late Allow to a timed-out sync prompt, and the next sync installs the version', async () => {
+            const mgr = await buildSyncMgr()
+            const clock = sinon.useFakeTimers()
+            try {
+                const first = reinstall(mgr)
+                await clock.tickAsync(60_001)
+                expect(await first).to.be.false
+                expect(mgr.sessionDeniedConsent.size).to.equal(1)
+
+                answers[0]({ title: 'Allow for this server' })
+                await clock.tickAsync(0)
+            } finally {
+                clock.restore()
+            }
+            expect(approvals.size).to.equal(2)
+            expect(mgr.sessionDeniedConsent.size).to.equal(0)
+
+            let error: Error | undefined
+            try {
+                await reinstall(mgr)
+            } catch (e: any) {
+                error = e
+            }
+            expect(error?.message).to.equal('PASSED_THE_GATE')
+            sinon.assert.calledOnce(showMessageStub)
+            sinon.assert.calledOnce(removeServerSpy)
+            sinon.assert.calledOnce(addRegistryServerSpy)
+        })
+
+        it('keeps the denial after a late Deny to a timed-out sync prompt', async () => {
+            const mgr = await buildSyncMgr()
+            const clock = sinon.useFakeTimers()
+            try {
+                const first = reinstall(mgr)
+                await clock.tickAsync(60_001)
+                expect(await first).to.be.false
+                answers[0]({ title: 'Deny' })
+                await clock.tickAsync(0)
+
+                expect(await reinstall(mgr)).to.be.false
+            } finally {
+                clock.restore()
+            }
+            expect(approvals.size).to.equal(1)
+            expect(mgr.sessionDeniedConsent.size).to.equal(1)
+            sinon.assert.calledOnce(showMessageStub)
+            sinon.assert.notCalled(removeServerSpy)
+        })
     })
 
     it('preserves the user environment, headers and allowed tools across a reinstall', async () => {

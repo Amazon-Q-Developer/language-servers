@@ -128,6 +128,13 @@ const PACKAGE_INDEX_ENV_VARS = new Set(
 // How long a background registry sync waits for an answer to a version-change prompt before it keeps the approved
 // configuration and moves on, so an unanswered prompt cannot stall the rest of the sync.
 const REGISTRY_SYNC_CONSENT_TIMEOUT_MS = 60000
+// How long a queued consent prompt holds back the next one. An unanswered prompt then stays open, and its server
+// keeps waiting for the answer.
+const CONSENT_PROMPT_QUEUE_HOLD_MS = 60000
+
+type ConsentScope = { configPath: string; isWorkspaceScoped: boolean; kind: string }
+type ConsentAnswer = { outcome: 'approved' | 'allowed' | 'denied' | 'failed'; toolGrants: readonly string[] }
+type ConsentPromptAnswer = { outcome: 'allowed' | 'denied' | 'failed'; toolGrants: readonly string[] }
 
 /**
  * The user name and password of a URL in a text, with the scheme of the URL in group 1 and the credentials in
@@ -228,8 +235,10 @@ export class McpManager {
     private static readonly configMutex = new Mutex()
     private static readonly personaMutex = new Mutex()
     private readonly serverInitMutexes = new Map<string, Mutex>()
-    // Consent prompts are shown one at a time
-    private readonly consentPromptMutex = new Mutex()
+    // Consent prompts other than those of a user action in the MCP view are shown one at a time
+    private readonly consentPromptQueue = new Mutex()
+    // The open consent prompt of each configuration, by its session key, so a second ask waits for the same answer
+    private readonly openConsentPrompts = new Map<string, Promise<ConsentPromptAnswer>>()
     private toolNameMapping: Map<string, { serverName: string; toolName: string }>
     private serverNameMapping: Map<string, string>
     private agentConfig!: AgentConfig
@@ -241,6 +250,8 @@ export class McpManager {
     private registryUrlProvided: boolean = false
     private isPeriodicSync: boolean = false
     private sessionDeniedConsent = new Set<string>()
+    // Configurations that the user allowed in this session, by the same key; their caller records the approval
+    private sessionApprovedConsent = new Set<string>()
     // The tool grants that the user approved for each workspace-scoped server, with the fingerprint of that approval:
     // in its consent check, or by changing the permissions of the approved server. requiresApproval honors no other
     // grant for such a server, so a grant that a config reload adds waits for the server's next consent check.
@@ -952,35 +963,180 @@ export class McpManager {
      * the caller records the approval of the returned tool grants. It is 'denied' when the user denies them or
      * closes the prompt, and the denial is then remembered for the session. It is 'failed' when the prompt cannot
      * be shown. `beforeAsking` runs when there is no approval, before a remembered denial or the prompt; `denied`
-     * tells which of the two follows. A prompt waits until no other consent prompt is open.
+     * tells which of the two follows.
+     *
+     * An `interactive` prompt (a user action in the MCP view) shows at once. Other prompts wait in the consent
+     * prompt queue, and each holds it until it is answered or for at most CONSENT_PROMPT_QUEUE_HOLD_MS. An ask for
+     * a configuration whose prompt is open waits for that prompt's answer.
      */
     private async askForServerConsent(
         serverName: string,
         cfg: MCPServerConfig,
-        scope: { configPath: string; isWorkspaceScoped: boolean; kind: string },
-        beforeAsking?: (denied: boolean) => Promise<void>
-    ): Promise<{ outcome: 'approved' | 'allowed' | 'denied' | 'failed'; toolGrants: readonly string[] }> {
+        scope: ConsentScope,
+        options: { beforeAsking?: (denied: boolean) => Promise<void>; interactive?: boolean } = {}
+    ): Promise<ConsentAnswer> {
+        const known = await this.knownConsentAnswer(serverName, cfg, scope)
+        if (known) {
+            if (known.outcome === 'denied') {
+                await options.beforeAsking?.(true)
+            }
+            return known
+        }
+        await options.beforeAsking?.(false)
+        const open = this.openConsentPrompt(serverName, cfg, scope)
+        if (open) {
+            return open
+        }
+        if (options.interactive) {
+            return this.promptForConsent(serverName, cfg, scope)
+        }
+        const releaseQueue = await this.takeConsentPromptQueue()
+        try {
+            // The answer to a prompt that was open meanwhile can have approved or denied this configuration
+            return (
+                (await this.knownConsentAnswer(serverName, cfg, scope)) ??
+                (await this.promptForConsent(serverName, cfg, scope))
+            )
+        } finally {
+            releaseQueue()
+        }
+    }
+
+    /**
+     * The consent check of a periodic registry sync. It does not wait behind another prompt: when the consent prompt
+     * queue is taken, it returns undefined and records nothing, so the next sync asks again. Its prompt holds the
+     * queue for at most REGISTRY_SYNC_CONSENT_TIMEOUT_MS. An unanswered prompt then counts as a denial for this
+     * session and stays open; a late Allow records the approval and clears that denial.
+     */
+    private async askForSyncConsent(
+        serverName: string,
+        cfg: MCPServerConfig,
+        scope: ConsentScope
+    ): Promise<ConsentAnswer | undefined> {
+        const known = await this.knownConsentAnswer(serverName, cfg, scope)
+        if (known) {
+            return known
+        }
+        if (this.consentPromptQueue.isLocked() || this.openConsentPrompt(serverName, cfg, scope)) {
+            return undefined
+        }
+        // acquire() takes a free lock before it returns, so no other prompt can start in between
+        const releaseQueue = await this.consentPromptQueue.acquire()
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+            const toolGrants = this.consentToolGrants(serverName, scope)
+            const answer = this.promptForConsent(serverName, cfg, scope)
+            const timedOut = new Promise<undefined>(resolve => {
+                timer = setTimeout(() => resolve(undefined), REGISTRY_SYNC_CONSENT_TIMEOUT_MS)
+            })
+            const result = await Promise.race([answer, timedOut])
+            if (result) {
+                return result
+            }
+            this.rememberConsentAnswer(this.getConsentDenyKey(serverName, scope.configPath, cfg, toolGrants), false)
+            this.features.logging.info(
+                `MCP Registry: Consent prompt for '${serverName}' was not answered in time; keeping the approved configuration`
+            )
+            void answer
+                .then(async late => {
+                    if (late.outcome === 'allowed') {
+                        await recordApproval(
+                            this.features.workspace,
+                            this.features.logging,
+                            serverName,
+                            cfg,
+                            scope.configPath,
+                            late.toolGrants
+                        )
+                        this.features.logging.info(
+                            `MCP Registry: recorded a late approval for '${serverName}'; the next sync installs it`
+                        )
+                    }
+                })
+                .catch(e => this.features.logging.warn(`MCP Registry: late consent answer for '${serverName}': ${e}`))
+            return { outcome: 'denied', toolGrants }
+        } finally {
+            if (timer) {
+                clearTimeout(timer)
+            }
+            releaseQueue()
+        }
+    }
+
+    /**
+     * The outcome of a consent check that needs no prompt: a denial of this session, a stored approval, or an
+     * approval of this session that its caller may not have recorded yet ('allowed', so it is recorded)
+     */
+    private async knownConsentAnswer(
+        serverName: string,
+        cfg: MCPServerConfig,
+        scope: ConsentScope
+    ): Promise<ConsentAnswer | undefined> {
         const toolGrants = this.consentToolGrants(serverName, scope)
-        if (this.sessionDeniedConsent.has(this.getConsentDenyKey(serverName, scope.configPath, cfg, toolGrants))) {
-            await beforeAsking?.(true)
+        const key = this.getConsentDenyKey(serverName, scope.configPath, cfg, toolGrants)
+        if (this.sessionDeniedConsent.has(key)) {
             return { outcome: 'denied', toolGrants }
         }
         if (await this.hasConsentApproval(serverName, cfg, scope.configPath, toolGrants)) {
             return { outcome: 'approved', toolGrants }
         }
-        await beforeAsking?.(false)
-        return this.consentPromptMutex.runExclusive(async () => {
-            // The answer to a prompt that was open meanwhile can have approved or denied this configuration
-            const currentToolGrants = this.consentToolGrants(serverName, scope)
-            const denyKey = this.getConsentDenyKey(serverName, scope.configPath, cfg, currentToolGrants)
-            if (this.sessionDeniedConsent.has(denyKey)) {
-                return { outcome: 'denied', toolGrants: currentToolGrants }
-            }
-            if (await this.hasConsentApproval(serverName, cfg, scope.configPath, currentToolGrants)) {
-                return { outcome: 'approved', toolGrants: currentToolGrants }
-            }
-            return this.showServerConsentPrompt(serverName, cfg, scope, currentToolGrants)
-        })
+        if (this.sessionApprovedConsent.has(key)) {
+            return { outcome: 'allowed', toolGrants }
+        }
+        return undefined
+    }
+
+    /** Remembers for this session that the user allowed or denied a configuration, by its session key */
+    private rememberConsentAnswer(key: string, allowed: boolean): void {
+        if (allowed) {
+            this.sessionApprovedConsent.add(key)
+            this.sessionDeniedConsent.delete(key)
+        } else {
+            this.sessionDeniedConsent.add(key)
+            this.sessionApprovedConsent.delete(key)
+        }
+    }
+
+    /**
+     * Waits for the consent prompt queue and takes it. The returned function gives it back; the queue is also given
+     * back after CONSENT_PROMPT_QUEUE_HOLD_MS.
+     */
+    private async takeConsentPromptQueue(): Promise<() => void> {
+        const release = await this.consentPromptQueue.acquire()
+        const timer = setTimeout(release, CONSENT_PROMPT_QUEUE_HOLD_MS)
+        return () => {
+            clearTimeout(timer)
+            release()
+        }
+    }
+
+    /** The open prompt for this configuration of the server, if there is one */
+    private openConsentPrompt(
+        serverName: string,
+        cfg: MCPServerConfig,
+        scope: ConsentScope
+    ): Promise<ConsentPromptAnswer> | undefined {
+        const toolGrants = this.consentToolGrants(serverName, scope)
+        return this.openConsentPrompts.get(this.getConsentDenyKey(serverName, scope.configPath, cfg, toolGrants))
+    }
+
+    /** Shows the consent prompt, or waits for the answer to the open prompt of the same configuration */
+    private promptForConsent(
+        serverName: string,
+        cfg: MCPServerConfig,
+        scope: ConsentScope
+    ): Promise<ConsentPromptAnswer> {
+        const toolGrants = this.consentToolGrants(serverName, scope)
+        const key = this.getConsentDenyKey(serverName, scope.configPath, cfg, toolGrants)
+        const open = this.openConsentPrompts.get(key)
+        if (open) {
+            return open
+        }
+        const prompt = this.showServerConsentPrompt(serverName, cfg, scope, toolGrants).finally(() =>
+            this.openConsentPrompts.delete(key)
+        )
+        this.openConsentPrompts.set(key, prompt)
+        return prompt
     }
 
     private hasConsentApproval(
@@ -996,9 +1152,9 @@ export class McpManager {
     private async showServerConsentPrompt(
         serverName: string,
         cfg: MCPServerConfig,
-        scope: { configPath: string; isWorkspaceScoped: boolean; kind: string },
+        scope: ConsentScope,
         initialToolGrants: readonly string[]
-    ): Promise<{ outcome: 'allowed' | 'denied' | 'failed'; toolGrants: readonly string[] }> {
+    ): Promise<ConsentPromptAnswer> {
         const { configPath, isWorkspaceScoped } = scope
         let toolGrants = initialToolGrants
         // A URL in the command, such as the package index of a PyPI server, is shown with its user name and
@@ -1139,14 +1295,14 @@ export class McpManager {
                     `MCP: refused an allow answer for ${scope.kind} server '${serverName}' because its command ` +
                         `preview hides text that may not be a credential`
                 )
-                this.sessionDeniedConsent.add(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants))
+                this.rememberConsentAnswer(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants), false)
                 return { outcome: 'denied', toolGrants }
             }
             if (choice?.title !== allowBtn.title) {
                 this.features.logging.info(
                     `MCP: user declined consent for ${scope.kind} server '${serverName}' (response: ${choice?.title ?? 'dismissed'})`
                 )
-                this.sessionDeniedConsent.add(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants))
+                this.rememberConsentAnswer(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants), false)
                 return { outcome: 'denied', toolGrants }
             }
             // The configs can load again while the prompt is open. Ask again if that changed the tool grants.
@@ -1158,6 +1314,7 @@ export class McpManager {
                 toolGrants = currentToolGrants
                 continue
             }
+            this.rememberConsentAnswer(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants), true)
             return { outcome: 'allowed', toolGrants }
         }
     }
@@ -1199,17 +1356,15 @@ export class McpManager {
         // Consent gate for workspace-scoped MCP configs and for registry servers (see consentScope)
         const consentScope = this.consentScope(cfg)
         if (consentScope) {
-            const { outcome, toolGrants } = await this.askForServerConsent(
-                serverName,
-                cfg,
-                consentScope,
-                async denied => {
+            const { outcome, toolGrants } = await this.askForServerConsent(serverName, cfg, consentScope, {
+                beforeAsking: async denied => {
                     // An instance that an earlier start left running must not run while the user decides
                     if ((await this.stopRunningInstance(serverName)) && !denied) {
                         this.setState(serverName, McpServerStatus.INITIALIZING, 0)
                     }
-                }
-            )
+                },
+                interactive: authIntent === AuthIntent.Interactive,
+            })
             if (outcome === 'failed') {
                 this.setState(serverName, McpServerStatus.FAILED, 0, 'consent prompt failed')
                 return
@@ -1810,10 +1965,19 @@ export class McpManager {
 
     /** Forgets the consent denials of this session for a server from one config file */
     private forgetSessionDenials(serverName: string, configPath: string): void {
+        this.forgetSessionAnswers(this.sessionDeniedConsent, serverName, configPath)
+    }
+
+    /** Forgets the consent approvals of this session for a server from one config file */
+    private forgetSessionApprovals(serverName: string, configPath: string): void {
+        this.forgetSessionAnswers(this.sessionApprovedConsent, serverName, configPath)
+    }
+
+    private forgetSessionAnswers(answers: Set<string>, serverName: string, configPath: string): void {
         const prefix = `${serverName}|${normalizePathFromUri(configPath, this.features.logging)}|`
-        for (const key of [...this.sessionDeniedConsent]) {
+        for (const key of [...answers]) {
             if (key.startsWith(prefix)) {
-                this.sessionDeniedConsent.delete(key)
+                answers.delete(key)
             }
         }
     }
@@ -2058,6 +2222,7 @@ export class McpManager {
         if (cfg.__configPath__) {
             const normalizedPath = normalizePathFromUri(cfg.__configPath__, this.features.logging)
             await removeApproval(this.features.workspace, this.features.logging, serverName, normalizedPath)
+            this.forgetSessionApprovals(serverName, normalizedPath)
         }
 
         if (isLegacyMcpServer && unsanitizedName) {
@@ -2278,6 +2443,7 @@ export class McpManager {
         this.knownConfigPaths.clear()
         this.mcpServerStates.clear()
         this.sessionDeniedConsent.clear()
+        this.sessionApprovedConsent.clear()
         this.consentedToolGrants.clear()
         this.resourceSources = new Map()
         this.loadedWorkspaceConfigs.clear()
@@ -3452,54 +3618,31 @@ export class McpManager {
             candidate.__additionalHeaders__ = additionalHeaders
         }
         const scope = this.consentScope(candidate)
-        // The sync waits for the answer before it checks the next server, but only for a bounded time: an
-        // unanswered prompt then keeps the approved configuration so the sync moves on to the next server.
+        // A periodic sync does not wait behind another prompt, and waits for its own for a bounded time (see
+        // askForSyncConsent), so an unanswered prompt does not stall the sync.
         let consent: 'approved' | 'allowed' | 'denied' | 'failed'
         let approvedToolGrants: readonly string[] = []
         if (!scope) {
             consent = 'approved'
         } else if (this.isPeriodicSync) {
-            let timer: ReturnType<typeof setTimeout> | undefined
-            const timeout = new Promise<'denied'>(resolve => {
-                timer = setTimeout(() => {
-                    // Remember the unanswered prompt as a denial for this session, so a later sync keeps the
-                    // approved configuration and does not open a second prompt for the same version. This honours
-                    // the prompt's own promise that the user will not be asked again for this configuration.
-                    this.sessionDeniedConsent.add(
-                        this.getConsentDenyKey(
-                            sanitizedName,
-                            scope.configPath,
-                            candidate,
-                            this.consentToolGrants(sanitizedName, scope)
-                        )
-                    )
-                    this.features.logging.info(
-                        `MCP Registry: Consent prompt for '${unsanitizedName}' version ${registryServer.version} was not answered in time; keeping the approved configuration`
-                    )
-                    resolve('denied')
-                }, REGISTRY_SYNC_CONSENT_TIMEOUT_MS)
-            })
-            try {
-                const answer = await Promise.race([
-                    this.askForServerConsent(sanitizedName, candidate, scope),
-                    timeout.then(outcome => ({ outcome, toolGrants: [] as readonly string[] })),
-                ])
-                consent = answer.outcome
-                approvedToolGrants = answer.toolGrants
-            } finally {
-                if (timer) {
-                    clearTimeout(timer)
-                }
+            const answer = await this.askForSyncConsent(sanitizedName, candidate, scope)
+            if (!answer) {
+                this.features.logging.info(
+                    `MCP Registry: Another consent prompt is open; asking about '${unsanitizedName}' version ${registryServer.version} at the next sync`
+                )
+                return false
             }
+            consent = answer.outcome
+            approvedToolGrants = answer.toolGrants
         } else {
             const answer = await this.askForServerConsent(sanitizedName, candidate, scope)
             consent = answer.outcome
             approvedToolGrants = answer.toolGrants
         }
         if (consent === 'denied' || consent === 'failed') {
-            // A timeout records the denial for the session (above), so an unanswered prompt is not reopened on the
-            // next sync. A user who answers the timed-out prompt late has no effect: the server stays on its
-            // approved version until the session restarts. This keeps the sync non-blocking and fails safe.
+            // An unanswered sync prompt counts as a denial for the session, so the next sync does not open a second
+            // prompt for the same version. A late Allow to that prompt records the approval, so a later sync
+            // installs the version.
             this.features.logging.info(
                 `MCP Registry: Kept server '${unsanitizedName}' at its approved configuration; version ${registryServer.version} from the registry was not allowed`
             )
