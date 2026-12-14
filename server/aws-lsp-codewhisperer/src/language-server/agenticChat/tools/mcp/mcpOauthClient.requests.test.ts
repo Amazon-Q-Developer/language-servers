@@ -510,6 +510,39 @@ describe('OAuthClient request connections', function () {
         )
     })
 
+    for (const url of [
+        'https://alice:s3cret@auth.example.com/token',
+        'https://:s3cret@auth.example.com/token',
+        'http://alice@127.0.0.1:3000/token',
+    ]) {
+        it(`refuses ${url} with a TypeError before it connects`, async () => {
+            const notSent = () => {
+                const request = new EventEmitter() as any
+                request.end = () => setImmediate(() => request.emit('error', new Error('not sent')))
+                return request
+            }
+            const httpsRequest = sinon.stub(https, 'request').callsFake(notSent as any)
+            const httpRequest = sinon.stub(http, 'request').callsFake(notSent as any)
+            const lookup = resolveAs({ 'auth.example.com': [['93.184.216.34']] })
+
+            await assert.rejects(
+                (OAuthClient as any).fetchCompat(
+                    url,
+                    { method: 'POST', redirect: 'error' },
+                    publicServer,
+                    'token endpoint'
+                ),
+                (error: unknown) =>
+                    error instanceof TypeError &&
+                    error.message ===
+                        'OAuth: the token endpoint URL includes a user name or password, which the client does not send'
+            )
+            sinon.assert.notCalled(httpsRequest)
+            sinon.assert.notCalled(httpRequest)
+            sinon.assert.notCalled(lookup)
+        })
+    }
+
     it('checks the TLS certificate against the host name of the URL', async () => {
         let captured: { url: URL; options: https.RequestOptions } | undefined
         sinon.stub(https, 'request').callsFake(((url: URL, options: https.RequestOptions) => {
@@ -1318,5 +1351,86 @@ describe('OAuthClient response bodies', function () {
         assert.equal(meta.token_endpoint, `http://127.0.0.1:${port}/mcp/access_token`)
         assert.ok(head)
         await closed(head)
+    })
+})
+
+describe('OAuthClient sign-in for an MCP server URL with a user name and password', function () {
+    this.timeout(10_000)
+
+    let server: http.Server
+    let received: string[]
+    let info: sinon.SinonSpy
+    let showDocument: sinon.SinonStub
+
+    beforeEach(async () => {
+        received = []
+        server = http.createServer((req, res) => {
+            received.push(`${req.method} ${req.url} ${req.headers.authorization ?? 'no authorization'}`)
+            req.resume()
+            const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+            if (req.method === 'HEAD' && req.url === '/mcp') {
+                res.writeHead(401, { 'www-authenticate': 'Bearer resource_metadata="/prm"' }).end()
+            } else if (req.url === '/.well-known/oauth-authorization-server') {
+                res.writeHead(200, { 'content-type': 'application/json' }).end(
+                    JSON.stringify({
+                        issuer: origin,
+                        authorization_endpoint: `${origin}/authorize`,
+                        token_endpoint: `${origin}/token`,
+                        registration_endpoint: `${origin}/register`,
+                    })
+                )
+            } else if (req.method === 'POST' && req.url === '/register') {
+                res.writeHead(201, { 'content-type': 'application/json' }).end('{"client_id":"cid"}')
+            } else {
+                res.writeHead(404).end()
+            }
+        })
+        await new Promise<void>((resolve, reject) => {
+            server.once('error', reject)
+            server.listen(0, '127.0.0.1', resolve)
+        })
+        info = sinon.spy()
+        showDocument = sinon.stub().rejects(new Error('BROWSER_LAUNCHED'))
+        OAuthClient.initialize({} as any, { info, warn: () => {} } as any, { window: { showDocument } } as any)
+        const callback = Object.assign(new EventEmitter(), { close: (done: () => void) => done() })
+        sinon.stub(OAuthClient as any, 'read').resolves(undefined)
+        sinon.stub(OAuthClient as any, 'write').resolves()
+        sinon.stub(OAuthClient as any, 'buildCallbackServer').resolves({
+            server: callback,
+            redirectUri: 'http://localhost:12345/oauth/callback',
+        })
+    })
+
+    afterEach(async () => {
+        sinon.restore()
+        await new Promise<void>(resolve => {
+            server.close(() => resolve())
+            server.closeAllConnections()
+        })
+    })
+
+    it('skips the HEAD request to the MCP server URL and continues with well-known discovery', async () => {
+        const port = (server.address() as AddressInfo).port
+
+        await assert.rejects(
+            OAuthClient.getValidAccessToken(new URL(`http://alice:s3cret@127.0.0.1:${port}/mcp`), {
+                interactive: true,
+            }),
+            /BROWSER_LAUNCHED/
+        )
+
+        assert.deepEqual(received, [
+            'GET /.well-known/oauth-protected-resource/mcp no authorization',
+            'GET /.well-known/oauth-protected-resource no authorization',
+            'GET /.well-known/oauth-authorization-server no authorization',
+            'POST /register no authorization',
+        ])
+        sinon.assert.calledWith(
+            info,
+            'OAuth: WWW-Authenticate discovery failed — OAuth: the MCP server URL includes a user name or password, which the client does not send'
+        )
+        sinon.assert.calledOnce(showDocument)
+        const opened = new URL(showDocument.firstCall.args[0].uri)
+        assert.equal(opened.origin + opened.pathname, `http://127.0.0.1:${port}/authorize`)
     })
 })
