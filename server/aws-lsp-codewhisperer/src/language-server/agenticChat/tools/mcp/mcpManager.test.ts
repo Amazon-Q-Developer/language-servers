@@ -6435,6 +6435,17 @@ describe('workspace trust for stdio MCP servers', () => {
         }
     })
 
+    it('releases a held server whose config is gone when the workspace becomes trusted', async () => {
+        const mgr = await buildMgr('restricted')
+        await start(mgr)
+        mgr.mcpServers.delete('svc')
+
+        await mgr.setWorkspaceTrust('trusted')
+
+        expect(connectStub.called).to.be.false
+        expect(mgr.serversAwaitingTrust.has('svc')).to.be.false
+    })
+
     it('starts a held server once when two trust triggers arrive together', async () => {
         const mgr = await buildMgr('restricted')
         await start(mgr)
