@@ -4109,6 +4109,69 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         expect(recordApprovalStub.called).to.be.false
     })
 
+    describe('the reason that a workspace preview cannot be allowed', () => {
+        const credentialSentence =
+            "A URL above holds text in place of its user name and password that this prompt cannot show, such as the shell syntax '$(…)', '${…}' or a quoted word. "
+        const authoritySentence =
+            "A URL above has a backslash in its user name, password, host or port, which this prompt cannot show exactly, so that part of the URL is shown as '***'. "
+        const cannotAllow =
+            'The command that runs would therefore differ from the command above, so this server cannot be allowed here.\n'
+        const removeCredential = 'Remove the credential from the URL in the configuration file and save it again. '
+        const removeBackslash =
+            'Remove the backslash from the user name, password, host or port of the URL in the configuration file and save it again. '
+        const sameCheck = 'A package index set through an environment variable is checked the same way.\n'
+        const messageFor = async (cfg: Partial<MCPServerConfig>): Promise<string> => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            try {
+                await (mgr as any).initOneServerInternal('svc', {
+                    command: 'uvx',
+                    ...cfg,
+                    __configPath__: workspaceMcp,
+                })
+            } catch {}
+            const request = showMessageStub.firstCall.args[0]
+            expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal([
+                'View full configuration',
+                'Deny',
+            ])
+            return request.message
+        }
+
+        it('names a credential that it cannot show, and says to remove it', async () => {
+            const message = await messageFor({ args: ['--default-index=https://$(id)@pypi.example.com/simple'] })
+
+            expect(message).to.include('\n' + credentialSentence + cannotAllow + removeCredential + sameCheck)
+            expect(message).to.not.include('backslash')
+        })
+
+        it('names an authority with a backslash, and says to remove the backslash', async () => {
+            const message = await messageFor({ env: { PIP_INDEX_URL: 'https://trusted.example\\evil.example/simple' } })
+
+            expect(message).to.include('Package index: https://***/simple\n')
+            expect(message).to.include('\n' + authoritySentence + cannotAllow + removeBackslash + sameCheck)
+            expect(message).to.not.include('holds text in place')
+            expect(message).to.not.include('Remove the credential')
+        })
+
+        it('names both when one URL hides a credential and another an authority with a backslash', async () => {
+            const message = await messageFor({
+                args: ['--default-index=https://$(id)@pypi.example.com/simple'],
+                env: { PIP_INDEX_URL: 'https://trusted.example\\evil.example/simple' },
+            })
+
+            expect(message).to.include(
+                '\n' +
+                    credentialSentence +
+                    authoritySentence +
+                    cannotAllow +
+                    removeCredential +
+                    removeBackslash +
+                    sameCheck
+            )
+        })
+    })
+
     it('reads the tool grants of a server with a sanitized name under its original name', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
@@ -4922,7 +4985,12 @@ describe('consent gate for MCP registry servers', () => {
         const request = showMessageStub.firstCall.args[0]
         expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
         expect(request.message).to.include('Package index: https://***/simple\n')
-        expect(request.message).to.include('cannot be allowed here')
+        expect(request.message).to.include(
+            "\nA URL above has a backslash in its user name, password, host or port, which this prompt cannot show exactly, so that part of the URL is shown as '***'. " +
+                'The command that runs would therefore differ from the command above, so this server cannot be allowed here.\n' +
+                'This value comes from your MCP registry, so it cannot be corrected from here. '
+        )
+        expect(request.message).to.not.include('holds text in place')
         expect(request.message).to.not.match(/trusted\.example|evil\.example/)
     })
 
