@@ -1736,13 +1736,6 @@ export class McpManager {
     }
 
     /**
-     * Update server map
-     */
-    public updateServerMap(newMap: Map<string, MCPServerConfig>): void {
-        this.mcpServers = new Map(newMap)
-    }
-
-    /**
      * Return a list of all discovered tools.
      */
     public getAllTools(): McpToolDefinition[] {
