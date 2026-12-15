@@ -193,6 +193,8 @@ export function hasWindowsRootedPath(command: string): boolean {
  *
  * Returns undefined when a double quote is not closed, or when another whitespace character or U+00FF
  * is outside double quotes (cmd.exe may split a word there or not), so the caller can ask for approval.
+ * requiresAcceptance uses these words only for a line that starts with the command name as written:
+ * cmd.exe /c can remove the first and the last quote of a line that starts with a quote.
  *
  * The function is platform-independent so it can be unit-tested on any host; the caller applies it
  * only on Windows.
@@ -571,20 +573,29 @@ export class ExecuteBash {
                 }
             }
 
-            // On Windows, a program that is not a cmd.exe built-in splits its own command line and can read a
-            // quote, a comma, `=`, `~` or a non-ASCII character differently from these checks, so ask unless
-            // the command is plain (see plainWindowsCommandPattern).
-            if (
-                IS_WINDOWS_PLATFORM &&
-                !plainWindowsCommandPattern.test(params.command) &&
-                allCommands.some(cmdArgs => !windowsBuiltinReadOnlyCommands.has(cmdArgs[0]))
-            ) {
-                return { requiresAcceptance: true, commandCategory: highestCommandCategory }
-            }
-
-            // On Windows, also check the words that cmd.exe reads in the raw command (see
-            // windowsCommandWords).
             if (IS_WINDOWS_PLATFORM) {
+                // A prompt from the checks below also gives the out-of-workspace warning when the cwd needs approval
+                const cwdWarning =
+                    cwdNeedingApproval || !params.cwd ? { warning: outOfWorkspaceWarningmessage } : undefined
+                // cmd.exe reads the command name as written. Ask unless the line starts with the name that shlex
+                // read, followed by a space, a tab, a comma, a semicolon, an equals sign or the end: a quote or a
+                // backslash in the name (for example `"type"` or `ty\pe`) can make cmd.exe run a program from the
+                // cwd, and cmd.exe /c can remove the first and the last quote of a line that starts with one.
+                const line = params.command.replace(/^[ \t]+/, '')
+                const name = allCommands[0]?.[0] ?? ''
+                const startsWithName =
+                    !!name && line.startsWith(name) && /^(?:[ \t,;=]|$)/.test(line.slice(name.length))
+                // A program that is not a cmd.exe built-in splits its own command line and can read a quote, a
+                // comma, `=`, `~` or a non-ASCII character differently from these checks, so ask unless the command
+                // is plain (see plainWindowsCommandPattern).
+                const isPlainOrBuiltIn =
+                    plainWindowsCommandPattern.test(params.command) ||
+                    allCommands.every(cmdArgs => windowsBuiltinReadOnlyCommands.has(cmdArgs[0]))
+                if (!startsWithName || !isPlainOrBuiltIn) {
+                    return { requiresAcceptance: true, commandCategory: highestCommandCategory, ...cwdWarning }
+                }
+
+                // Also check the words that cmd.exe reads in the raw command (see windowsCommandWords)
                 const approval = await this.windowsWordsApproval(
                     params.command,
                     args,
@@ -592,7 +603,7 @@ export class ExecuteBash {
                     highestCommandCategory
                 )
                 if (approval) {
-                    return approval
+                    return approval.warning === undefined ? { ...approval, ...cwdWarning } : approval
                 }
             }
 
@@ -763,9 +774,10 @@ export class ExecuteBash {
 
     /**
      * On Windows, the approval that the words of the raw command need, or undefined when every word
-     * passes the path checks. cmd.exe gives a built-in such as `type` or `dir` the words that
-     * {@link windowsCommandWords} returns. Another program splits its own command line, and requiresAcceptance
-     * asks before this check for such a command that is not plain (see plainWindowsCommandPattern). Only a
+     * passes the path checks. For a line that starts with its name as written, cmd.exe gives a built-in
+     * such as `type` or `dir` the words that {@link windowsCommandWords} returns. Another program splits its
+     * own command line, and requiresAcceptance asks before this check for such a command that is not plain
+     * (see plainWindowsCommandPattern), and for a line that does not start with the name. Only a
      * word that is not also a shlex token goes through the path checks, because the loop over the
      * tokens already checked the others. A word with a segment that ends in a period or a space always
      * needs approval (see {@link hasWindowsTrailingDotOrSpace}).

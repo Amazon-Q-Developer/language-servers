@@ -2262,7 +2262,7 @@ describe('links to Windows UNC and device paths (real filesystem, on hosts other
             assert.notStrictEqual(windowsExecuteBash, ExecuteBash, 'test setup must load a second copy')
         })
 
-        const requiresAcceptance = (executeBash: typeof ExecuteBash, command: string, cwd: string) => {
+        const requiresAcceptance = (executeBash: typeof ExecuteBash, command: string, cwd: string | undefined) => {
             const features = new TestFeatures()
             return new executeBash({
                 ...features,
@@ -2347,6 +2347,36 @@ describe('links to Windows UNC and device paths (real filesystem, on hosts other
                 assert.equal(result.warning, undefined)
             })
         }
+
+        for (const command of [
+            '"type" "x .env"',
+            '"type" "x in-link\\notes.txt"',
+            '"dir" "x in-link"',
+            'ty\\pe notes.txt',
+            'ty"pe" notes.txt',
+            'type"" notes.txt',
+        ]) {
+            it(`requires acceptance for ${JSON.stringify(command)}, a line that does not start with the command name as written`, async () => {
+                fs.writeFileSync(path.join(ws, '.env'), 'synthetic fixture only')
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true)
+                assert.equal(result.commandCategory, CommandCategory.ReadOnly)
+            })
+        }
+
+        it('requires acceptance for a line with no command, such as "&&"', async () => {
+            const result = await requiresAcceptance(windowsExecuteBash, '&&', ws)
+            assert.equal(result.requiresAcceptance, true)
+        })
+
+        it('gives the out-of-workspace warning for a command that is not plain when the cwd is outside the workspace or not set', async () => {
+            for (const cwd of [root, undefined]) {
+                const result = await requiresAcceptance(windowsExecuteBash, 'ls "-a"', cwd)
+                assert.equal(result.requiresAcceptance, true, String(cwd))
+                assert.equal(result.warning, outOfWorkspaceWarningmessage, String(cwd))
+                assert.equal(result.approvalPaths, undefined, String(cwd))
+            }
+        })
 
         it('gives the command category and its warning for a UNC cwd or a link to one (the out-of-workspace warning for ReadOnly) and for a cwd with a trailing period (no warning for ReadOnly)', async () => {
             const cases: Array<[string, CommandCategory, string | undefined, string | undefined]> = [
