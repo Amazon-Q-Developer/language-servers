@@ -6115,6 +6115,36 @@ describe('registry sync of a new version of an installed registry server', () =>
         sinon.assert.notCalled(addRegistryServerSpy)
     })
 
+    for (const periodic of [false, true]) {
+        it(`asks once and changes nothing when a workspace registry server with a tool grant is deleted while its ${periodic ? 'sync' : 'reinstall'} prompt is open`, async () => {
+            const mgr = await buildMgr()
+            const workspaceAgent = '/tmp/ws-a/.amazonq/agents/default.json'
+            const running = { ...runningCfg(), __configPath__: workspaceAgent }
+            ;(mgr as any).mcpServers.set('docs-server', running)
+            approvals.clear()
+            approvals.add(`docs-server|${workspaceAgent}|${fingerprintServerConfig(running)}`)
+            const approvedBefore = [...approvals]
+            ;(mgr as any).agentConfig.allowedTools = ['@docs-server/search']
+            ;(mgr as any).isPeriodicSync = periodic
+            showMessageStub.callsFake(async () => {
+                // What removeServer changes in memory: the server and its tools entries
+                ;(mgr as any).mcpServers.delete('docs-server')
+                ;(mgr as any).agentConfig.allowedTools = []
+                return { title: 'Allow for this server' }
+            })
+
+            const updated = await (mgr as any).reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
+
+            expect(updated).to.be.false
+            sinon.assert.calledOnce(showMessageStub)
+            expect(showMessageStub.firstCall.args[0].message).to.include('"search"')
+            sinon.assert.notCalled(removeServerSpy)
+            sinon.assert.notCalled(addRegistryServerSpy)
+            sinon.assert.notCalled(require('./mcpConsentStore').recordApproval)
+            expect([...approvals]).to.deep.equal(approvedBefore)
+        })
+    }
+
     it('asks about the new version again after the kept configuration starts again', async () => {
         const mgr = await buildMgr()
         ;(mgr as any).currentRegistry = {

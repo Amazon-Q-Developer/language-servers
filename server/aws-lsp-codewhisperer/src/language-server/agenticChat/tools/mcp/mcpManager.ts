@@ -1032,8 +1032,9 @@ export class McpManager {
      * prompt queue, and each holds it until it is answered or for at most CONSENT_PROMPT_QUEUE_HOLD_MS. An ask for
      * a configuration whose prompt is open waits for that prompt's answer.
      *
-     * `isCurrent` tells whether the server still has this configuration. A prompt that this ask opens does not ask
-     * again after an Allow when the tool grants changed and `isCurrent` returns false.
+     * `isCurrent` tells whether the server that the caller checked is still loaded unchanged and not turned off. A
+     * prompt that this ask opens does not ask again after an Allow when the tool grants changed and `isCurrent`
+     * returns false.
      */
     private async askForServerConsent(
         serverName: string,
@@ -1077,12 +1078,14 @@ export class McpManager {
      * queue is taken, it returns undefined and records nothing, so the next sync asks again. Its prompt holds the
      * queue for at most REGISTRY_SYNC_CONSENT_TIMEOUT_MS. An unanswered prompt then counts as a denial for this
      * session and stays open; a late Allow replaces that denial with an approval for this session, and records
-     * nothing in the consent store, so the stored approval of the running version stays.
+     * nothing in the consent store, so the stored approval of the running version stays. `isCurrent` is passed to
+     * the prompt, as in askForServerConsent.
      */
     private async askForSyncConsent(
         serverName: string,
         cfg: MCPServerConfig,
-        scope: ConsentScope
+        scope: ConsentScope,
+        isCurrent?: () => boolean
     ): Promise<ConsentAnswer | undefined> {
         const known = await this.knownConsentAnswer(serverName, cfg, scope)
         if (known) {
@@ -1096,7 +1099,7 @@ export class McpManager {
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
             const toolGrants = this.consentToolGrants(serverName, scope)
-            const answer = this.promptForConsent(serverName, cfg, scope)
+            const answer = this.promptForConsent(serverName, cfg, scope, isCurrent)
             const timedOut = new Promise<undefined>(resolve => {
                 timer = setTimeout(() => resolve(undefined), REGISTRY_SYNC_CONSENT_TIMEOUT_MS)
             })
@@ -3892,6 +3895,8 @@ export class McpManager {
             candidate.__additionalHeaders__ = additionalHeaders
         }
         const scope = this.consentScope(candidate)
+        // The server that the prompt asks about is still the one that runs, and it is not turned off
+        const isCurrent = () => this.mcpServers.get(sanitizedName) === running && !this.isServerDisabled(sanitizedName)
         // A periodic sync does not wait behind another prompt, and waits for its own for a bounded time (see
         // askForSyncConsent), so an unanswered prompt does not stall the sync.
         let consent: 'approved' | 'allowed' | 'denied' | 'failed'
@@ -3899,7 +3904,7 @@ export class McpManager {
         if (!scope) {
             consent = 'approved'
         } else if (this.isPeriodicSync) {
-            const answer = await this.askForSyncConsent(sanitizedName, candidate, scope)
+            const answer = await this.askForSyncConsent(sanitizedName, candidate, scope, isCurrent)
             if (!answer) {
                 this.features.logging.info(
                     `MCP Registry: Another consent prompt is open; asking about '${unsanitizedName}' version ${registryServer.version} at the next sync`
@@ -3909,7 +3914,7 @@ export class McpManager {
             consent = answer.outcome
             approvedToolGrants = answer.toolGrants
         } else {
-            const answer = await this.askForServerConsent(sanitizedName, candidate, scope)
+            const answer = await this.askForServerConsent(sanitizedName, candidate, scope, { isCurrent })
             consent = answer.outcome
             approvedToolGrants = answer.toolGrants
         }
@@ -3924,7 +3929,7 @@ export class McpManager {
         }
         // The user can save, remove, turn off or reinstall the server while the prompt is open. Replace only the
         // server that the prompt asked about.
-        if (this.mcpServers.get(sanitizedName) !== running || this.isServerDisabled(sanitizedName)) {
+        if (!isCurrent()) {
             this.features.logging.info(
                 `MCP Registry: Server '${unsanitizedName}' changed while the approval prompt was open; not reinstalling it`
             )
