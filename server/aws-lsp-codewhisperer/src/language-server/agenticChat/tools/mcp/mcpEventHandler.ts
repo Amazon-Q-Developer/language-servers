@@ -35,7 +35,7 @@ import {
     McpServerRuntimeState,
     McpServerStatus,
 } from './mcpTypes'
-import { fingerprintServerConfig, formatServerConfigForReview } from './mcpConsentStore'
+import { fingerprintServerConfig, formatServerConfigForReview, showHiddenCharacters } from './mcpConsentStore'
 import { codeSpan } from '../../textFormatting'
 import { TelemetryService } from '../../../../shared/telemetry/telemetryService'
 import { ProfileStatusMonitor } from './profileStatusMonitor'
@@ -2556,16 +2556,24 @@ export class McpEventHandler {
         }
 
         const isRemote = !!config.url
+        // The fields show their values with hidden characters as escapes, as the status does. Install uses the
+        // previewed configuration, not the field values.
+        const shown = showHiddenCharacters
         const readOnlyRows = <T>(values: T[]) => values.map(value => ({ persistent: true, value }))
-        const args = readOnlyRows((config.args ?? []).map(arg => ({ arg_key: arg })))
+        const args = readOnlyRows((config.args ?? []).map(arg => ({ arg_key: shown(arg) })))
         const envVariables = readOnlyRows(
-            Object.entries(config.env ?? {}).map(([name, value]) => ({ env_var_name: name, env_var_value: value }))
+            Object.entries(config.env ?? {}).map(([name, value]) => ({
+                env_var_name: shown(name),
+                env_var_value: shown(value),
+            }))
         )
-        const headers = readOnlyRows(Object.entries(config.headers ?? {}).map(([key, value]) => ({ key, value })))
+        const headers = readOnlyRows(
+            Object.entries(config.headers ?? {}).map(([key, value]) => ({ key: shown(key), value: shown(value) }))
+        )
 
         const definition = isRemote
             ? [
-                  { type: 'textinput', id: 'url', title: 'URL', value: config.url, disabled: true },
+                  { type: 'textinput', id: 'url', title: 'URL', value: shown(config.url ?? ''), disabled: true },
                   ...(headers.length > 0
                       ? [
                             {
@@ -2583,7 +2591,13 @@ export class McpEventHandler {
                       : []),
               ]
             : [
-                  { type: 'textinput', id: 'command', title: 'Command', value: config.command ?? '', disabled: true },
+                  {
+                      type: 'textinput',
+                      id: 'command',
+                      title: 'Command',
+                      value: shown(config.command ?? ''),
+                      disabled: true,
+                  },
                   ...(args.length > 0
                       ? [
                             {
@@ -2642,8 +2656,14 @@ export class McpEventHandler {
             },
             list: [],
             filterOptions: [
-                { type: 'textinput', id: 'name', title: 'Name', value: serverName, disabled: true },
-                { type: 'textinput', id: 'version', title: 'Version', value: registryServer.version, disabled: true },
+                { type: 'textinput', id: 'name', title: 'Name', value: shown(serverName), disabled: true },
+                {
+                    type: 'textinput',
+                    id: 'version',
+                    title: 'Version',
+                    value: shown(registryServer.version),
+                    disabled: true,
+                },
                 {
                     type: 'textinput',
                     id: 'transport',

@@ -2065,6 +2065,37 @@ describe('McpEventHandler error handling', () => {
             expect(reviewJson(view).env.NPM_CONFIG_REGISTRY).to.equal(longIndex)
         })
 
+        it('shows hidden characters in the fields as escapes, and installs the previewed values', async () => {
+            const server = registryServers.get('docs-server')!
+            server.packages![0].packageArguments!.push({ type: 'positional', value: 'a\u202Eb' })
+            server.packages![0].environmentVariables!.push({ name: 'DOCS\u200BNAME', value: 'x\ny' })
+
+            const view = await preview('docs-server 1.2.3')
+
+            expect(rows(view, 'args').map((row: any) => row.arg_key)).to.include('a\\u202eb')
+            expect(rows(view, 'env_variables')).to.deep.include({
+                env_var_name: 'DOCS\\u200bNAME',
+                env_var_value: 'x\\u000ay',
+            })
+            expect(JSON.stringify(view.filterOptions)).to.not.match(/[\u202E\u200B\n]/)
+
+            await confirm('docs-server')
+            const [, config] = addRegistryServer.firstCall.args
+            expect(config.args).to.include('a\u202Eb')
+            expect(config.env).to.include({ 'DOCS\u200BNAME': 'x\ny' })
+        })
+
+        it('shows hidden characters in the URL and header fields of a remote server as escapes', async () => {
+            const server = registryServers.get('remote-docs')!
+            server.remotes![0].url = 'https://mcp.example.com/do\u202Ecs'
+            server.remotes![0].headers!.push({ name: 'X-\u200BTeam', value: 'a\u2028b' })
+
+            const view = await preview('remote-docs 2.0.0')
+
+            expect(field(view, 'url').value).to.equal('https://mcp.example.com/do\\u202ecs')
+            expect(rows(view, 'headers')).to.deep.include({ key: 'X-\\u200bTeam', value: 'a\\u2028b' })
+        })
+
         it('keeps backticks, markdown and HTML in a value as text in the code span', async () => {
             const values = [
                 'a```b',
