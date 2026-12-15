@@ -411,7 +411,7 @@ describe('McpEventHandler error handling', () => {
                 })
                 const mgr = McpManager.instance
                 const reason =
-                    'The agent config "default.json" was not saved because it is outside the workspace folder'
+                    'The agent config "/fake/workspace/.amazonq/agents/default.json" was not saved because it is outside the workspace folder after symbolic links are followed'
                 sinon.stub(mgr, 'removeServer').rejects(new Error(reason))
                 const addServer = sinon.stub(mgr, 'addServer').resolves()
                 const removeFromFile = sinon.stub(mgr, 'removeServerFromConfigFile').resolves()
@@ -442,7 +442,7 @@ describe('McpEventHandler error handling', () => {
                 })
                 const mgr = McpManager.instance
                 const reason =
-                    'The agent config "default.json" was not saved because it is outside the workspace folder'
+                    'The agent config "/fake/workspace/.amazonq/agents/default.json" was not saved because it is outside the workspace folder after symbolic links are followed'
                 const check = sinon.stub(mcpUtils, 'checkAgentConfigWrite').rejects(new Error(reason))
                 const removeServer = sinon.stub(mgr, 'removeServer').resolves()
                 const addServer = sinon.stub(mgr, 'addServer').resolves()
@@ -506,7 +506,8 @@ describe('McpEventHandler error handling', () => {
                     { srv: McpServerStatus.ENABLED }
                 )
                 const mgr = McpManager.instance
-                const reason = 'The MCP config was not saved because it is outside the workspace folder'
+                const reason =
+                    'The MCP config "/fake/workspace/.amazonq/mcp.json" was not saved because it is outside the workspace folder after symbolic links are followed'
                 const checkMcp = sinon
                     .stub(mcpUtils, 'checkMcpConfigWrite')
                     .rejects(new mcpUtils.ConfigWriteRefusedError(reason))
@@ -554,7 +555,8 @@ describe('McpEventHandler error handling', () => {
                         remotes: [{ type: 'streamable-http', url: 'https://example.com/mcp' }],
                     }),
                 } as any)
-                const reason = 'The agent config was not saved because it is outside the workspace folder'
+                const reason =
+                    'The agent config "/fake/workspace/.amazonq/agents/default.json" was not saved because it is outside the workspace folder after symbolic links are followed'
                 const check = sinon.stub(mcpUtils, 'checkAgentConfigWrite').rejects(new Error(reason))
                 const removeServer = sinon.stub(mgr, 'removeServer').resolves()
                 const addRegistryServer = sinon.stub(mgr, 'addRegistryServer').resolves()
@@ -576,7 +578,7 @@ describe('McpEventHandler error handling', () => {
                 await setupServers(new Map(), {})
                 const mgr = McpManager.instance
                 const reason =
-                    'The agent config "default.json" was not saved because it is outside the workspace folder'
+                    'The agent config "/fake/workspace/.amazonq/agents/default.json" was not saved because it is outside the workspace folder after symbolic links are followed'
                 const check = sinon.stub(mcpUtils, 'checkAgentConfigWrite').rejects(new Error(reason))
                 const addServer = sinon.stub(mgr, 'addServer').resolves()
 
@@ -1087,7 +1089,8 @@ describe('McpEventHandler error handling', () => {
         })
 
         describe('server changes that a config file refuses', () => {
-            const reason = 'The agent config was not saved because it is outside the workspace folder'
+            const reason =
+                'The agent config "/fake/workspace/.amazonq/agents/default.json" was not saved because it is outside the workspace folder after symbolic links are followed'
             let showMessage: sinon.SinonStub
 
             beforeEach(async () => {
@@ -2087,16 +2090,18 @@ describe('McpEventHandler error handling', () => {
         it('shows hidden characters in the fields as escapes, and installs the previewed values', async () => {
             const server = registryServers.get('docs-server')!
             server.packages![0].packageArguments!.push({ type: 'positional', value: 'a\u202Eb' })
+            server.packages![0].packageArguments!.push({ type: 'positional', value: 'c\u2029d' })
             server.packages![0].environmentVariables!.push({ name: 'DOCS\u200BNAME', value: 'x\ny' })
 
             const view = await preview('docs-server 1.2.3')
 
             expect(rows(view, 'args').map((row: any) => row.arg_key)).to.include('a\\u202eb')
+            expect(rows(view, 'args').map((row: any) => row.arg_key)).to.include('c\\u2029d')
             expect(rows(view, 'env_variables')).to.deep.include({
                 env_var_name: 'DOCS\\u200bNAME',
                 env_var_value: 'x\\u000ay',
             })
-            expect(JSON.stringify(view.filterOptions)).to.not.match(/[\u202E\u200B\n]/)
+            expect(JSON.stringify(view.filterOptions)).to.not.match(/[\u202E\u200B\n\u2028\u2029]/)
 
             await confirm('docs-server')
             const [, config] = addRegistryServer.firstCall.args
@@ -2157,7 +2162,8 @@ describe('McpEventHandler error handling', () => {
         })
 
         it('records no approval and tells the user when the agent config may not be written', async () => {
-            const reason = 'The agent config was not saved because it is outside the workspace folder'
+            const reason =
+                'The agent config "/fake/workspace/.amazonq/agents/default.json" was not saved because it is outside the workspace folder after symbolic links are followed'
             sinon.stub(mcpUtils, 'checkAgentConfigWrite').rejects(new mcpUtils.ConfigWriteRefusedError(reason))
             const showMessage = sinon.stub().resolves()
             features.lsp.window = { showMessage }

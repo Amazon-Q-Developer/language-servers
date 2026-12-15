@@ -2649,9 +2649,12 @@ describe('saveServerSpecificAgentConfig', () => {
                 path.join(wsDir, '.amazonq', 'agents'),
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
-        } catch {
+        } catch (e) {
             // A link on Windows may need a privilege the test does not have
-            this.skip()
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
         const errors: string[] = []
         const warnings: string[] = []
@@ -2794,9 +2797,12 @@ describe('saveServerSpecificAgentConfig', () => {
                 path.join(wsDir, '.amazonq', 'agents'),
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
-        } catch {
+        } catch (e) {
             // A link on Windows may need a privilege the test does not have
-            this.skip()
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
         const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
 
@@ -2872,9 +2878,12 @@ describe('saveServerSpecificAgentConfig', () => {
                 path.join(wsDir, '.amazonq', 'agents'),
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
-        } catch {
+        } catch (e) {
             // A link on Windows may need a privilege the test does not have
-            this.skip()
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
         const usedPaths: string[] = []
         for (const name of ['mkdir', 'readFile', 'writeFile']) {
@@ -2914,9 +2923,12 @@ describe('saveServerSpecificAgentConfig', () => {
         const configPath = path.join(folderB, '.amazonq', 'agents', 'default.json')
         try {
             fs.symlinkSync(path.join(folderA, '.vscode', 'settings.json'), configPath, 'file')
-        } catch {
+        } catch (e) {
             // A file link on Windows needs a privilege that the test may not have
-            this.skip()
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
 
         const error = await rejectionOf(
@@ -2995,9 +3007,12 @@ describe('saveServerSpecificAgentConfig', () => {
                     path.join(wsDir, '.amazonq', 'agents'),
                     process.platform === 'win32' ? 'junction' : 'dir'
                 )
-            } catch {
+            } catch (e) {
                 // A link on Windows may need a privilege the test does not have
-                this.skip()
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
             }
             const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
 
