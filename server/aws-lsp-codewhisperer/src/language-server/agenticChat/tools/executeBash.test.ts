@@ -2365,6 +2365,18 @@ describe('links to Windows UNC and device paths (real filesystem, on hosts other
             }
         })
 
+        it('requires acceptance for a dir or type word that starts with "-", and not for ls -la (control)', async () => {
+            fs.mkdirSync(path.join(root, 'outside-dir'))
+            fs.writeFileSync(path.join(root, 'outside-dir', 'data.txt'), 'synthetic fixture only')
+            fs.symlinkSync(path.join(root, 'outside-dir'), path.join(ws, '-link'))
+            for (const command of ['type -link\\data.txt', 'type "-link\\data.txt"', 'dir -link']) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true, command)
+            }
+            const control = await requiresAcceptance(windowsExecuteBash, 'ls -la', ws)
+            assert.equal(control.requiresAcceptance, false, 'ls -la')
+        })
+
         it('does not require acceptance for a line with spaces or a tab before the command name', async () => {
             for (const command of ['  type notes.txt', '\ttype notes.txt']) {
                 const result = await requiresAcceptance(windowsExecuteBash, command, ws)
