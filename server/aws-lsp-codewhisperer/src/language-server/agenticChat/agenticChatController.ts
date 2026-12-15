@@ -4725,8 +4725,8 @@ export class AgenticChatController implements ChatHandlers {
     }
 
     /**
-     * The full lines of the first selection in the document, or undefined when the request has no document or
-     * selection, or when the lines cannot be read
+     * The full lines of the first cursor position or selection in the document, or undefined when the request has no
+     * document or cursor, or when the lines cannot be read
      */
     async #getInlineChatSelectedLines(params: InlineChatParams): Promise<string | undefined> {
         const cursor = params.cursorState?.[0]
