@@ -1657,6 +1657,98 @@ describe('migrateToAgentConfig', () => {
             logger.warn = (message: string) => warnings.push(message)
         })
 
+        describe('log lines of a migration through an agents link inside the workspace folder', () => {
+            let agentPath: string
+            let realAgentPath: string
+            let infos: string[]
+            let errors: string[]
+
+            beforeEach(function () {
+                const shared = path.join(wsDir, 'shared-agents')
+                fs.mkdirSync(shared)
+                fs.mkdirSync(path.join(wsDir, '.amazonq'))
+                try {
+                    linkFolder(shared, path.join(wsDir, '.amazonq', 'agents'))
+                } catch (e) {
+                    // A link on Windows may need a privilege the test does not have
+                    if (process.platform === 'win32') {
+                        this.skip()
+                    }
+                    throw e
+                }
+                agentPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+                realAgentPath = path.join(fs.realpathSync.native(shared), 'default.json')
+                infos = []
+                errors = []
+                logger.info = (message: string) => infos.push(message)
+                logger.error = (message: string) => errors.push(message)
+            })
+
+            it('names the file that the CLI format update writes, and the requested path', async () => {
+                fs.writeFileSync(realAgentPath, legacyAgentConfig)
+
+                await migrateAgentConfigToCLIFormat(workspace, logger, agentPath, {
+                    kind: 'workspace',
+                    folderPath: wsDir,
+                })
+
+                expect(infos).to.include(
+                    `Migrated agent config to CLI format: ${realAgentPath} (requested as ${agentPath})`
+                )
+            })
+
+            it('names the file that the CLI format update failed to read, and the requested path', async () => {
+                fs.writeFileSync(realAgentPath, '{ not json')
+
+                await migrateAgentConfigToCLIFormat(workspace, logger, agentPath, {
+                    kind: 'workspace',
+                    folderPath: wsDir,
+                })
+
+                expect(errors).to.have.length(1)
+                expect(
+                    errors[0].startsWith(
+                        `Failed to migrate agent config ${realAgentPath} (requested as ${agentPath}): `
+                    )
+                ).to.equal(true, errors[0])
+            })
+
+            it('names the file that a failed create writes, and the requested path', async () => {
+                writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+                // The global agent config exists, so only the workspace agent config is created
+                const globalAgentPath = path.join(tmpDir, '.aws', 'amazonq', 'agents', 'default.json')
+                fs.mkdirSync(path.dirname(globalAgentPath), { recursive: true })
+                fs.writeFileSync(globalAgentPath, legacyAgentConfig)
+                workspace.fs.writeFile = () => Promise.reject(new Error('disk full'))
+
+                await migrateToAgentConfig(workspace, logger, mockAgent).catch(() => undefined)
+
+                expect(errors).to.include(
+                    `Failed to save agent config to ${realAgentPath} (requested as ${agentPath}): Error: disk full`
+                )
+            })
+        })
+
+        it('logs a refused write of a created agent config once, as a warning', async () => {
+            writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+            const folders = [{ uri: URI.file(wsDir).toString(), name: 'repo' }]
+            // The folder leaves the workspace after the migration listed it, so the save's own check refuses it
+            let calls = 0
+            workspace.getAllWorkspaceFolders = () => (calls++ === 0 ? folders : [])
+            const errors: string[] = []
+            logger.error = (message: string) => errors.push(message)
+
+            const error = await migrateToAgentConfig(workspace, logger, mockAgent).then(
+                () => undefined,
+                (e: unknown) => e
+            )
+
+            expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+            expect(warnings.filter(warning => warning.includes('was not saved because'))).to.have.length(1)
+            expect(errors).to.deep.equal([])
+            expect(fs.existsSync(path.join(wsDir, '.amazonq', 'agents', 'default.json'))).to.be.false
+        })
+
         it('writes the agent config of a workspace with no links', async () => {
             writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
 
@@ -2724,6 +2816,47 @@ describe('saveServerSpecificAgentConfig', () => {
         sinon.assert.calledWith(
             info,
             `Saved server-specific agent config for testServer to ${path.join(fs.realpathSync.native(shared), 'default.json')} (requested as ${configPath})`
+        )
+    })
+
+    it('logs a failed save through an agents link with the file and the requested path', async function () {
+        const error = sinon.spy(logger, 'error')
+        const wsDir = path.join(tmpDir, 'repo')
+        const shared = path.join(wsDir, 'shared-agents')
+        fs.mkdirSync(path.join(wsDir, '.amazonq'), { recursive: true })
+        fs.mkdirSync(shared, { recursive: true })
+        fs.writeFileSync(path.join(shared, 'default.json'), '{ not json')
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        try {
+            fs.symlinkSync(
+                shared,
+                path.join(wsDir, '.amazonq', 'agents'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
+        } catch (e) {
+            // A link on Windows may need a privilege the test does not have
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+        const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+
+        await saveServerSpecificAgentConfig(
+            workspace,
+            logger,
+            'testServer',
+            { command: 'c' },
+            ['@testServer'],
+            [],
+            configPath
+        ).catch(() => undefined)
+
+        sinon.assert.calledOnce(error)
+        expect(error.firstCall.args[0]).to.satisfy((line: string) =>
+            line.startsWith(
+                `Failed to save server-specific agent config to ${path.join(fs.realpathSync.native(shared), 'default.json')} (requested as ${configPath}): `
+            )
         )
     })
 

@@ -1012,7 +1012,8 @@ export class McpManager {
 
     /**
      * The tool grants that the consent of a server covers: the tools that a workspace config lets its server run
-     * without asking. A registry server comes from a global config, which is the user's own, so it has none.
+     * without asking. A server in a workspace agent config, a registry server too, is workspace-scoped and has them;
+     * a server of a global config, which is the user's own, has none.
      */
     private consentToolGrants(serverName: string, scope: { isWorkspaceScoped: boolean }): string[] {
         return scope.isWorkspaceScoped ? this.getToolGrants(serverName) : []
@@ -1380,7 +1381,7 @@ export class McpManager {
                         `Variables such as NODE_OPTIONS can cause additional code to run. `
                       : `Starting this server connects Amazon Q to the above URL, with the headers listed above. `) +
                   `Only allow if you expect this server and this configuration from your MCP registry.\n\n` +
-                  `If you allow, you won't be asked again for this configuration until you save the server in the MCP view.`
+                  `If you allow, you are asked again when this configuration changes, for example when you save the server in the MCP view.`
                 : `Amazon Q — Untrusted MCP Server\n\n` +
                   `A workspace configuration file wants to start an MCP server.\n` +
                   `Server: ${showHiddenCharacters(serverName)}\n` +
@@ -2110,8 +2111,8 @@ export class McpManager {
         this.serverNameMapping.set(sanitizedName, serverName)
 
         // The callers start this configuration on a user action or answer: Install in the preview, Save in the edit
-        // view, or a registry sync reinstall that has an approval. A denial earlier in the session does not keep the
-        // server off without a question.
+        // view, the add-back of a registry server whose edit Save failed, or a registry sync reinstall that has an
+        // approval. A denial earlier in the session does not keep the server off without a question.
         this.forgetSessionDenials(sanitizedName, configPath)
         await this.initOneServer(sanitizedName, newCfg, AuthIntent.Interactive, { fromUserAction: true })
     }
@@ -2395,19 +2396,26 @@ export class McpManager {
      * the entry if it had none. Best effort: a failure is logged.
      */
     private async restoreMcpConfigEntry(configPath: string, serverName: string, entry: unknown): Promise<void> {
+        const resolved: { target?: string } = {}
         try {
-            await this.mutateConfigFile(configPath, (json: any) => {
-                if (!json.mcpServers || typeof json.mcpServers !== 'object') {
-                    json.mcpServers = {}
-                }
-                if (entry === undefined) {
-                    delete json.mcpServers[serverName]
-                } else {
-                    json.mcpServers[serverName] = entry
-                }
-            })
+            await this.mutateConfigFile(
+                configPath,
+                (json: any) => {
+                    if (!json.mcpServers || typeof json.mcpServers !== 'object') {
+                        json.mcpServers = {}
+                    }
+                    if (entry === undefined) {
+                        delete json.mcpServers[serverName]
+                    } else {
+                        json.mcpServers[serverName] = entry
+                    }
+                },
+                resolved
+            )
         } catch (e: any) {
-            this.features.logging.warn(`MCP: could not undo the change of '${serverName}' in ${configPath}: ${e}`)
+            this.features.logging.warn(
+                `MCP: could not undo the change of '${serverName}' in ${configFileForLog(configPath, resolved.target)}: ${e}`
+            )
         }
     }
 
@@ -2749,8 +2757,9 @@ export class McpManager {
      */
     public async updateServerPermission(serverName: string, perm: MCPServerPermission): Promise<void> {
         // Check the config files that the change writes before this changes anything, so that a refused or
-        // unreadable one leaves the tool permissions and the server state as they are: the mcp.json of a legacy
-        // server, and the agent config that the permissions are saved to
+        // unreadable one leaves the tool permissions and the server state as they are: the write check of the
+        // mcp.json of a legacy server, and the write check and read of the agent config that the permissions are
+        // saved to
         const checkedConfig = this.mcpServers.get(serverName)
         if (checkedConfig) {
             const isLegacy = checkedConfig.__configPath__?.endsWith('mcp.json')
@@ -3205,10 +3214,14 @@ export class McpManager {
     /**
      * Read, mutate, and write the MCP JSON config at the given path. Throws ConfigWriteRefusedError, before it reads
      * or writes anything, if checkMcpConfigWrite refuses the file, and otherwise reads and writes the path that
-     * checkMcpConfigWrite returns.
+     * checkMcpConfigWrite returns. `resolved.target` is set to that path when the check returns.
      * @private
      */
-    private async mutateConfigFile(configPath: string, mutator: (json: any) => void): Promise<void> {
+    private async mutateConfigFile(
+        configPath: string,
+        mutator: (json: any) => void,
+        resolved: { target?: string } = {}
+    ): Promise<void> {
         // The file that is checked. Only a file URI is parsed as a URI: a plain path parsed as one names another file
         // if it has a '#', '?', or '%' in it, for example in a folder named C#.
         const filePath = path.normalize(normalizePathFromUri(configPath, this.features.logging))
@@ -3218,6 +3231,7 @@ export class McpManager {
                 // The one file that is read and written: the checked file at its resolved path
                 const checked = await checkMcpConfigWrite(this.features.workspace, this.features.logging, filePath)
                 target = checked
+                resolved.target = checked
                 let json: any = { mcpServers: {} }
                 try {
                     const raw = await this.features.workspace.fs.readFile(checked)

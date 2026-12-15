@@ -1484,7 +1484,10 @@ async function migrateConfigToAgent(
         await saveAgentConfig(workspace, logging, agentConfig, target)
         logging.info(`Successfully created agent config at ${configFileForLog(agentPath, target)}`)
     } catch (err) {
-        logging.error(`Failed to save agent config to ${configFileForLog(agentPath, target)}: ${err}`)
+        // checkConfigWrite logs a refusal as a warning
+        if (!(err instanceof ConfigWriteRefusedError)) {
+            logging.error(`Failed to save agent config to ${configFileForLog(agentPath, target)}: ${err}`)
+        }
         throw err
     }
 }
@@ -1626,6 +1629,7 @@ export async function migrateAgentConfigsToCLIFormat(workspace: Workspace, loggi
 }
 
 /**
+ * Migrate existing agent config to CLI format
  * @param location The global agent config, or the workspace folder that the agent config at `configPath` must be
  * inside
  */
@@ -1635,10 +1639,11 @@ export async function migrateAgentConfigToCLIFormat(
     configPath: string,
     location: AgentConfigLocation
 ): Promise<void> {
+    let target: string | undefined
     try {
         const exists = await workspace.fs.exists(configPath)
         if (!exists) return
-        const target = await agentConfigMigrationTarget(workspace, logging, configPath, location, 'update')
+        target = await agentConfigMigrationTarget(workspace, logging, configPath, location, 'update')
         if (target === undefined) return
 
         const raw = await workspace.fs.readFile(target)
@@ -1704,10 +1709,10 @@ export async function migrateAgentConfigToCLIFormat(
 
         if (updated) {
             await workspace.fs.writeFile(target, JSON.stringify(config, null, 2))
-            logging.info(`Migrated agent config to CLI format: ${configPath}`)
+            logging.info(`Migrated agent config to CLI format: ${configFileForLog(configPath, target)}`)
         }
     } catch (err: any) {
-        logging.error(`Failed to migrate agent config ${configPath}: ${err.message}`)
+        logging.error(`Failed to migrate agent config ${configFileForLog(configPath, target)}: ${err.message}`)
     }
 }
 

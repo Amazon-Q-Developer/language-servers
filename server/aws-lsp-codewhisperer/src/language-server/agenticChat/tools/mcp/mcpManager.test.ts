@@ -1128,6 +1128,21 @@ describe('mutateConfigFile()', () => {
         )
     })
 
+    it('logs a failed undo of an mcp.json entry with the file and the requested path', async () => {
+        const requested = path.join('ws', '.amazonq', 'mcp.json')
+        const resolved = path.join('real', 'mcp.json')
+        checkMcpConfigWriteStub.resolves(resolved)
+        writeFileStub.rejects(new Error('disk full'))
+        const warn: sinon.SinonSpy = sinon.spy(fakeLogging, 'warn')
+
+        await (mgr as any).restoreMcpConfigEntry(requested, 'x', { command: 'c' })
+
+        sinon.assert.calledWith(
+            warn,
+            `MCP: could not undo the change of 'x' in ${resolved} (requested as ${requested}): Error: disk full`
+        )
+    })
+
     it('reads and writes nothing when the MCP config may not be written', async () => {
         const refusal = new mcpUtils.ConfigWriteRefusedError('The MCP config was not saved because it is outside')
         checkMcpConfigWriteStub.rejects(refusal)
@@ -5287,7 +5302,7 @@ describe('consent gate for MCP registry servers', () => {
 
         const message = showMessageStub.firstCall.args[0].message as string
         expect(message).to.match(
-            /If you allow, you won't be asked again for this configuration until you save the server in the MCP view\.$/
+            /If you allow, you are asked again when this configuration changes, for example when you save the server in the MCP view\.$/
         )
     })
 
