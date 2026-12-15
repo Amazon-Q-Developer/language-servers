@@ -115,9 +115,9 @@ function formatConsentPreview(value: string, truncate: boolean = true): string {
 
 /**
  * The package index variables whose values the prompt shows, matched case-insensitively, with each user name and
- * password that {@link PACKAGE_INDEX_URL_CREDENTIALS} finds replaced by a marker. Every other variable shows its
- * name only, because a value can hold a token. That includes variables that also change where a package is fetched
- * from, such as UV_INDEX, UV_FIND_LINKS and PIP_FIND_LINKS.
+ * password that {@link PACKAGE_INDEX_URL_CREDENTIALS} finds after a '//' replaced by a marker. Every other variable
+ * shows its name only, because a value can hold a token. That includes variables that also change where a package is
+ * fetched from, such as UV_INDEX, UV_FIND_LINKS and PIP_FIND_LINKS.
  */
 const PACKAGE_INDEX_ENV_VARS = new Set(
     [
@@ -164,11 +164,11 @@ type ConsentPromptAnswer = { outcome: 'allowed' | 'denied' | 'failed'; toolGrant
 const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]{0,63}:\/\/)([^\s/\\?#]*)@/gi
 
 /**
- * The user name and password of a URL in a package index text: the text from a scheme and '://' to the next '@'
- * with no '/', '?', '#' or whitespace in between. Unlike {@link URL_CREDENTIALS}, the scheme may follow a letter or
- * digit, and the text may hold a backslash. The groups are those of URL_CREDENTIALS.
+ * The user name and password of a URL in a package index text, in group 2: the text after a '//' up to the last '@'
+ * before the next '/', '?', '#' or whitespace. Group 1 holds the '//'. Unlike {@link URL_CREDENTIALS}, the '//' needs
+ * no scheme before it, and the text may hold a backslash.
  */
-const PACKAGE_INDEX_URL_CREDENTIALS = /([a-z][a-z\d+.-]{0,63}:\/\/)([^\s/?#]*)@/gi
+const PACKAGE_INDEX_URL_CREDENTIALS = /(\/\/)([^\s/?#]*)@/g
 
 /**
  * The characters that make hidden text indistinguishable from shell syntax. A user name or password holding
@@ -253,7 +253,7 @@ function isPathReadDifferently(writtenPath: string): boolean {
  */
 function hideUrlCredentials(text: string, pattern: RegExp, isWindowsCommandLine: boolean): ConsentPreview {
     let hidesCredential = false
-    const hidden = text.replace(pattern, (match, scheme: string, credentials: string) => {
+    const hidden = text.replace(pattern, (match, prefix: string, credentials: string) => {
         // 'scheme://@host' carries no credential, so it hides nothing and stays as it is
         if (credentials.length === 0) {
             return match
@@ -261,7 +261,7 @@ function hideUrlCredentials(text: string, pattern: RegExp, isWindowsCommandLine:
         if (!isPlainCredential(credentials, isWindowsCommandLine)) {
             hidesCredential = true
         }
-        return `${scheme}${CREDENTIALS_MARKER}@`
+        return `${prefix}${CREDENTIALS_MARKER}@`
     })
     return { text: hidden, hidesCredential, hidesAuthority: false }
 }
@@ -1330,9 +1330,8 @@ export class McpManager {
         const headerLine =
             headerNames.length > 0 ? `Headers: ${formatConsentPreview(headerNames.join(', '), truncate)}\n` : ''
         // The exception is a package index, whose value is shown with each user name and password that
-        // PACKAGE_INDEX_URL_CREDENTIALS finds replaced by a marker, also those of a second URL inside one part. A
-        // variable that the tools read as a list (PACKAGE_INDEX_LIST_SEPARATORS) is split into its URLs; any other
-        // is one URL.
+        // PACKAGE_INDEX_URL_CREDENTIALS finds after a '//' replaced by a marker, in any URL of a part. A variable that
+        // the tools read as a list (PACKAGE_INDEX_LIST_SEPARATORS) is split into its URLs; any other is one URL.
         const packageIndexes = Object.entries(env).filter(
             ([name, value]) => PACKAGE_INDEX_ENV_VARS.has(name.toLowerCase()) && !!value
         )
