@@ -167,9 +167,16 @@ const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]{0,63}:\/\/)([^\s/\\?#]*)@/gi
  * one of these could be a command substitution, a variable expansion, a quoted word or a second command, so
  * replacing it with a marker would show a command that differs from the command that runs. Anything else is
  * reported as a plain credential and hidden: a password may legitimately contain '!', '+', '=' or '@', and
- * refusing those would leave an ordinary configuration with no way to be approved.
+ * refusing those would leave an ordinary configuration with no way to be approved. On Windows, a credential of the
+ * command line that holds a {@link CMD_EXPANSION_CHARACTER} is not plain either.
  */
 const SHELL_SIGNIFICANT_CREDENTIAL = /[$`(){};|&<>'"\\\s]/
+
+/**
+ * cmd.exe expands '%name%', and '!name!' with delayed expansion, anywhere on a command line before the program
+ * reads it, so a '%' or '!' in hidden text of a Windows command line can take part in an expansion
+ */
+const CMD_EXPANSION_CHARACTER = /[%!]/
 
 /** A URL as written: the scheme with '://' in group 1, the authority (up to the first '/', '?' or '#') in group 2 */
 const URL_AUTHORITY = /^([a-z][a-z\d+.-]*:\/\/)([^/?#]*)(.*)$/is
@@ -180,10 +187,14 @@ const CREDENTIALS_MARKER = '***'
 /**
  * Whether the prompt can offer to allow a command whose URL has this hidden user name and password. The prompt
  * does not show a hidden credential, so one that holds a shell-significant character, as written or
- * percent-decoded, gets no Allow action.
+ * percent-decoded, gets no Allow action, and so does one that holds a '%' or '!' as written when
+ * isWindowsCommandLine is true.
  */
-function isPlainCredential(credentials: string): boolean {
-    if (SHELL_SIGNIFICANT_CREDENTIAL.test(credentials)) {
+function isPlainCredential(credentials: string, isWindowsCommandLine: boolean): boolean {
+    if (
+        SHELL_SIGNIFICANT_CREDENTIAL.test(credentials) ||
+        (isWindowsCommandLine && CMD_EXPANSION_CHARACTER.test(credentials))
+    ) {
         return false
     }
     try {
@@ -213,15 +224,18 @@ function isAmbiguous(preview: ConsentPreview): boolean {
     return preview.hidesCredential || preview.hidesAuthority || !!preview.isNotOneUrl
 }
 
-/** Every URL in a text with its user name and password replaced by {@link CREDENTIALS_MARKER} */
-function hideUrlCredentials(text: string): ConsentPreview {
+/**
+ * Every URL in a text with its user name and password replaced by {@link CREDENTIALS_MARKER}. isWindowsCommandLine
+ * is passed to isPlainCredential.
+ */
+function hideUrlCredentials(text: string, isWindowsCommandLine: boolean): ConsentPreview {
     let hidesCredential = false
     const hidden = text.replace(URL_CREDENTIALS, (match, scheme: string, credentials: string) => {
         // 'scheme://@host' carries no credential, so it hides nothing and stays as it is
         if (credentials.length === 0) {
             return match
         }
-        if (!isPlainCredential(credentials)) {
+        if (!isPlainCredential(credentials, isWindowsCommandLine)) {
             hidesCredential = true
         }
         return `${scheme}${CREDENTIALS_MARKER}@`
@@ -264,7 +278,7 @@ function urlWithoutCredentials(text: string): ConsentPreview {
     if (credentials.length === 0) {
         return { text: url.toString(), hidesCredential: false, hidesAuthority: false }
     }
-    const hidesCredential = !isPlainCredential(credentials)
+    const hidesCredential = !isPlainCredential(credentials, false)
     url.password = ''
     url.username = CREDENTIALS_MARKER
     return { text: url.toString(), hidesCredential, hidesAuthority: false }
@@ -1259,7 +1273,11 @@ export class McpManager {
         let toolGrants = initialToolGrants
         // A URL in the command, such as the package index of a PyPI server, is shown with its user name and
         // password replaced by a marker
-        const commandPreview = hideUrlCredentials([cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' '))
+        const isWindows = process.platform === 'win32'
+        const commandPreview = hideUrlCredentials(
+            [cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' '),
+            isWindows
+        )
         // A value is cut only when the file that View full configuration opens holds it. That file does not hold
         // the command or the environment of a registry server, which come from the registry.
         const truncate = isWorkspaceScoped && cfg.__registryServer__ !== true
@@ -1322,7 +1340,7 @@ export class McpManager {
             ? `\n` +
               (hidesCredential
                   ? `A URL above holds text in place of its user name and password that this prompt cannot show, ` +
-                    `such as the shell syntax '$(…)', '\${…}' or a quoted word. `
+                    `such as the shell syntax '$(…)', '\${…}'${isWindows ? `, '%…%', '!…!'` : ''} or a quoted word. `
                   : '') +
               (hidesAuthority
                   ? `A URL above has a backslash in its user name, password, host or port, which this prompt ` +
