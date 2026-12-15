@@ -222,18 +222,18 @@ describe('FsWrite Tool', function () {
                 readFile: sinon.SinonStub,
                 writeFile: sinon.SinonSpy = sinon.spy(features.workspace.fs.writeFile)
             ) {
+                const filePath = path.join(tempFolder.path, 'gone.txt')
+                let error: NodeJS.ErrnoException | undefined
                 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
                 Object.defineProperty(process, 'platform', { value: 'win32' })
-                const filePath = path.join(tempFolder.path, 'gone.txt')
-                const fsWrite = new FsWrite({
-                    ...features,
-                    workspace: {
-                        ...features.workspace,
-                        fs: { ...features.workspace.fs, exists: sinon.stub().resolves(true), readFile, writeFile },
-                    },
-                } as unknown as TestFeatures)
-                let error: NodeJS.ErrnoException | undefined
                 try {
+                    const fsWrite = new FsWrite({
+                        ...features,
+                        workspace: {
+                            ...features.workspace,
+                            fs: { ...features.workspace.fs, exists: sinon.stub().resolves(true), readFile, writeFile },
+                        },
+                    } as unknown as TestFeatures)
                     await fsWrite.invoke(
                         { command: 'create', fileText: modelView, path: filePath },
                         { path: filePath, state: 'unverified' }
