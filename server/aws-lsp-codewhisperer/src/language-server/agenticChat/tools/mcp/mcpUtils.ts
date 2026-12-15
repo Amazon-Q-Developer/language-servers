@@ -1308,20 +1308,22 @@ async function agentConfigMigrationTarget(
 }
 
 /**
- * `lead`, followed by the line and column of a JSON parse error of `text` when the parser's message gives a position,
- * or by "the file ends early" for an unexpected end. A parser message can quote text around the error, which can be
- * part of a token, so the result holds no text of the parser message or of `text`.
+ * `lead`, followed by the line and column of a JSON parse error of `text` when the parser's message ends with
+ * "in JSON at position N" or "after JSON at position N", or by "the file ends early" for an unexpected end. The line
+ * and column are the parser's own "(line L column C)" when the message ends with it; otherwise they are computed from
+ * N, with "\r\n", "\r" and "\n" as line breaks. A parser message can quote text around the error, which can be part of
+ * a token, so the result holds no text of the parser message or of `text`.
  */
 export function jsonParseErrorMessage(lead: string, error: unknown, text: string): string {
     const message = error instanceof Error ? error.message : ''
     // Matched at the end of the message: a message that quotes the file ends with "is not valid JSON" instead
-    const position = /in JSON at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(message)
+    const position = /(?:in|after) JSON at position (\d+)(?: \(line (\d+) column (\d+)\))?$/.exec(message)
     if (position) {
-        const offset = Math.min(Number(position[1]), text.length)
-        const before = text.slice(0, offset)
-        const line = before.split('\n').length
-        const column = offset - (before.lastIndexOf('\n') + 1) + 1
-        return `${lead}: line ${line}, column ${column}`
+        if (position[2] !== undefined && position[3] !== undefined) {
+            return `${lead}: line ${position[2]}, column ${position[3]}`
+        }
+        const lines = text.slice(0, Math.min(Number(position[1]), text.length)).split(/\r\n|\r|\n/)
+        return `${lead}: line ${lines.length}, column ${lines[lines.length - 1].length + 1}`
     }
     if (message === 'Unexpected end of JSON input') {
         return `${lead}: the file ends early`
