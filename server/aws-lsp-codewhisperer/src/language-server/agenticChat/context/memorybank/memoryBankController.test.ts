@@ -533,7 +533,7 @@ describe('MemoryBankController', () => {
                 fs.symlinkSync(path.join(workspacePath, 'loop'), path.join(workspacePath, '.amazonq'), 'dir')
                 fs.symlinkSync(path.join(workspacePath, '.amazonq'), path.join(workspacePath, 'loop'), 'dir')
             } catch (e) {
-                // A directory link on Windows needs a privilege that the test may not have
+                // A directory link on Windows can need a privilege that the test may not have
                 if (process.platform === 'win32') {
                     this.skip()
                 }

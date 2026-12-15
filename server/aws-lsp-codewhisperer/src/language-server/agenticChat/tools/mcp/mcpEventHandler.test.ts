@@ -468,7 +468,7 @@ describe('McpEventHandler error handling', () => {
                 expect(result.header.status).to.deep.equal({ title: reason, icon: 'cancel-circle', status: 'error' })
             })
 
-            it('checks the agent config next to the mcp.json when a legacy server is edited', async () => {
+            it('checks the global agent config when a legacy server is saved with the global scope', async () => {
                 await setupServers(
                     new Map([['srv', { command: 'npx', disabled: false, __configPath__: 'ws/.amazonq/mcp.json' }]]),
                     { srv: McpServerStatus.ENABLED }

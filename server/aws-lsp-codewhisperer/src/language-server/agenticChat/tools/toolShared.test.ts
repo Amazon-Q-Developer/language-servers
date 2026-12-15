@@ -1256,7 +1256,7 @@ describe('toolShared', () => {
                 await fs.promises.symlink(path.join(folder, 'b'), path.join(folder, 'a'), 'file')
                 await fs.promises.symlink(path.join(folder, 'a'), path.join(folder, 'b'), 'file')
             } catch (e) {
-                // A file link on Windows needs a privilege that the test may not have
+                // A file link on Windows can need a privilege that the test may not have
                 if (process.platform === 'win32') {
                     this.skip()
                 }

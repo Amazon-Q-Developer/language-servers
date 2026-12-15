@@ -103,9 +103,9 @@ const BUILT_IN_SERVER_NAME = 'builtIn'
 /** The server name that the MCP permissions UI uses for the built-in tools */
 const BUILT_IN_TOOLS_UI_SERVER_NAME = 'Built-in'
 
-// A value is cut only when the file that the prompt's "View full configuration" action opens holds it: every value of
-// the workspace prompt of a server that is not a registry server, and the tools line of every workspace prompt. The
-// other values of a registry server's prompt are shown in full (truncate false).
+// A value is cut only when the file that the prompt's "View full configuration" action opens holds it: the tools line
+// of a workspace prompt, and the command, environment variable, header and package index lines of a workspace prompt
+// of a server that is not a registry server. Every other line is shown in full.
 function formatConsentPreview(value: string, truncate: boolean = true): string {
     const truncated = truncate && value.length > MCP_CONSENT_PREVIEW_MAX_LENGTH
     // A line break or a bidirectional override in a value must not change how the rest of the prompt reads
@@ -1130,11 +1130,11 @@ export class McpManager {
 
     /**
      * The consent check of a periodic registry sync. It does not wait behind another prompt: when the consent prompt
-     * queue is taken, it returns undefined and records nothing, so the next sync asks again. Its prompt holds the
-     * queue for at most REGISTRY_SYNC_CONSENT_TIMEOUT_MS. An unanswered prompt then counts as a denial for this
-     * session and stays open; a late Allow replaces that denial with an approval for this session, and records
-     * nothing in the consent store, so the stored approval of the running version stays. `isCurrent` is passed to
-     * the prompt, as in askForServerConsent.
+     * queue is taken, or when the prompt of this configuration is open, it returns undefined and records nothing, so
+     * the next sync asks again. Its prompt holds the queue for at most REGISTRY_SYNC_CONSENT_TIMEOUT_MS. An
+     * unanswered prompt then counts as a denial for this session and stays open; a late Allow replaces that denial
+     * with an approval for this session, and records nothing in the consent store, so the stored approval of the
+     * running version stays. `isCurrent` is passed to the prompt, as in askForServerConsent.
      */
     private async askForSyncConsent(
         serverName: string,
@@ -1593,11 +1593,12 @@ export class McpManager {
                 interactive: options.fromUserAction === true,
                 isCurrent,
             })
-            // The user can delete, save or turn off the server while its prompt is open. Then this start sets no
-            // server state, records nothing and starts nothing; the prompt keeps its session answer.
+            // The user can delete, save or turn off the server during the consent check, with or without a prompt
+            // open. Then this start sets no server state, records nothing and starts nothing; any session answer
+            // that a prompt recorded stays.
             if (!isCurrent()) {
                 this.features.logging.info(
-                    `MCP: server '${serverName}' changed or was turned off while its consent prompt was open; not starting it`
+                    `MCP: server '${serverName}' changed or was turned off during its consent check; not starting it`
                 )
                 return
             }
@@ -2244,9 +2245,9 @@ export class McpManager {
     /**
      * Add a new server: persist config, register in memory, and initialize.
      * @throws an error when the server is not added: ConfigWriteRefusedError if a config file that the add writes
-     * may not be written, the read or parse error of an agent config that cannot be read, a failed write, a name of
-     * an enabled server, or registry mode. A failed write undoes the earlier write (best effort) and the agent config
-     * in memory. An error in starting the added server is reported as the server state.
+     * may not be written, the read or parse error of an agent config or an mcp.json that the add changes, a failed
+     * write, a name of an enabled server, or registry mode. A failed write undoes the earlier write (best effort) and
+     * the agent config in memory. An error in starting the added server is reported as the server state.
      * @param options.keepToolEntries save the server's tools and allowedTools entries that are in memory as they are,
      * with no whole-server tools entry added when they hold no tools entry
      */
