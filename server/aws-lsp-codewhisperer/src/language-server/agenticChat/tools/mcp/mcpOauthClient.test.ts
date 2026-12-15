@@ -1597,12 +1597,16 @@ describe('OAuthClient getValidAccessToken()', () => {
             const refresh = sinon
                 .stub(OAuthClient as any, 'refreshGrant')
                 .resolves({ access_token: 'refreshed_access', expires_in: 3600, obtained_at: now })
-            const discover = sinon.stub(OAuthClient as any, 'discoverAS')
+            // Discovery and a sign-in in the browser are stubbed to succeed, so that notCalled(discover) can fail by itself
+            const discover = sinon.stub(OAuthClient as any, 'discoverAS').resolves(samePin)
+            sinon.stub(OAuthClient as any, 'json').resolves({ client_id: 'new_id', client_secret: 'new_secret' })
+            sinon.stub(OAuthClient as any, 'pkceGrant').resolves(browserToken)
             sinon.stub(OAuthClient as any, 'write').resolves()
 
-            expect(await signIn()).to.equal('refreshed_access')
-            sinon.assert.notCalled(rm)
+            const token = await signIn()
             sinon.assert.notCalled(discover)
+            expect(token).to.equal('refreshed_access')
+            sinon.assert.notCalled(rm)
             expect(refresh.firstCall.args[1]).to.deep.equal(savedReg)
         })
 
@@ -1854,7 +1858,8 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             // An IP address in the MCP server URL gives its own scope
             ['https://10.9.9.9/mcp', 'https://10.0.0.5/token', true],
             ['https://169.254.1.1/mcp', 'https://10.0.0.5/token', false],
-            // For a host name, the address that the checked connection reached decides, not the DNS answer
+            // For a host name, the checked connection decides, not the DNS answer: the address that it reached
+            // (mcp.split), or public when the check fails (mcp.changed) or reaches a blocked address (mcp.metadata)
             ['https://mcp.changed.example.com/mcp', 'http://127.0.0.1:8080/token', false],
             ['https://mcp.split.example.com/mcp', 'https://10.0.0.5/token', true],
             ['https://mcp.split.example.com/mcp', 'http://127.0.0.1:8080/token', false],
@@ -1976,7 +1981,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             expect(cancel.callCount).to.equal(6)
         })
 
-        for (const status of [300, 304]) {
+        for (const status of [300, 304, 305, 306]) {
             it(`returns a ${status} response with a location header without following it`, async () => {
                 const response = { ...redirectTo('https://auth.example.com/next'), status }
                 const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat').resolves(response)
@@ -2067,8 +2072,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             json: async () => ({ client_id: 'new_id' }),
         })
         sinon.stub(fakeWorkspace.fs, 'exists').resolves(false)
-        sinon.stub(fakeWorkspace.fs, 'writeFile').resolves()
-        sinon.stub(fakeWorkspace.fs, 'mkdir').resolves()
+        const writeFile = sinon.stub(fakeWorkspace.fs, 'writeFile').resolves()
 
         await (OAuthClient as any).obtainClient(
             {
@@ -2084,6 +2088,8 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
 
         sinon.assert.calledOnce(fetchStub)
         expect(fetchStub.firstCall.args[1]).to.include({ method: 'POST', redirect: 'error' })
+        // The caller saves the registration after the sign-in with it succeeds
+        sinon.assert.notCalled(writeFile)
     })
 
     it('discovery skips an authorization server on a private address for a public MCP server', async () => {
