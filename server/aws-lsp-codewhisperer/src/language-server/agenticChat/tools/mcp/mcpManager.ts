@@ -2469,8 +2469,9 @@ export class McpManager {
     }
 
     /**
-     * Checks that a change may write the agent config at `agentPath`, and reads that file as its save will, so that
-     * a refused file or one that cannot be read or parsed fails the change before anything changes
+     * Checks that a change may write the agent config at `agentPath`, and reads the file at that path with the read
+     * that its save uses, so that a refused file or one that cannot be read or parsed fails the change before anything
+     * changes
      */
     private async checkAgentConfigSave(agentPath: string): Promise<void> {
         await checkAgentConfigWrite(this.features.workspace, this.features.logging, agentPath)
@@ -2843,10 +2844,10 @@ export class McpManager {
      * server state.
      */
     public async updateServerPermission(serverName: string, perm: MCPServerPermission): Promise<void> {
-        // Check the config files that the change writes before this changes anything, so that a refused or
-        // unreadable one leaves the tool permissions and the server state as they are: the write check of the
-        // mcp.json of a legacy server, and the write check and read of the agent config that the permissions are
-        // saved to
+        // Check the config files that the change writes before this changes anything, so that a refused file, or an
+        // agent config that cannot be read or parsed, leaves the tool permissions and the server state as they are:
+        // the write check of the mcp.json of a legacy server, and the write check and read of the agent config that
+        // the permissions are saved to
         const checkedConfig = this.mcpServers.get(serverName)
         if (checkedConfig) {
             const isLegacy = checkedConfig.__configPath__?.endsWith('mcp.json')
