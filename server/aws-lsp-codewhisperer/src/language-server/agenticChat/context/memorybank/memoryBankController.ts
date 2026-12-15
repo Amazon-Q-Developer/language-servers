@@ -181,8 +181,8 @@ export class MemoryBankController {
 
             // Remove and create files only where the memory bank folder really is, at the path that was checked.
             // If a symbolic link takes it out of the workspace folder, or the path cannot be resolved (for example
-            // links that point at each other), leave it alone; the agent's later file writes are then checked like
-            // any other write outside the workspace.
+            // links that point at each other), leave it alone; the agent's later file writes go through the file
+            // tools' own checks.
             const memoryBank = await resolveStrictlyInsideFolders([normalizedWorkspacePath], memoryBankPath)
             if (memoryBank.kind !== 'inside') {
                 const reason =
