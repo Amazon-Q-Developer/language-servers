@@ -38,7 +38,7 @@ describe('ArtifactManager', () => {
             await artifactManager.addNewDirectories([URI.file('/work/proj-other/src')], projOther)
 
             sinon.assert.calledOnceWithExactly(processDirectory, projOther, '/work/proj-other/src', 'src')
-            // The files of the directory are zipped as part of the same folder, under the same relative path
+            // processFilesByLanguage, which zips the files, gets the same folder and the same relative path
             sinon.assert.calledOnceWithExactly(
                 processFilesByLanguage,
                 projOther,
