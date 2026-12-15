@@ -398,6 +398,11 @@ describe('FsReplace Tool', function () {
 
         it('uses the exact match of an oldStr that has those characters', async function () {
             assert.strictEqual(await replace('co\u00ADop coop', 'co\u00ADop', 'coop'), 'coop coop')
+            // U+FE0F at the start of oldStr is such a character; in the text without them it stays after an emoji
+            assert.strictEqual(
+                await replace('\u26A0\uFE0F a \u26A0\uFE0F\u200B a', '\uFE0F a', ' b'),
+                '\u26A0 b \u26A0\uFE0F\u200B a'
+            )
         })
 
         describe('the tool output and the debug log', function () {
