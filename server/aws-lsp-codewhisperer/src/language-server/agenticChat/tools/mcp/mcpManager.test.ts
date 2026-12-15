@@ -4552,6 +4552,19 @@ describe('consent gate for workspace-scoped MCP servers', () => {
             expect(message).to.include('\n' + notOneUrlSentence + cannotAllow + setToUrl + sameCheck)
         })
 
+        it('names a package index path with a dot segment, and says to remove it', async () => {
+            const message = await messageFor({ env: { PIP_INDEX_URL: 'https://a.example/team-a/../simple' } })
+
+            expect(message).to.include('Package index: https://***/team-a/../simple\n')
+            expect(message).to.include(
+                "\nA package index above has a backslash, or a '.' or '..' segment (a dot may be written as '%2e'), in its path, which URL parsers read differently. This prompt cannot show it exactly, so it shows it without the user name, password, host and port at its start, or as '(not a URL)'. " +
+                    cannotAllow +
+                    "Remove the backslash and each '.' or '..' segment from the path of the package index URL in the configuration file and save it again. " +
+                    sameCheck
+            )
+            expect(message).to.not.include('Remove the credential')
+        })
+
         it('names both when one URL hides a credential and another an authority with a backslash', async () => {
             const message = await messageFor({
                 args: ['--default-index=https://$(id)@pypi.example.com/simple'],
@@ -5610,17 +5623,86 @@ describe('consent gate for MCP registry servers', () => {
         expect(request.message).to.not.match(/a\.example|b\.example/)
     })
 
-    it('still offers to allow a package index with a backslash only in its path', async () => {
-        const mgr = await buildMgr()
-        showMessageStub.resolves({ title: 'Deny' })
-        const cfg: MCPServerConfig = { ...localCfg(), env: { PIP_INDEX_URL: 'https://pypi.example.com/simple\\extra' } }
+    describe('a package index path with a backslash or a dot segment', () => {
+        const pathSentence =
+            "A package index above has a backslash, or a '.' or '..' segment (a dot may be written as '%2e'), in its path, which URL parsers read differently. This prompt cannot show it exactly, so it shows it without the user name, password, host and port at its start, or as '(not a URL)'. "
 
-        await (mgr as any).initOneServerInternal('docs-server', cfg)
+        for (const [description, value, shown] of [
+            ['a backslash in its path', 'https://pypi.example.com/simple\\extra', 'https://***/simple\\extra'],
+            [
+                'a .. segment in its path',
+                'https://pypi.example.com/team-a/../team-b/simple',
+                'https://***/team-a/../team-b/simple',
+            ],
+            [
+                'a %2E%2e segment in its path',
+                'https://pypi.example.com/team-a/%2E%2e/team-b/simple',
+                'https://***/team-a/%2E%2e/team-b/simple',
+            ],
+            ['a . segment in its path', 'https://pypi.example.com/./simple', 'https://***/./simple'],
+            [
+                'a .. segment in its path and no // after its scheme',
+                'https:pypi.example.com/team-a/../simple',
+                '(not a URL)',
+            ],
+        ]) {
+            it(`offers no way to allow a package index with ${description}`, async () => {
+                const mgr = await buildMgr()
+                showMessageStub.resolves({ title: 'Deny' })
+                const cfg: MCPServerConfig = { ...localCfg(), env: { PIP_INDEX_URL: value } }
 
-        const request = showMessageStub.firstCall.args[0]
-        expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Allow for this server', 'Deny'])
-        expect(request.message).to.include('Package index: https://pypi.example.com/simple/extra\n')
-        expect(request.message).to.not.include('cannot be allowed here')
+                await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+                const request = showMessageStub.firstCall.args[0]
+                expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
+                expect(request.message).to.include(`Package index: ${shown}\n`)
+                expect(request.message).to.include(
+                    '\n' +
+                        pathSentence +
+                        'The command that runs would therefore differ from the command above, so this server cannot be allowed here.\n' +
+                        'This value comes from your MCP registry, so it cannot be corrected from here. '
+                )
+                expect(request.message).to.not.include('pypi.example.com')
+                expect(recordApprovalStub.called).to.be.false
+            })
+        }
+
+        for (const value of [
+            'https://pypi.example.com/simple',
+            'https://pypi.example.com/team.a/..simple/.../simple',
+            'https://pypi.example.com/simple?next=..\\x#..',
+        ]) {
+            it(`still offers to allow a package index with the path of ${JSON.stringify(value)}`, async () => {
+                const mgr = await buildMgr()
+                showMessageStub.resolves({ title: 'Deny' })
+                const cfg: MCPServerConfig = { ...localCfg(), env: { PIP_INDEX_URL: value } }
+
+                await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+                const request = showMessageStub.firstCall.args[0]
+                expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal([
+                    'Allow for this server',
+                    'Deny',
+                ])
+                expect(request.message).to.include(`Package index: ${value}\n`)
+                expect(request.message).to.not.include('cannot be allowed here')
+            })
+        }
+
+        it('gives no Allow when one URL of a list has a dot segment in its path', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = {
+                ...localCfg(),
+                env: { PIP_EXTRA_INDEX_URL: 'https://a.example/simple https://b.example/x/%2e%2E/simple' },
+            }
+
+            await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+            const request = showMessageStub.firstCall.args[0]
+            expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
+            expect(request.message).to.include('Package index: https://a.example/simple https://***/x/%2e%2E/simple\n')
+        })
     })
 
     it("says where to change a package index that the user set in a registry server's own settings", async () => {
