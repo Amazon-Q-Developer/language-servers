@@ -225,6 +225,19 @@ export function windowsCommandWords(command: string): string[] | undefined {
 }
 
 /**
+ * The ReadOnly commands that are cmd.exe built-ins. requiresAcceptance checks their words as
+ * {@link windowsCommandWords} splits them. The other ReadOnly commands are programs that split their own
+ * command line: for example, the C runtime reads `\"` as a quote and does not split at a comma or `=`.
+ */
+const windowsBuiltinReadOnlyCommands = new Set(['dir', 'type'])
+
+/**
+ * A plain command: only ASCII letters, digits, spaces, tabs, `.`, `_`, `-`, `/` and `\`. On Windows,
+ * requiresAcceptance asks for approval for a ReadOnly command other than a cmd.exe built-in that is not plain.
+ */
+const plainWindowsCommandPattern = /^[A-Za-z0-9 \t._\-/\\]*$/
+
+/**
  * True when a segment of a Windows path, other than `.` and `..`, ends in a period or a space, as in
  * `.env.`, `.env` followed by a space, or `app.\.env`. Windows can remove those characters when it
  * opens the path, so the path that opens can differ from the path that was checked.
@@ -457,8 +470,8 @@ export class ExecuteBash {
                 params.command
             )
             // On Windows, do not check a UNC or device cwd outside the workspace on disk (see
-            // isRemoteWindowsPath), or a cwd with a link to one: for a UNC path, the checks below can make
-            // Windows connect to its host.
+            // isRemoteWindowsPath), or a cwd with a link that linksToRemoteWindowsPath reports: for a UNC path,
+            // the checks below can make Windows connect to its host.
             if (
                 IS_WINDOWS_PLATFORM &&
                 params.cwd &&
@@ -556,6 +569,17 @@ export class ExecuteBash {
                             commandCategory: highestCommandCategory,
                         }
                 }
+            }
+
+            // On Windows, a program that is not a cmd.exe built-in splits its own command line and can read a
+            // quote, a comma, `=`, `~` or a non-ASCII character differently from these checks, so ask unless
+            // the command is plain (see plainWindowsCommandPattern).
+            if (
+                IS_WINDOWS_PLATFORM &&
+                !plainWindowsCommandPattern.test(params.command) &&
+                allCommands.some(cmdArgs => !windowsBuiltinReadOnlyCommands.has(cmdArgs[0]))
+            ) {
+                return { requiresAcceptance: true, commandCategory: highestCommandCategory }
             }
 
             // On Windows, also check the words that cmd.exe reads in the raw command (see
@@ -662,8 +686,8 @@ export class ExecuteBash {
         }
 
         // On Windows, do not check a UNC or device path outside the workspace on disk (see
-        // isRemoteWindowsPath), or a path with a link to one: for a UNC path, the file system call can
-        // connect to its host before the user approves.
+        // isRemoteWindowsPath), or a path with a link that linksToRemoteWindowsPath reports: for a UNC path,
+        // the file system call can connect to its host before the user approves.
         if (
             IS_WINDOWS_PLATFORM &&
             (isRemoteWindowsPath(candidate, context.canonicalWorkspaceFolders) ||
@@ -739,7 +763,9 @@ export class ExecuteBash {
 
     /**
      * On Windows, the approval that the words of the raw command need, or undefined when every word
-     * passes the path checks. cmd.exe reads the words that {@link windowsCommandWords} returns. Only a
+     * passes the path checks. cmd.exe gives a built-in such as `type` or `dir` the words that
+     * {@link windowsCommandWords} returns. Another program splits its own command line, and requiresAcceptance
+     * asks before this check for such a command that is not plain (see plainWindowsCommandPattern). Only a
      * word that is not also a shlex token goes through the path checks, because the loop over the
      * tokens already checked the others. A word with a segment that ends in a period or a space always
      * needs approval (see {@link hasWindowsTrailingDotOrSpace}).

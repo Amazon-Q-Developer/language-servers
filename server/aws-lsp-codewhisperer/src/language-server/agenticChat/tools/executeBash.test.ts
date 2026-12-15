@@ -1267,12 +1267,12 @@ describe('ExecuteBash requiresAcceptance ReadOnly path handling (expanded, real 
             fs.writeFileSync(path.join(ws, 'report file.txt'), 'fixture')
             fs.writeFileSync(path.join(ws, 'report.txt'), 'fixture')
             const tool = makeExecBash(ws)
-            for (const command of [
-                'cat "report file.txt"',
-                "cat 'report file.txt'",
-                'head -n 5 ./report.txt',
-                'ls -la',
-            ]) {
+            // On Windows, cat with a quote asks for approval (see "requiresAcceptance with the Windows checks")
+            const quoted =
+                process.platform === 'win32'
+                    ? ['type "report file.txt"']
+                    : ['cat "report file.txt"', "cat 'report file.txt'"]
+            for (const command of [...quoted, 'head -n 5 ./report.txt', 'ls -la']) {
                 const result = await tool.requiresAcceptance({ command, cwd: ws })
                 assert.equal(result.requiresAcceptance, false, command)
             }
@@ -2007,7 +2007,7 @@ describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
     })
 
     it('requires acceptance for a path through a junction to a folder outside the workspace', async () => {
-        // A junction needs no privilege on Windows, unlike a symbolic link
+        // A junction needs no privilege on Windows; creating a symbolic link can need one
         fs.writeFileSync(path.join(outside, 'data.txt'), 'synthetic fixture only')
         fs.symlinkSync(outside, path.join(ws, 'link'), 'junction')
         const result = await requiresAcceptance('type link\\data.txt')
@@ -2102,7 +2102,7 @@ describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
 
 describe('links to Windows UNC and device paths (real filesystem, on hosts other than Windows)', () => {
     // The links are real symbolic links whose target is a Windows path string. Creating a symbolic link
-    // needs a privilege on Windows, so this suite runs on other hosts. No test opens the target: the
+    // can need a privilege on Windows, so this suite runs on other hosts. No test opens the target: the
     // spies list every path that the checks give to the file system.
     const remoteTarget = '\\\\host.invalid\\share\\x'
     let root: string
@@ -2315,7 +2315,7 @@ describe('links to Windows UNC and device paths (real filesystem, on hosts other
             assert.deepStrictEqual(hostPaths(), [])
         })
 
-        it('requires acceptance for a ReadOnly command with whitespace other than a space or a tab outside double quotes', async () => {
+        it('requires acceptance for a ReadOnly command with U+00A0 or U+3000 outside double quotes', async () => {
             const control = await requiresAcceptance(windowsExecuteBash, 'type notes.txt', ws)
             assert.equal(control.requiresAcceptance, false, 'control')
             for (const char of ['\u00a0', '\u3000']) {
@@ -2324,6 +2324,29 @@ describe('links to Windows UNC and device paths (real filesystem, on hosts other
                 assert.equal(result.requiresAcceptance, true, JSON.stringify(command))
             }
         })
+
+        it('does not require acceptance for a plain cat or head command, or for type with double quotes (controls)', async () => {
+            for (const command of ['cat notes.txt', 'head -n 5 notes.txt', 'type notes.txt', 'type "notes.txt"']) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, false, command)
+            }
+        })
+
+        for (const command of [
+            'cat a\\" in-link\\notes.txt b\\"',
+            'cat notes.txt,in-link',
+            'cat ~/notes.txt',
+            'head --lines=5 notes.txt',
+            'cat "notes.txt"',
+            'cat notes\uff3cx.txt',
+        ]) {
+            it(`requires acceptance for ${JSON.stringify(command)}, a ReadOnly command other than dir or type that is not plain`, async () => {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true)
+                assert.equal(result.commandCategory, CommandCategory.ReadOnly)
+                assert.equal(result.warning, undefined)
+            })
+        }
 
         it('gives the command category and its warning for a UNC cwd or a link to one (the out-of-workspace warning for ReadOnly) and for a cwd with a trailing period (no warning for ReadOnly)', async () => {
             const cases: Array<[string, CommandCategory, string | undefined, string | undefined]> = [
