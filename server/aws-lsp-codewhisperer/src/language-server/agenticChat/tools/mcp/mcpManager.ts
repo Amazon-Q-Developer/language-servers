@@ -2423,9 +2423,10 @@ export class McpManager {
      * Remove a server: shutdown client, remove tools, and delete disk entry.
      * @param skipAgentConfigRemoval - If true, only removes from mcpManager but keeps in agent config
      * @throws ConfigWriteRefusedError if a config file that the removal writes may not be written, and the read or
-     * parse error if the agent config that it changes cannot be read, before anything changes. The config files are
-     * written before the server is stopped; a failed write undoes the earlier one (best effort), so the server keeps
-     * running with its state. The caller tells the user.
+     * parse error if the agent config that it changes cannot be read, before a config file or the server changes
+     * (only the file's path is added to the known config paths first). The config files are written before the
+     * server is stopped; a failed write undoes the earlier one (best effort), so the server keeps running with its
+     * state. The caller tells the user.
      */
     public async removeServer(serverName: string, skipAgentConfigRemoval: boolean = false): Promise<void> {
         const cfg = this.mcpServers.get(serverName)
@@ -2442,8 +2443,8 @@ export class McpManager {
         const agentPath = isLegacyMcpServer ? getAgentConfigPathForMcpConfig(configPath) : configPath
         const removesFromAgentConfig = !skipAgentConfigRemoval && !!unsanitizedName && !!this.agentConfig
 
-        // Check every config file that the removal writes, and read the agent config that it changes, before
-        // anything changes, so that a refused or unreadable one leaves the server as it was
+        // Check every config file that the removal writes, and read the agent config that it changes, before a
+        // config file or the server changes, so that a refused or unreadable one leaves the server as it was
         if (isLegacyMcpServer && unsanitizedName) {
             await checkMcpConfigWrite(this.features.workspace, this.features.logging, configPath)
         }
