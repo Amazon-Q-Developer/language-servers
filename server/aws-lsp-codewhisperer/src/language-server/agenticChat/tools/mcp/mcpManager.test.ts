@@ -2460,7 +2460,7 @@ describe('updateServerPermission()', () => {
             lastError: undefined,
         })
         sinon.assert.notCalled(saveServerSpecificAgentConfigStub)
-        expect(mgr.requiresApproval('srv', 'tool1')).to.be.true
+        expect((mgr as any).agentConfig.allowedTools).to.deep.equal([])
         expect(mgr.getMcpServerPermissions('srv')?.toolPerms ?? {}).to.not.have.property('tool1')
     })
 
@@ -2558,6 +2558,8 @@ describe('updateServerPermission()', () => {
                     'folder after symbolic links are followed'
             )
             expect(mgr.getServerState('srv')?.status).to.equal(McpServerStatus.ENABLED)
+            // The save is a stub here, so the folder below stays empty either way; the save must not be called
+            sinon.assert.notCalled(saveServerSpecificAgentConfigStub)
             expect(fs.readdirSync(outside)).to.deep.equal([])
         } finally {
             fs.rmSync(workspaceDir, { recursive: true, force: true })
@@ -3390,7 +3392,7 @@ describe('Registry Synchronization', () => {
                 disabled: false,
                 __cachedVersion__: '1.0.0',
                 __registryServer__: true,
-                // A registry server lives in the global agent config, so the reinstall asks with the registry prompt
+                // This registry server is in the global agent config, so the reinstall asks with the registry prompt
                 __configPath__: mcpUtils.getGlobalAgentConfigPath(mockFeatures.workspace.fs.getUserHomeDir()),
             })
             ;(mgr as any).serverNameMapping.set('test-server', 'test-server')
@@ -3942,8 +3944,13 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
             const prompted = ask(mgr, 'svc1')
             await settle()
-            const approved = await ask(mgr, 'approved')
+            const approvedAsk = ask(mgr, 'approved')
+            const approvedSettled = trackSettled(approvedAsk)
+            await settle()
 
+            // The approved ask has settled while the prompt is still open
+            expect(approvedSettled()).to.be.true
+            const approved = await approvedAsk
             expect(approved.outcome).to.equal('approved')
             expect(showMessageStub.callCount).to.equal(1)
             const promptedSettled = trackSettled(prompted)
@@ -5208,7 +5215,8 @@ describe('consent gate for MCP registry servers', () => {
     }
 
     // Each character that can make hidden text shell syntax, as written and percent-encoded, except '\' and
-    // whitespace, which reach the credential check only percent-encoded (other rules handle them as written); and
+    // whitespace, which in the URL of a command or of a package index reach the credential check only percent-encoded
+    // (other rules handle them as written; a second URL in a package index is checked as written further down); and
     // percent escapes that cannot be decoded
     const notPlainCredentials = [
         ...[...'$`(){};|&<>\'"'].flatMap(char => [
@@ -5783,6 +5791,8 @@ describe('consent gate for MCP registry servers', () => {
             'https://pypi.example.com/simple',
             'https://pypi.example.com/team.a/..simple/.../simple',
             'https://pypi.example.com/simple?next=..\\x#..',
+            'https://pypi.example.com/simple?next=/../x',
+            'https://pypi.example.com/simple#/../x\\y',
         ]) {
             it(`still offers to allow a package index with the path of ${JSON.stringify(value)}`, async () => {
                 const mgr = await buildMgr()
@@ -6220,10 +6230,11 @@ describe('consent gate for MCP registry servers', () => {
         const mgr = await buildMgr()
         const cfg = localCfg()
 
-        await mgr.recordRegistryServerApproval('docs-server', cfg, globalAgent)
+        // The server starts under its sanitized name, from the config file path that the file URI names
+        await mgr.recordRegistryServerApproval('docs.server', cfg, pathToFileURL(globalAgent).href)
 
         sinon.assert.calledOnce(recordApprovalStub)
-        sinon.assert.calledWith(recordApprovalStub, sinon.match.any, sinon.match.any, 'docs-server', cfg, globalAgent)
+        sinon.assert.calledWith(recordApprovalStub, sinon.match.any, sinon.match.any, 'docsserver', cfg, globalAgent)
     })
 
     it('asks again when the user installs or saves a server whose configuration they denied in the session', async () => {
@@ -8881,7 +8892,7 @@ describe('tool descriptions from an MCP server', () => {
     })
 })
 
-describe('changes of a server from an mcp.json whose agent config is invalid or fails to save', () => {
+describe('server changes in a workspace with an mcp.json and an agent config', () => {
     let tmpDir: string
     let mcpJsonPath: string
     let agentPath: string
@@ -8997,7 +9008,7 @@ describe('changes of a server from an mcp.json whose agent config is invalid or 
         })
     })
 
-    describe('with an agent config save that fails after the mcp.json was written', () => {
+    describe('with an agent config save that fails', () => {
         beforeEach(() => writeFiles('{}'))
 
         it('puts the server back into the mcp.json and leaves it running when it is removed', async () => {

@@ -1751,7 +1751,7 @@ describe('migrateToAgentConfig', () => {
         })
     })
 
-    describe('a workspace agent config path with symbolic links', () => {
+    describe('agent config writes and updates, with and without symbolic links in the path', () => {
         let wsDir: string
         let outsideDir: string
         let warnings: string[]
