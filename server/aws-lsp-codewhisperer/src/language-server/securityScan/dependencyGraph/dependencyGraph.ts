@@ -118,7 +118,8 @@ export abstract class DependencyGraph {
     }
 
     /**
-     * @param rootPath root folder to look for .gitignore files
+     * Each .gitignore file in `files` applies only to the files in its own folder and below.
+     * @param rootPath root folder of the scan
      * @returns list of files without those that are git ignored
      */
     async filterOutGitIgnoredFiles(rootPath: string, files: string[]): Promise<string[]> {
@@ -137,7 +138,11 @@ export abstract class DependencyGraph {
             this.workspace
         )
 
-        return gitIgnoreFilter.filterFiles(files)
+        const keptFiles = gitIgnoreFilter.filterFiles(files)
+        this.logging.debug(
+            `.gitignore files applied: ${gitIgnoreFiles.length}; files excluded: ${files.length - keptFiles.length} of ${files.length}`
+        )
+        return keptFiles
     }
 
     /**

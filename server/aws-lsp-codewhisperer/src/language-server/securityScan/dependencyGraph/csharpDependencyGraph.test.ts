@@ -595,5 +595,22 @@ bld/
                 path.join(projectPathUri, 'src', 'model.cs'),
             ])
         })
+
+        it('should log the number of .gitignore files and of the files that they exclude', async function () {
+            mockedFs.readFile.callsFake(async filePath =>
+                filePath.endsWith('.gitignore') ? 'ignoredFile1.cs\n[Bb]in/\n' : ''
+            )
+            const allFiles = await csharpDependencyGraph.getFiles(projectPathUri)
+
+            const kept = await csharpDependencyGraph.filterOutGitIgnoredFiles(projectPathUri, allFiles)
+
+            assert.strictEqual(allFiles.length, 6)
+            assert.strictEqual(kept.length, 4)
+            const gitIgnoreLogs = mockedLogging.debug
+                .getCalls()
+                .map(call => String(call.args[0]))
+                .filter(message => message.includes('.gitignore'))
+            assert.deepStrictEqual(gitIgnoreLogs, ['.gitignore files applied: 1; files excluded: 2 of 6'])
+        })
     })
 })
