@@ -1700,7 +1700,7 @@ describe('OAuthClient getValidAccessToken()', () => {
         it('does not send a refresh token that another token endpoint issued to the pinned one', async () => {
             stubTokenFromOtherEndpoint()
             const refresh = sinon.stub(OAuthClient as any, 'refreshGrant')
-            const discover = sinon.stub(OAuthClient as any, 'discoverAS')
+            const info: sinon.SinonSpy = sinon.spy(fakeLogger as any, 'info')
 
             const token = await OAuthClient.getValidAccessToken(new URL('https://api.example.com/mcp'), {
                 interactive: false,
@@ -1708,7 +1708,10 @@ describe('OAuthClient getValidAccessToken()', () => {
 
             expect(token).to.be.undefined
             sinon.assert.notCalled(refresh)
-            sinon.assert.notCalled(discover)
+            sinon.assert.calledWith(
+                info,
+                'OAuth: the client registration or the token is for another token endpoint; skipping the refresh grant'
+            )
         })
 
         it('signs in in the browser instead of sending a refresh token that another token endpoint issued', async () => {
@@ -1819,6 +1822,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             await (OAuthClient as any).hostScopes('10.0.0.5')
             await (OAuthClient as any).hostScopes('[::1]')
             await (OAuthClient as any).hostScopes('localhost')
+            await (OAuthClient as any).hostScopes('app.localhost')
             expect(lookup.called).to.be.false
         })
     })
