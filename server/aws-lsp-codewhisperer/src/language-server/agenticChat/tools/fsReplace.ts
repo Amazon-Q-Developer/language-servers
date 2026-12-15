@@ -9,7 +9,12 @@ import {
 import { EmptyPathError, EmptyDiffsError, FileNotExistsError, TextNotFoundError, MultipleMatchesError } from '../errors'
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import * as os from 'os'
-import { createLineRestorer, hasRemovedCharacters, sanitizeInputWithOffsets } from '../../../shared/utils'
+import {
+    createLineRestorer,
+    hasRemovedCharacters,
+    sanitizeInput,
+    sanitizeInputWithOffsets,
+} from '../../../shared/utils'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -195,8 +200,14 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         if (!exactMatch) {
             const matched = fileContent.substring(startIndex, endIndex)
             const restored = createLineRestorer(matched, normalizedOldStr)(normalizedNewStr)
-            replacement = restored.text
-            restoredLineCount += restored.restoredLines.length
+            const before = fileContent.substring(0, startIndex)
+            const after = fileContent.substring(endIndex)
+            // A restored line can end up next to other text, such as an emoji that makes a kept U+FE0F stay in the
+            // sanitizeInput form. So no line of this diff keeps characters when they change that form of the file.
+            if (sanitizeInput(before + restored.text + after) === sanitizeInput(before + normalizedNewStr + after)) {
+                replacement = restored.text
+                restoredLineCount += restored.restoredLines.length
+            }
         }
 
         // Perform the replacement using string operations instead of regex
