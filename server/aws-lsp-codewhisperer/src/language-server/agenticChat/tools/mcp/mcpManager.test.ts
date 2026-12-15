@@ -4433,6 +4433,9 @@ describe('consent gate for workspace-scoped MCP servers', () => {
             await waitForServerStarts(mgr)
             expect(showMessageStub.callCount).to.equal(6)
             expect(showMessageStub.lastCall.args[0].message).to.include('Server: svc\n')
+            expect(showMessageStub.lastCall.args[0].message).to.include(
+                'Tools that run without asking (1): "write_file"\n'
+            )
             expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
         })
     })
