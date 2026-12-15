@@ -1030,12 +1030,19 @@ export class McpManager {
      * An `interactive` prompt (a user action in the MCP view) shows at once. Other prompts wait in the consent
      * prompt queue, and each holds it until it is answered or for at most CONSENT_PROMPT_QUEUE_HOLD_MS. An ask for
      * a configuration whose prompt is open waits for that prompt's answer.
+     *
+     * `isCurrent` tells whether the server still has this configuration. A prompt that this ask opens does not ask
+     * again after an Allow when the tool grants changed and `isCurrent` returns false.
      */
     private async askForServerConsent(
         serverName: string,
         cfg: MCPServerConfig,
         scope: ConsentScope,
-        options: { beforeAsking?: (denied: boolean) => Promise<void>; interactive?: boolean } = {}
+        options: {
+            beforeAsking?: (denied: boolean) => Promise<void>
+            interactive?: boolean
+            isCurrent?: () => boolean
+        } = {}
     ): Promise<ConsentAnswer> {
         const known = await this.knownConsentAnswer(serverName, cfg, scope)
         if (known) {
@@ -1050,14 +1057,14 @@ export class McpManager {
             return open
         }
         if (options.interactive) {
-            return this.promptForConsent(serverName, cfg, scope)
+            return this.promptForConsent(serverName, cfg, scope, options.isCurrent)
         }
         const releaseQueue = await this.takeConsentPromptQueue()
         try {
             // The answer to a prompt that was open meanwhile can have approved or denied this configuration
             return (
                 (await this.knownConsentAnswer(serverName, cfg, scope)) ??
-                (await this.promptForConsent(serverName, cfg, scope))
+                (await this.promptForConsent(serverName, cfg, scope, options.isCurrent))
             )
         } finally {
             releaseQueue()
@@ -1203,7 +1210,8 @@ export class McpManager {
     private promptForConsent(
         serverName: string,
         cfg: MCPServerConfig,
-        scope: ConsentScope
+        scope: ConsentScope,
+        isCurrent?: () => boolean
     ): Promise<ConsentPromptAnswer> {
         const toolGrants = this.consentToolGrants(serverName, scope)
         const key = this.getConsentDenyKey(serverName, scope.configPath, cfg, toolGrants)
@@ -1211,7 +1219,7 @@ export class McpManager {
         if (open) {
             return open
         }
-        const prompt = this.showServerConsentPrompt(serverName, cfg, scope, toolGrants).finally(() =>
+        const prompt = this.showServerConsentPrompt(serverName, cfg, scope, toolGrants, isCurrent).finally(() =>
             this.openConsentPrompts.delete(key)
         )
         this.openConsentPrompts.set(key, prompt)
@@ -1232,7 +1240,8 @@ export class McpManager {
         serverName: string,
         cfg: MCPServerConfig,
         scope: ConsentScope,
-        initialToolGrants: readonly string[]
+        initialToolGrants: readonly string[],
+        isCurrent?: () => boolean
     ): Promise<ConsentPromptAnswer> {
         const { configPath, isWorkspaceScoped } = scope
         let toolGrants = initialToolGrants
@@ -1437,9 +1446,13 @@ export class McpManager {
                 this.rememberConsentAnswer(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants), false)
                 return { outcome: 'denied', toolGrants }
             }
-            // The configs can load again while the prompt is open. Ask again if that changed the tool grants.
+            // The configs can load again while the prompt is open. Ask again if that changed the tool grants, unless
+            // the server no longer has this configuration.
             const currentToolGrants = this.consentToolGrants(serverName, scope)
-            if (fingerprintServerConfig(cfg, currentToolGrants) !== fingerprintServerConfig(cfg, toolGrants)) {
+            if (
+                isCurrent?.() !== false &&
+                fingerprintServerConfig(cfg, currentToolGrants) !== fingerprintServerConfig(cfg, toolGrants)
+            ) {
                 this.features.logging.info(
                     `MCP: the tools that run without asking changed for '${serverName}' while the consent prompt was open, asking again`
                 )
@@ -1489,6 +1502,7 @@ export class McpManager {
         // Consent gate for workspace-scoped MCP configs and for registry servers (see consentScope)
         const consentScope = this.consentScope(cfg)
         if (consentScope) {
+            const isCurrent = () => this.mcpServers.get(serverName) === cfg && !this.isServerDisabled(serverName)
             const { outcome, toolGrants } = await this.askForServerConsent(serverName, cfg, consentScope, {
                 beforeAsking: async denied => {
                     // An instance that an earlier start left running must not run while the user decides
@@ -1497,21 +1511,22 @@ export class McpManager {
                     }
                 },
                 interactive: options.fromUserAction === true,
+                isCurrent,
             })
+            // The user can delete, save or turn off the server while its prompt is open. Then this start sets no
+            // server state, records nothing and starts nothing; the prompt keeps its session answer.
+            if (!isCurrent()) {
+                this.features.logging.info(
+                    `MCP: server '${serverName}' changed or was turned off while its consent prompt was open; not starting it`
+                )
+                return
+            }
             if (outcome === 'failed') {
                 this.setState(serverName, McpServerStatus.FAILED, 0, 'consent prompt failed')
                 return
             }
             if (outcome === 'denied') {
                 this.setState(serverName, McpServerStatus.DISABLED, 0, 'consent not granted')
-                return
-            }
-            // The user can delete, save or turn off the server while its prompt is open. Record and start only the
-            // configuration that the prompt asked about, if the server still has it and is not turned off.
-            if (this.mcpServers.get(serverName) !== cfg || this.isServerDisabled(serverName)) {
-                this.features.logging.info(
-                    `MCP: server '${serverName}' changed or was turned off while its consent prompt was open; not starting it`
-                )
                 return
             }
             if (outcome === 'allowed') {
