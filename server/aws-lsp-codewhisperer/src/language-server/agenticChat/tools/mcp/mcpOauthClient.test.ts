@@ -2459,7 +2459,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             await (OAuthClient as any).discoverAS(serverWithCredentials)
 
             expect(logLines()).to.include(
-                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com — '
+                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com (resource metadata) — '
             )
         })
 
@@ -2538,6 +2538,17 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             )
         })
 
+        it('labels the only resource metadata URL of an MCP server URL without a path as root', async () => {
+            serve({ [rootPrm]: { resource: 'https://other.example.com/mcp' } })
+
+            await (OAuthClient as any).discoverAS(new URL('https://mcp.example.com'))
+
+            const ignored = logLines().filter(line => line.startsWith('OAuth: ignoring the '))
+            expect(ignored).to.deep.equal([
+                'OAuth: ignoring the root resource metadata at https://mcp.example.com: its resource is not the MCP server URL',
+            ])
+        })
+
         it('logs the synthesized endpoints with the origin only when every step fails', async () => {
             serve({})
 
@@ -2557,7 +2568,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
 
             expect(fetchStub.getCalls().some(c => c.args[0] === link)).to.be.true
             expect(logLines()).to.include(
-                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com — '
+                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com (resource metadata) — '
             )
         })
 
@@ -2602,12 +2613,12 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             ])
         })
 
-        it('throws the error of a failed JSON request with the origin only', async () => {
+        it('names the origin and the label, not the path, in the error of a failed JSON request', async () => {
             serve({})
 
             await (OAuthClient as any).json(link, serverWithPath, 'resource metadata').then(
                 () => expect.fail('should have thrown'),
-                (e: Error) => expect(e.message).to.equal('HTTP 404@https://mcp.example.com — ')
+                (e: Error) => expect(e.message).to.equal('HTTP 404@https://mcp.example.com (resource metadata) — ')
             )
         })
     })
