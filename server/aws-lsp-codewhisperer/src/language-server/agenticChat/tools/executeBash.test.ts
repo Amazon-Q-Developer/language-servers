@@ -16,6 +16,7 @@ import {
     windowsCommandWords,
     isRemoteWindowsPath,
     hasWindowsTrailingDotOrSpace,
+    hasWindowsStreamName,
     linksToRemoteWindowsPath,
 } from './executeBash'
 import { multiplyLinkedFileWarning } from './toolShared'
@@ -1832,6 +1833,37 @@ describe('windowsCommandWords (the words that cmd.exe reads)', () => {
             assert.deepEqual(windowsCommandWords(`type "l${char}x\\secret"`), ['type', `l${char}x\\secret`])
         })
     }
+
+    for (const [name, char] of [
+        ['U+0001', '\u0001'],
+        ['U+001A', '\u001a'],
+        ['U+007F', '\u007f'],
+    ]) {
+        it(`returns undefined for the control character ${name} outside or inside double quotes`, () => {
+            assert.equal(windowsCommandWords(`type notes${char}.txt`), undefined)
+            assert.equal(windowsCommandWords(`type "notes${char}.txt"`), undefined)
+        })
+    }
+})
+
+describe('hasWindowsStreamName (a colon that Windows reads as the start of a stream name)', () => {
+    // Each case is [path, expected]
+    const cases: Array<[string, boolean]> = [
+        ['.env::$DATA', true],
+        ['notes.txt:x', true],
+        ['C:\\ws\\.env::$DATA', true],
+        ['sub\\a:b', true],
+        [':x', true],
+        ['C:\\ws\\notes.txt', false],
+        ['C:name', false],
+        ['notes.txt', false],
+        ['sub\\notes.txt', false],
+    ]
+    for (const [windowsPath, expected] of cases) {
+        it(`returns ${expected} for ${JSON.stringify(windowsPath)}`, () => {
+            assert.equal(hasWindowsStreamName(windowsPath), expected)
+        })
+    }
 })
 
 describe('hasWindowsTrailingDotOrSpace (path segments that Windows can change when it opens them)', () => {
@@ -2322,6 +2354,21 @@ describe('links to Windows UNC and device paths (real filesystem, on hosts other
                 const command = `type in-link${char}x\\notes.txt`
                 const result = await requiresAcceptance(windowsExecuteBash, command, ws)
                 assert.equal(result.requiresAcceptance, true, JSON.stringify(command))
+            }
+        })
+
+        it('requires acceptance for a word with a stream name or a control character', async () => {
+            fs.writeFileSync(path.join(ws, '.env'), 'synthetic fixture only')
+            for (const command of ['type .env::$DATA', 'type notes.txt:x', 'type notes\u001a.txt']) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true, JSON.stringify(command))
+            }
+        })
+
+        it('does not require acceptance for a line with spaces or a tab before the command name', async () => {
+            for (const command of ['  type notes.txt', '\ttype notes.txt']) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, false, JSON.stringify(command))
             }
         })
 

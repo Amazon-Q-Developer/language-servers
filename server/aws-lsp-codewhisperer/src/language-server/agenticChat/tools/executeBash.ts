@@ -191,8 +191,11 @@ export function hasWindowsRootedPath(command: string): boolean {
  * are removed. A backslash stays in its word. cmd.exe also splits at a semicolon, but requiresAcceptance
  * always asks for approval for a command that contains a semicolon.
  *
- * Returns undefined when a double quote is not closed, or when another whitespace character or U+00FF
- * is outside double quotes (cmd.exe may split a word there or not), so the caller can ask for approval.
+ * Returns undefined when a double quote is not closed, when another whitespace character or U+00FF is
+ * outside double quotes (cmd.exe may split a word there or not), or when a control character U+0000 to
+ * U+0008, U+000E to U+001F or U+007F is anywhere in the command, so the caller can ask for approval. (A
+ * line break makes requiresAcceptance ask, and a vertical tab or a form feed is whitespace.)
+ *
  * requiresAcceptance uses these words only for a line that starts with the command name as written:
  * cmd.exe /c can remove the first and the last quote of a line that starts with a quote.
  *
@@ -204,7 +207,9 @@ export function windowsCommandWords(command: string): string[] | undefined {
     let word = ''
     let isQuoted = false
     for (const char of command) {
-        if (char === '"') {
+        if (/[\u0000-\u0008\u000e-\u001f\u007f]/.test(char)) {
+            return undefined
+        } else if (char === '"') {
             isQuoted = !isQuoted
         } else if (!isQuoted && /[ \t,=]/.test(char)) {
             if (word) {
@@ -239,6 +244,18 @@ const windowsBuiltinReadOnlyCommands = new Set(['dir', 'type'])
  * requiresAcceptance asks for approval for a ReadOnly command other than a cmd.exe built-in that is not plain.
  */
 const plainWindowsCommandPattern = /^[A-Za-z0-9 \t._\-/\\]*$/
+
+/**
+ * True when a Windows path has a `:` other than the colon of a leading drive letter, as in `.env::$DATA`
+ * or `notes.txt:x`. Windows reads the text after such a colon as a stream name, so the file that opens
+ * can differ from the name that was checked.
+ *
+ * The function is platform-independent so it can be unit-tested on any host; the caller applies it
+ * only on Windows.
+ */
+export function hasWindowsStreamName(windowsPath: string): boolean {
+    return (/^[a-zA-Z]:/.test(windowsPath) ? windowsPath.slice(2) : windowsPath).includes(':')
+}
 
 /**
  * True when a segment of a Windows path, other than `.` and `..`, ends in a period or a space, as in
@@ -466,8 +483,10 @@ export class ExecuteBash {
                 getWorkspaceFolderPaths(this.workspace)
             )
             // The cwd returns below end before the loop and give the highest category of the commands and the warning
-            // of the first command with it: for mixed commands this can be above the loop's result (both ask). For
-            // ReadOnly, the UNC return gives the out-of-workspace warning and the trailing-period return gives none.
+            // of the first command with it: for mixed commands this can be above the loop's result (both ask), and
+            // for a ReadOnly command on a credential or binary file below it (the loop gives Mutate and the file's
+            // warning). For ReadOnly, the UNC return gives the out-of-workspace warning and the trailing-period
+            // return gives none.
             const { category: commandCategory, warning: commandWarning } = ExecuteBash.highestCategory(
                 allCommands,
                 params.command
@@ -575,8 +594,8 @@ export class ExecuteBash {
             }
 
             if (IS_WINDOWS_PLATFORM) {
-                // A prompt from the checks below also gives the out-of-workspace warning when the cwd needs approval
-                // or is not set
+                // When the cwd needs approval or is not set, a prompt from the checks below that has no warning of its
+                // own gets the out-of-workspace warning
                 const cwdWarning =
                     cwdNeedingApproval || !params.cwd ? { warning: outOfWorkspaceWarningmessage } : undefined
                 // cmd.exe reads the command name as written. Ask unless the line starts with the name that shlex
@@ -782,8 +801,9 @@ export class ExecuteBash {
      * own command line, and requiresAcceptance asks before this check for such a command that is not plain
      * (see plainWindowsCommandPattern), and for a line that does not start with the name. Only a
      * word that is not also a shlex token goes through the path checks, because the loop over the
-     * tokens already checked the others. A word with a segment that ends in a period or a space always
-     * needs approval (see {@link hasWindowsTrailingDotOrSpace}).
+     * tokens already checked the others. A word with a segment that ends in a period or a space, or with a
+     * stream name, always needs approval (see {@link hasWindowsTrailingDotOrSpace} and
+     * {@link hasWindowsStreamName}).
      */
     private async windowsWordsApproval(
         command: string,
@@ -797,7 +817,7 @@ export class ExecuteBash {
         }
         const checkedTokens = new Set(tokens)
         for (const word of words) {
-            if (hasWindowsTrailingDotOrSpace(word)) {
+            if (hasWindowsTrailingDotOrSpace(word) || hasWindowsStreamName(word)) {
                 return { requiresAcceptance: true, commandCategory }
             }
             if (checkedTokens.has(word)) {
