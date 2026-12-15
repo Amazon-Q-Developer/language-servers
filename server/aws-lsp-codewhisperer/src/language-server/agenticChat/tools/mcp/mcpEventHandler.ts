@@ -1060,7 +1060,8 @@ export class McpEventHandler {
         } catch (error) {
             this.#features.logging.error(`Failed to enable MCP server: ${error}`)
             // The change did not go through, for example because the agent config may not be written where the server
-            // is saved: stay on the form and show why, as for an invalid form
+            // is saved: return the form with the reason, as for an invalid form. For a server that is no longer
+            // loaded, the edit form returns its not-found view, and the reason is only in the log line above.
             const message = error instanceof Error ? error.message : String(error)
             this.#releaseProgrammaticAfterDebounce()
             if (isEditMode && originalServerName) {
@@ -2521,8 +2522,9 @@ export class McpEventHandler {
         } catch (error) {
             this.#features.logging.error(`Failed to update registry server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
-            // Show the reason on the registry edit form, as the add and edit forms do, without the error type in
-            // front of it
+            // Return the registry edit form with the reason, as the add and edit forms do, without the error type in
+            // front of it. For a server that is no longer loaded, that form returns its not-found view, and the
+            // reason is only in the log line above.
             params.id = 'edit-mcp'
             return this.#handleEditRegistryMcpServer(params, error instanceof Error ? error.message : String(error))
         }

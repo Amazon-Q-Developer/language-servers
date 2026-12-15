@@ -1312,7 +1312,8 @@ async function agentConfigMigrationTarget(
  * "in JSON at position N" or "after JSON at position N", or by "the file ends early" for an unexpected end. The line
  * and column are the parser's own "(line L column C)" when the message ends with it; otherwise they are computed from
  * N, with "\r\n", "\r" and "\n" as line breaks. A parser message can quote text around the error, which can be part of
- * a token, so the result holds no text of the parser message or of `text`.
+ * a token, so the result holds no text that the parser message quotes and no text of `text`: only `lead`, the line and
+ * column numbers, or "the file ends early".
  */
 export function jsonParseErrorMessage(lead: string, error: unknown, text: string): string {
     const message = error instanceof Error ? error.message : ''
@@ -1342,7 +1343,7 @@ export class ConfigWriteRefusedError extends Error {}
  * ConfigWriteRefusedError if it may not write it. The global file of that kind, `globalPath`, may always be written,
  * at `configPath`. The own config file of a workspace folder may be written at the resolved path that
  * decideWorkspaceConfigWrite allows for that folder only, so that a link in one workspace folder cannot take the
- * write into another one, when the folder is open or a loaded server comes from it. That folder does not have to be
+ * write outside that folder, when the folder is open or a loaded server comes from it. That folder does not have to be
  * open: McpManager keeps the servers of a folder that was removed from the workspace, and the user can still change
  * them. Any other file may be written at the resolved path that decideWorkspaceConfigWrite allows for the open
  * workspace folders.

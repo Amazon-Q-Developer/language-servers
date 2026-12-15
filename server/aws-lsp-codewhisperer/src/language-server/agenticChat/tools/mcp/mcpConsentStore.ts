@@ -87,7 +87,9 @@ function unicodeEscapes(text: string): string {
 }
 
 /**
- * Characters that formatServerConfigForReview writes as \u escapes:
+ * Characters that formatServerConfigForReview writes as \u escapes in the output of JSON.stringify, which has already
+ * written a backspace, tab, line feed, form feed and carriage return in a string as \b, \t, \n, \f and \r, and the
+ * other C0 control characters as \u escapes:
  * - control and format characters (such as bidirectional overrides and zero-width characters), line and paragraph
  *   separators, and the other default ignorable characters
  * - spaces other than U+0020, and the braille blank U+2800, which also shows as a space
@@ -122,8 +124,8 @@ export function showHiddenCharacters(text: string): string {
 /**
  * The fields of a server config that fingerprintServerConfig covers, as JSON in the format of mcp.json, for a person
  * to review: the command, arguments and environment variables of a stdio server, or the URL and headers of an HTTP
- * server. The characters in ESCAPED_CHARACTERS are written as \u escapes, so the text shows and parses to the
- * exact values.
+ * server. JSON.stringify escapes the C0 control characters of a string, and the characters in ESCAPED_CHARACTERS
+ * that are left are written as \u escapes, so the text shows and parses to the exact values.
  */
 export function formatServerConfigForReview(cfg: MCPServerConfig): string {
     const env = effectiveEnv(cfg)
