@@ -946,8 +946,10 @@ describe('McpEventHandler error handling', () => {
                     `The agent config ${JSON.stringify(agentPath)} is not valid JSON`
                 )
                 sinon.assert.notCalled(addServer)
-                const logged = features.logging.error.getCalls().map((call: sinon.SinonSpyCall) => String(call.args[0]))
-                expect(logged).to.not.be.empty
+                const logged = ['log', 'info', 'warn', 'error', 'debug'].flatMap(level =>
+                    features.logging[level].getCalls().map((call: sinon.SinonSpyCall) => String(call.args[0]))
+                )
+                expect(features.logging.error.called).to.be.true
                 expect(logged.join('\n')).to.not.include('sk-live')
                 expect(fs.readFileSync(agentPath, 'utf8')).to.equal(invalid)
             })
