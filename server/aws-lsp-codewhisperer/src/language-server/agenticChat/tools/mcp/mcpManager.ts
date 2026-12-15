@@ -112,9 +112,9 @@ function formatConsentPreview(value: string, truncate: boolean = true): string {
 }
 
 /**
- * The environment variables that redirect where an npx or uvx server fetches its package, matched
- * case-insensitively. Their values are URLs, so the prompt shows them without any user name or password; every
- * other variable shows its name only, because a value can hold a token.
+ * The package index variables whose values the prompt shows, matched case-insensitively, without any user name or
+ * password. Every other variable shows its name only, because a value can hold a token. That includes variables
+ * that also change where a package is fetched from, such as UV_INDEX, UV_FIND_LINKS and PIP_FIND_LINKS.
  */
 const PACKAGE_INDEX_ENV_VARS = new Set(
     [
@@ -129,12 +129,19 @@ const PACKAGE_INDEX_ENV_VARS = new Set(
 
 /**
  * The package index variables that the tools read as a list of URLs, with the separator of the list: pip splits
- * PIP_EXTRA_INDEX_URL at whitespace, uv splits UV_EXTRA_INDEX_URL at spaces. The others hold one URL.
+ * PIP_EXTRA_INDEX_URL at the whitespace of Python's str.split(), uv splits UV_EXTRA_INDEX_URL at spaces. The others
+ * hold one URL.
  */
 const PACKAGE_INDEX_LIST_SEPARATORS = new Map<string, RegExp>([
-    ['pip_extra_index_url', /\s+/],
+    ['pip_extra_index_url', /[\t\n\v\f\r \x1c-\x1f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/],
     ['uv_extra_index_url', / +/],
 ])
+
+/** A C0 control character, U+007F or a C1 control character */
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/
+
+/** Whitespace at the start or end of a text. With CONTROL_CHARACTER, it covers what Python and JS count as whitespace. */
+const EDGE_WHITESPACE = /^\s|\s$/
 
 // How long a background registry sync waits for an answer to a version-change prompt before it keeps the approved
 // configuration and moves on, so an unanswered prompt cannot stall the rest of the sync.
@@ -192,7 +199,10 @@ interface ConsentPreview {
     hidesCredential: boolean
     /** It hides the authority of a URL that holds a backslash */
     hidesAuthority: boolean
-    /** It shows a package index URL that holds a tab or line break, or text that is not a URL */
+    /**
+     * It shows a package index value that holds a control character, begins or ends with whitespace, or is not a
+     * URL
+     */
     isNotOneUrl?: boolean
 }
 
@@ -220,9 +230,10 @@ function hideUrlCredentials(text: string): ConsentPreview {
 /** A URL with its user name and password replaced by a marker, or a placeholder when the text is not a URL */
 function urlWithoutCredentials(text: string): ConsentPreview {
     const written = URL_AUTHORITY.exec(text)
-    // URL parsers drop a tab or line break from inside a URL, so the URL that runs is not the text that the prompt
-    // shows. Such a URL is shown without its authority.
-    if (/[\t\n\r]/.test(text)) {
+    // A URL parser drops a tab or line break from inside a URL and strips C0 controls and spaces from its ends, and
+    // pip splits PIP_EXTRA_INDEX_URL at controls that JS does not count as whitespace. The prompt cannot show a value
+    // with a control character or with whitespace at an end exactly, so a URL is shown without its authority.
+    if (CONTROL_CHARACTER.test(text) || EDGE_WHITESPACE.test(text)) {
         return {
             text: written ? `${written[1]}${CREDENTIALS_MARKER}${written[3]}` : '(not a URL)',
             hidesCredential: false,
@@ -230,8 +241,8 @@ function urlWithoutCredentials(text: string): ConsentPreview {
             isNotOneUrl: true,
         }
     }
-    // The URL parser below ends the host at a '\', and pip (urllib.parse.urlsplit) does not, so the two can read
-    // different hosts. Such a URL is shown without its authority and cannot be allowed.
+    // URL parsers read an authority that holds a '\' differently, so the preview cannot show its host exactly. Such a
+    // URL is shown without its authority and cannot be allowed.
     if (written && written[2].includes('\\')) {
         return { text: `${written[1]}${CREDENTIALS_MARKER}${written[3]}`, hidesCredential: false, hidesAuthority: true }
     }
@@ -1283,6 +1294,9 @@ export class McpManager {
         const hidesCredential = previews.some(preview => preview.hidesCredential)
         const hidesAuthority = previews.some(preview => preview.hidesAuthority)
         const isNotOneUrl = previews.some(preview => preview.isNotOneUrl)
+        const isUvListNotOneUrl = packageIndexes.some(
+            ([name], i) => name.toLowerCase() === 'uv_extra_index_url' && !!packageIndexPreviews[i].isNotOneUrl
+        )
         const ambiguousLine = isPreviewAmbiguous
             ? `\n` +
               (hidesCredential
@@ -1294,9 +1308,9 @@ export class McpManager {
                     `cannot show exactly, so that part of the URL is shown as '${CREDENTIALS_MARKER}'. `
                   : '') +
               (isNotOneUrl
-                  ? `A package index above holds a tab or line break inside a URL, or text that is not a URL, ` +
-                    `which this prompt cannot show exactly, so such a URL is shown without its user name, ` +
-                    `password, host and port. `
+                  ? `A package index above holds a control character such as a tab or line break, begins or ends ` +
+                    `with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it ` +
+                    `without its user name, password, host and port, or as '(not a URL)'. `
                   : '') +
               `The command that runs would therefore differ from the command above, so this server cannot be ` +
               `allowed here.\n` +
@@ -1309,8 +1323,10 @@ export class McpManager {
                           `configuration file and save it again. `
                         : '') +
                     (isNotOneUrl
-                        ? `Set each package index in the configuration file to a URL with no tab or line break, ` +
-                          `or to a list of such URLs where the variable holds a list, and save it again. `
+                        ? `Set each package index in the configuration file to a URL with no control character and ` +
+                          `no whitespace at its ends, or to a list of such URLs where the variable holds a list, ` +
+                          `and save it again. Write a local folder as a file:// URL. ` +
+                          (isUvListNotOneUrl ? `Separate the URLs of UV_EXTRA_INDEX_URL with spaces. ` : '')
                         : '') +
                     `A package index set through an environment variable is checked the same way.\n`
                   : (isRegistryValueAmbiguous
