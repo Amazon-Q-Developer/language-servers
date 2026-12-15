@@ -5623,6 +5623,76 @@ describe('consent gate for MCP registry servers', () => {
         expect(request.message).to.not.match(/a\.example|b\.example/)
     })
 
+    describe('the user name and password of a second URL in a package index', () => {
+        const promptFor = async (value: string) => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(level =>
+                sinon.spy(fakeLogging, level)
+            )
+            await (mgr as any).initOneServerInternal('docs-server', { ...localCfg(), env: { PIP_INDEX_URL: value } })
+            const request = showMessageStub.firstCall.args[0]
+            const message = request.message as string
+            return {
+                indexLine: message.split('\n').find(line => line.startsWith('Package index: ')) ?? '',
+                message,
+                titles: request.actions.map((a: { title: string }) => a.title),
+                logged: spies.flatMap(spy => spy.getCalls().map(call => String(call.args[0]))).join('\n'),
+            }
+        }
+
+        for (const [description, value, shown, titles] of [
+            [
+                'after a tab',
+                'https://a.example/x\thttps://u:tok@b.example/simple',
+                'https://***/x\\u0009https://***@b.example/simple',
+                ['Deny'],
+            ],
+            [
+                'after an inner space',
+                'https://a.example/x https://u:tok@b.example/simple',
+                'https://a.example/x%20https://***@b.example/simple',
+                ['Allow for this server', 'Deny'],
+            ],
+            [
+                'in the query',
+                'https://a.example/simple?next=https://u:tok@b.example/simple',
+                'https://a.example/simple?next=https://***@b.example/simple',
+                ['Allow for this server', 'Deny'],
+            ],
+            [
+                'after an authority with a backslash',
+                'https://a.example\\x/y?https://u:tok@b.example/simple',
+                'https://***/y?https://***@b.example/simple',
+                ['Deny'],
+            ],
+        ] as const) {
+            it(`hides the user name and password of a URL ${description}`, async () => {
+                const result = await promptFor(value)
+
+                expect(result.indexLine).to.equal(`Package index: ${shown}`)
+                expect(result.indexLine).to.not.include('tok')
+                expect(result.indexLine).to.not.include('u:')
+                expect(result.message).to.not.include('u:tok')
+                expect(result.logged).to.not.include('u:tok')
+                expect(result.titles).to.deep.equal(titles)
+            })
+        }
+
+        for (const credentials of ['$(id)', 'u\\tok']) {
+            it(`offers no way to allow a second URL whose hidden text ${JSON.stringify(credentials)} is not a plain credential`, async () => {
+                const result = await promptFor(`https://a.example/simple?next=https://${credentials}@b.example/simple`)
+
+                expect(result.indexLine).to.equal(
+                    'Package index: https://a.example/simple?next=https://***@b.example/simple'
+                )
+                expect(result.titles).to.deep.equal(['Deny'])
+                expect(result.message).to.include('A URL above holds text in place of its user name and password')
+                expect(result.message).to.not.include(credentials)
+            })
+        }
+    })
+
     describe('a package index path with a backslash or a dot segment', () => {
         const pathSentence =
             "A package index above has a backslash, or a '.' or '..' segment (a dot may be written as '%2e'), in its path, which URL parsers read differently. This prompt cannot show it exactly, so it shows it without the user name, password, host and port at its start, or as '(not a URL)'. "
