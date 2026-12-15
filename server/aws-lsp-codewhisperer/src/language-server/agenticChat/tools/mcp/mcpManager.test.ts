@@ -6177,6 +6177,66 @@ describe('registry sync of a new version of an installed registry server', () =>
             expect([...approvals][0]).to.match(/^docs-server\|/)
         })
 
+        describe('through the periodic registry update', () => {
+            // The production caller of the sync: a periodic update of a registry that is already active
+            const periodicUpdate = (mgr: any) => {
+                mgr.registryUrlProvided = true
+                mgr.registryService = {
+                    fetchRegistry: async () => ({
+                        servers: [registryServer('1.2.4')],
+                        lastFetched: new Date(),
+                        url: 'https://registry.example.com/registry.json',
+                    }),
+                }
+                return mgr.updateRegistryUrl('https://registry.example.com/registry.json', true)
+            }
+
+            it('keeps the configuration when the prompt cannot be shown, and asks again at the next update', async () => {
+                const mgr = await buildMgr()
+                const running = mgr.mcpServers.get('docs-server')
+                showMessageStub.rejects(new Error('no window'))
+
+                await periodicUpdate(mgr)
+
+                sinon.assert.calledOnce(showMessageStub)
+                expect(mgr.isPeriodicSync).to.be.false
+                expect(mgr.mcpServers.get('docs-server')).to.equal(running)
+                sinon.assert.notCalled(removeServerSpy)
+                sinon.assert.notCalled(addRegistryServerSpy)
+                expect(approvals.size).to.equal(1)
+                expect(mgr.sessionDeniedConsent.size).to.equal(0)
+
+                showMessageStub.resolves({ title: 'Deny' })
+                await periodicUpdate(mgr)
+                sinon.assert.calledTwice(showMessageStub)
+            })
+
+            const changes: Array<[string, (mgr: any) => void]> = [
+                [
+                    'is saved with another configuration',
+                    mgr => mgr.mcpServers.set('docs-server', { ...runningCfg(), env: { DOCS_REGION: 'eu-west-1' } }),
+                ],
+                ['is turned off', mgr => (mgr.mcpServers.get('docs-server').disabled = true)],
+                ['is deleted', mgr => mgr.mcpServers.delete('docs-server')],
+            ]
+            for (const [change, applyChange] of changes) {
+                it(`does not reinstall a server that ${change} while its prompt is open`, async () => {
+                    const mgr = await buildMgr()
+                    showMessageStub.callsFake(async () => {
+                        applyChange(mgr)
+                        return { title: 'Allow for this server' }
+                    })
+
+                    await periodicUpdate(mgr)
+
+                    sinon.assert.calledOnce(showMessageStub)
+                    sinon.assert.notCalled(removeServerSpy)
+                    sinon.assert.notCalled(addRegistryServerSpy)
+                    expect(approvals.size).to.equal(1)
+                })
+            }
+        })
+
         it('keeps the denial after a late Deny to a timed-out sync prompt', async () => {
             const mgr = await buildSyncMgr()
             const clock = sinon.useFakeTimers()
