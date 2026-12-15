@@ -403,7 +403,8 @@ describe('FsReplace Tool', function () {
         })
 
         it('throws and changes nothing when the one match without those characters is not at the exact match', async function () {
-            // Each exact match has a U+FE0F that is removed there; the text without them matches at the emoji
+            // Each exact match has a U+FE0F that is removed there. In the text without them, the one match has a U+FE0F
+            // that belongs to an emoji
             for (const [fileText, oldStr] of [
                 ['b\uFE0F a \u26A0\uFE0F\u200B a', '\uFE0F a'],
                 ['a 1\uFE0Fz a\u200B 1\uFE0F\u20E3', 'a 1\uFE0F'],

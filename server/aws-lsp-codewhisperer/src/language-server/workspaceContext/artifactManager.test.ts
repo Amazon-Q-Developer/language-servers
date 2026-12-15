@@ -23,7 +23,8 @@ describe('ArtifactManager', () => {
     beforeEach(() => {
         // Two workspace folders
         artifactManager = new ArtifactManager({} as Workspace, logging, [proj, projOther])
-        // The directory processing reads the disk, so these tests check only the workspace folder that it gets
+        // The directory processing reads the disk, so these tests stub it and check the arguments that it gets; some
+        // also check the file metadata that is returned
         processDirectory = sinon.stub(artifactManager, 'processDirectory').resolves(new Map())
         processFilesByLanguage = sinon.stub(artifactManager as any, 'processFilesByLanguage').resolves([])
     })
