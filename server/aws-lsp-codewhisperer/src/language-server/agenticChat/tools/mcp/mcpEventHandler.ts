@@ -68,7 +68,11 @@ export class McpEventHandler {
     #shouldDisplayListMCPServers: boolean
     #telemetryController: ChatTelemetryController
     #pendingPermissionConfig: { serverName: string; permission: MCPServerPermission } | undefined
-    #newlyAddedServers: Set<string> = new Set()
+    /**
+     * Servers that the add form added in this session, by name, with the configuration that the add created. A
+     * successful add removes its entry.
+     */
+    #newlyAddedServers: Map<string, MCPServerConfig | undefined> = new Map()
     #fileWatcher: ChokidarFileWatcher
     #folderApprovalsWatcher: ChokidarFileWatcher
     #disposed = false
@@ -782,9 +786,12 @@ export class McpEventHandler {
                     }
                 } else {
                     // A new server takes no name of another server, in any state. The exception is a server that this
-                    // form added in this session and that failed to start, which the user saves again.
+                    // form added in this session and that failed to start, which the user saves again: the server of
+                    // that name still has the configuration that the add created.
+                    const addedConfig = this.#newlyAddedServers.get(values.name)
                     const isFailedAdd = (name: string) =>
-                        this.#newlyAddedServers.has(values.name) &&
+                        addedConfig !== undefined &&
+                        existingServers.get(name) === addedConfig &&
                         McpManager.instance.getServerState(name)?.status === McpServerStatus.FAILED
                     const taken = [values.name, sanitizeName(values.name)].some(
                         name => existingServers.has(name) && !isFailedAdd(name)
@@ -1044,7 +1051,10 @@ export class McpEventHandler {
                     this.#features.logging.error(`McpManager not initialized for addServer: ${error}`)
                     throw error
                 }
-                this.#newlyAddedServers.add(serverName)
+                this.#newlyAddedServers.set(
+                    serverName,
+                    McpManager.instance.getAllServerConfigs().get(sanitizedServerName)
+                )
             }
         } catch (error) {
             this.#features.logging.error(`Failed to enable MCP server: ${error}`)
