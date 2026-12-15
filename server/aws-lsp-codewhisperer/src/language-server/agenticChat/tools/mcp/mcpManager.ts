@@ -116,8 +116,8 @@ function formatConsentPreview(value: string, truncate: boolean = true): string {
 /**
  * The package index variables whose values the prompt shows, matched case-insensitively, with each user name and
  * password that {@link PACKAGE_INDEX_URL_CREDENTIALS} finds replaced by a marker. Every other variable shows its
- * name only, because a value can hold a token. That includes variables
- * that also change where a package is fetched from, such as UV_INDEX, UV_FIND_LINKS and PIP_FIND_LINKS.
+ * name only, because a value can hold a token. That includes variables that also change where a package is fetched
+ * from, such as UV_INDEX, UV_FIND_LINKS and PIP_FIND_LINKS.
  */
 const PACKAGE_INDEX_ENV_VARS = new Set(
     [
@@ -164,9 +164,9 @@ type ConsentPromptAnswer = { outcome: 'allowed' | 'denied' | 'failed'; toolGrant
 const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]{0,63}:\/\/)([^\s/\\?#]*)@/gi
 
 /**
- * The user name and password of a URL anywhere in a package index text, also right after a letter or digit and with
- * a backslash in them: the text from a scheme and '://' to the next '@' with no '/', '?', '#' or whitespace in
- * between. The groups are those of {@link URL_CREDENTIALS}.
+ * The user name and password of a URL in a package index text: the text from a scheme and '://' to the next '@'
+ * with no '/', '?', '#' or whitespace in between. Unlike {@link URL_CREDENTIALS}, the scheme may follow a letter or
+ * digit, and the text may hold a backslash. The groups are those of URL_CREDENTIALS.
  */
 const PACKAGE_INDEX_URL_CREDENTIALS = /([a-z][a-z\d+.-]{0,63}:\/\/)([^\s/?#]*)@/gi
 
