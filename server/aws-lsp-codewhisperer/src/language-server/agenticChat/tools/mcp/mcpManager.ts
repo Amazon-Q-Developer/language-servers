@@ -217,11 +217,26 @@ interface ConsentPreview {
      * URL
      */
     isNotOneUrl?: boolean
+    /** It shows a package index URL whose path, as written, holds a '\' or a dot segment */
+    isPathNotExact?: boolean
 }
 
 /** Whether a preview hides text that the prompt cannot show, so that the prompt cannot offer to allow it */
 function isAmbiguous(preview: ConsentPreview): boolean {
-    return preview.hidesCredential || preview.hidesAuthority || !!preview.isNotOneUrl
+    return preview.hidesCredential || preview.hidesAuthority || !!preview.isNotOneUrl || !!preview.isPathNotExact
+}
+
+/** A path segment that is '.' or '..', with each dot written as '.' or as '%2e' in any case */
+const DOT_SEGMENT = /^(?:\.|%2e){1,2}$/i
+
+/**
+ * Whether a URL path as written, up to its first '?' or '#', holds a '\' or a {@link DOT_SEGMENT}. The WHATWG URL
+ * parser turns such a '\' into '/' in a URL with a special scheme, such as http, https or file, and resolves dot
+ * segments, and not every URL parser does the same.
+ */
+function isPathReadDifferently(writtenPath: string): boolean {
+    const path = writtenPath.split(/[?#]/, 1)[0]
+    return path.includes('\\') || path.split('/').some(segment => DOT_SEGMENT.test(segment))
 }
 
 /**
@@ -271,6 +286,16 @@ function urlWithoutCredentials(text: string): ConsentPreview {
         url = new URL(text)
     } catch {
         return { text: '(not a URL)', hidesCredential: false, hidesAuthority: false, isNotOneUrl: true }
+    }
+    // The serialized URL can show another path than the one written, so such a URL is shown without its authority
+    // and cannot be allowed. With no 'scheme://', the whole text is checked.
+    if (isPathReadDifferently(written ? written[3] : text)) {
+        return {
+            text: written ? `${written[1]}${CREDENTIALS_MARKER}${written[3]}` : '(not a URL)',
+            hidesCredential: false,
+            hidesAuthority: false,
+            isPathNotExact: true,
+        }
     }
     // Both halves are read before either is cleared, and in their escaped form, so isPlainCredential sees the
     // percent escapes that the URL parser preserved
@@ -1308,6 +1333,7 @@ export class McpManager {
                 hidesCredential: urls.some(url => url.hidesCredential),
                 hidesAuthority: urls.some(url => url.hidesAuthority),
                 isNotOneUrl: urls.some(url => url.isNotOneUrl),
+                isPathNotExact: urls.some(url => url.isPathNotExact),
             }
         }
         const packageIndexPreviews = packageIndexes.map(([name, value]) => indexValueWithoutCredentials(name, value))
@@ -1333,6 +1359,7 @@ export class McpManager {
         const hidesCredential = previews.some(preview => preview.hidesCredential)
         const hidesAuthority = previews.some(preview => preview.hidesAuthority)
         const isNotOneUrl = previews.some(preview => preview.isNotOneUrl)
+        const isPathNotExact = previews.some(preview => preview.isPathNotExact)
         const isUvListNotOneUrl = packageIndexes.some(
             ([name], i) => name.toLowerCase() === 'uv_extra_index_url' && !!packageIndexPreviews[i].isNotOneUrl
         )
@@ -1351,6 +1378,12 @@ export class McpManager {
                     `with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it ` +
                     `without the user name, password, host and port at its start, or as '(not a URL)'. `
                   : '') +
+              (isPathNotExact
+                  ? `A package index above has a backslash, or a '.' or '..' segment (a dot may be written as ` +
+                    `'%2e'), in its path, which URL parsers read differently. This prompt cannot show it exactly, ` +
+                    `so it shows it without the user name, password, host and port at its start, or as ` +
+                    `'(not a URL)'. `
+                  : '') +
               `The command that runs would therefore differ from the command above, so this server cannot be ` +
               `allowed here.\n` +
               (cfg.__registryServer__ !== true
@@ -1366,6 +1399,10 @@ export class McpManager {
                           `no whitespace at its ends, or to a list of such URLs where the variable holds a list, ` +
                           `and save it again. Write a local folder as a file:// URL. ` +
                           (isUvListNotOneUrl ? `Separate the URLs of UV_EXTRA_INDEX_URL with spaces. ` : '')
+                        : '') +
+                    (isPathNotExact
+                        ? `Remove the backslash and each '.' or '..' segment from the path of the package index ` +
+                          `URL in the configuration file and save it again. `
                         : '') +
                     `A package index set through an environment variable is checked the same way.\n`
                   : (isRegistryValueAmbiguous
