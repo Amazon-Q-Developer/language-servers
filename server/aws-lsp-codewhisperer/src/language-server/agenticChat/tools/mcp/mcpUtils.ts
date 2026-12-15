@@ -1868,8 +1868,9 @@ function permissionPathKey(configPath: string): string {
 /**
  * True for the global MCP config, agent config, and persona config of the user, which only the user writes. The
  * config loaders and the consent prompt of McpManager use this, so that they agree on which config files are the
- * user's own. It compares the paths as text after path.normalize, and does not follow symbolic links, so it is for
- * paths that the language server builds, such as those of getWorkspaceAgentConfigPaths.
+ * user's own. It compares the paths as text after path.normalize, ignoring case on win32 only, and does not follow
+ * symbolic links, so it is for paths that the language server builds, such as those of
+ * getWorkspaceAgentConfigPaths.
  */
 export function isGlobalConfigPath(configPath: string, homeDir: string): boolean {
     return [
