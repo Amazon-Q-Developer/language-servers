@@ -1371,7 +1371,7 @@ describe('McpEventHandler error handling', () => {
                     },
                 } as any)
 
-            /** Opens the edit form of server a and renames it to b while it changes the transport */
+            /** Opens the edit form of server a, then renames it to b on the form while it changes the transport */
             async function renameAToB() {
                 await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
                 await eventHandler.onMcpServerClick({
