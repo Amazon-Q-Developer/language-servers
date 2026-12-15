@@ -189,10 +189,9 @@ function literalScope(host: string): AddressScope | undefined {
     return addressScope(host)
 }
 
-/** The origin and path of a URL for a log line, without a user name, password, query or fragment */
+/** The origin of a URL for a log line. Any part after the host can hold a token, so only the origin is included. */
 function urlForLog(url: string | URL): string {
-    const parsed = new URL(String(url))
-    return parsed.origin + parsed.pathname
+    return new URL(String(url)).origin
 }
 
 /** The MCP server URL for the OAuth `resource` parameter: a copy without its user name, password and fragment */
@@ -546,7 +545,9 @@ export class OAuthClient {
 
         // Step 4: Fallback to static endpoints
         const base = (rs.origin + rs.pathname).replace(/\/+$/, '')
-        this.logger.warn(`OAuth: all discovery failed, synthesizing endpoints from ${base}`)
+        this.logger.warn(
+            `OAuth: all discovery failed, synthesizing endpoints from the path of the MCP server at ${rs.origin}`
+        )
         return {
             authorization_endpoint: `${base}/authorize`,
             token_endpoint: `${base}/access_token`,
@@ -559,12 +560,22 @@ export class OAuthClient {
      */
     private static async discoverProtectedResourceMetadata(rs: URL): Promise<any | undefined> {
         const pathname = rs.pathname.endsWith('/') ? rs.pathname.slice(0, -1) : rs.pathname
-        const urlsToTry = [new URL(`/.well-known/oauth-protected-resource${pathname}`, rs.origin).toString()]
-        if (pathname && pathname !== '/') {
-            urlsToTry.push(new URL('/.well-known/oauth-protected-resource', rs.origin).toString())
+        const hasPath = pathname !== '' && pathname !== '/'
+        // The kind of each URL names it in the log line, which leaves out the path
+        const urlsToTry = [
+            {
+                url: new URL(`/.well-known/oauth-protected-resource${pathname}`, rs.origin).toString(),
+                kind: hasPath ? 'path-aware' : 'root',
+            },
+        ]
+        if (hasPath) {
+            urlsToTry.push({
+                url: new URL('/.well-known/oauth-protected-resource', rs.origin).toString(),
+                kind: 'root',
+            })
         }
 
-        for (const url of urlsToTry) {
+        for (const { url, kind } of urlsToTry) {
             let prm: any
             try {
                 const resp = await this.discoveryFetch(url, rs, 'resource metadata', {
@@ -581,7 +592,9 @@ export class OAuthClient {
             if (this.resourceMatches(prm?.resource, rs)) {
                 return prm
             }
-            this.logger.info(`OAuth: ignoring the resource metadata at ${url}: its resource is not the MCP server URL`)
+            this.logger.info(
+                `OAuth: ignoring the ${kind} resource metadata at ${urlForLog(url)}: its resource is not the MCP server URL`
+            )
         }
         return undefined
     }
@@ -666,7 +679,7 @@ export class OAuthClient {
             return meta
         }
         this.logger.info(
-            `OAuth: ignoring the authorization server metadata at ${url}: its issuer is not ${urlForLog(issuer)}`
+            `OAuth: ignoring the authorization server metadata at ${urlForLog(url)}: its issuer is not the authorization server it was requested for`
         )
         return undefined
     }

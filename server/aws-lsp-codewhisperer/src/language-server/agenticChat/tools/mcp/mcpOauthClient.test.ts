@@ -2284,6 +2284,8 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
     const server = new URL('https://mcp.example.com/mcp')
     const pathAwarePrm = 'https://mcp.example.com/.well-known/oauth-protected-resource/mcp'
     const rootPrm = 'https://mcp.example.com/.well-known/oauth-protected-resource'
+    const pathAwareIgnored =
+        'OAuth: ignoring the path-aware resource metadata at https://mcp.example.com: its resource is not the MCP server URL'
     let fetchStub: sinon.SinonStub
     let info: sinon.SinonSpy
 
@@ -2339,11 +2341,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 const result = await (OAuthClient as any).discoverProtectedResourceMetadata(server)
 
                 expect(result).to.deep.equal(accepted ? prm : undefined)
-                expect(
-                    info.calledWith(
-                        `OAuth: ignoring the resource metadata at ${pathAwarePrm}: its resource is not the MCP server URL`
-                    )
-                ).to.equal(!accepted)
+                expect(info.calledWith(pathAwareIgnored)).to.equal(!accepted)
             })
         }
 
@@ -2400,7 +2398,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 )
                 expect(
                     info.calledWith(
-                        `OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at ${link} is not the MCP server URL`
+                        'OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at https://meta.example.com is not the MCP server URL'
                     )
                 ).to.equal(!used)
             }
@@ -2416,7 +2414,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             warn = sinon.spy(fakeLogger as any, 'warn')
         })
 
-        /** Every log line, checked for the parts of the MCP server URL that are not its origin and path */
+        /** Every log line, checked for the user name, the password and the query of the MCP server URL */
         function logLines(): string[] {
             const lines = [...info.getCalls(), ...warn.getCalls()].map(call => String(call.args[0]))
             for (const line of lines) {
@@ -2443,9 +2441,9 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             await (OAuthClient as any).discoverAS(serverWithCredentials)
 
             expect(logLines()).to.include.members([
-                `OAuth: ignoring the resource metadata at ${pathAwarePrm}: its resource is not the MCP server URL`,
-                'OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at https://mcp.example.com/prm is not the MCP server URL',
-                'OAuth: ignoring the authorization server metadata at https://mcp.example.com/.well-known/oauth-authorization-server: its issuer is not https://mcp.example.com/',
+                pathAwareIgnored,
+                'OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at https://mcp.example.com is not the MCP server URL',
+                'OAuth: ignoring the authorization server metadata at https://mcp.example.com: its issuer is not the authorization server it was requested for',
             ])
         })
 
@@ -2455,7 +2453,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             await (OAuthClient as any).discoverAS(serverWithCredentials)
 
             expect(logLines()).to.include(
-                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com/prm — '
+                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com — '
             )
         })
 
@@ -2468,7 +2466,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             await (OAuthClient as any).discoverAS(serverWithCredentials)
 
             expect(logLines()).to.include(
-                'OAuth: WWW-Authenticate discovery failed — resource_metadata at https://mcp.example.com/prm lacked authorization_server(s)'
+                'OAuth: WWW-Authenticate discovery failed — resource_metadata at https://mcp.example.com lacked authorization_server(s)'
             )
         })
 
@@ -2486,7 +2484,124 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             await (OAuthClient as any).discoverAS(serverWithCredentials)
 
             expect(logLines()).to.include(
-                'OAuth: no well-known on https://as.example.com/tenant, falling back to static endpoints'
+                'OAuth: no well-known on https://as.example.com, falling back to static endpoints'
+            )
+        })
+    })
+
+    describe('log lines of discovery for an MCP server URL with a path', () => {
+        const serverWithPath = new URL('https://mcp.example.com/s/SECRET/mcp')
+        const pathAwareOfPath = 'https://mcp.example.com/.well-known/oauth-protected-resource/s/SECRET/mcp'
+        // A relative link resolves against the MCP server URL, so it holds the path
+        const linkHeader = { 'www-authenticate': 'Bearer resource_metadata="prm"' }
+        const link = 'https://mcp.example.com/s/SECRET/prm'
+        let warn: sinon.SinonSpy
+        let error: sinon.SinonSpy
+
+        beforeEach(() => {
+            warn = sinon.spy(fakeLogger as any, 'warn')
+            error = sinon.spy(fakeLogger as any, 'error')
+        })
+
+        /** Every info, warn and error line, checked for the path of the MCP server URL */
+        function logLines(): string[] {
+            const lines = [...info.getCalls(), ...warn.getCalls(), ...error.getCalls()].map(call =>
+                String(call.args[0])
+            )
+            for (const line of lines) {
+                expect(line).to.not.include('SECRET')
+            }
+            return lines
+        }
+
+        it('logs ignored path-aware resource metadata with the origin only', async () => {
+            serve({ [pathAwareOfPath]: { resource: 'https://other.example.com/mcp' } })
+
+            await (OAuthClient as any).discoverAS(serverWithPath)
+
+            expect(logLines()).to.include(pathAwareIgnored)
+        })
+
+        it('logs ignored root resource metadata with the origin only', async () => {
+            serve({ [rootPrm]: { resource: 'https://other.example.com/mcp' } })
+
+            await (OAuthClient as any).discoverAS(serverWithPath)
+
+            expect(logLines()).to.include(
+                'OAuth: ignoring the root resource metadata at https://mcp.example.com: its resource is not the MCP server URL'
+            )
+        })
+
+        it('logs the synthesized endpoints with the origin only when every step fails', async () => {
+            serve({})
+
+            const meta = await (OAuthClient as any).discoverAS(serverWithPath)
+
+            // The endpoints keep the path; only the log line leaves it out
+            expect(meta.token_endpoint).to.equal('https://mcp.example.com/s/SECRET/mcp/access_token')
+            expect(logLines()).to.include(
+                'OAuth: all discovery failed, synthesizing endpoints from the path of the MCP server at https://mcp.example.com'
+            )
+        })
+
+        it('logs a failed request for a resource metadata link with the origin only', async () => {
+            serve({}, linkHeader)
+
+            await (OAuthClient as any).discoverAS(serverWithPath)
+
+            expect(fetchStub.getCalls().some(c => c.args[0] === link)).to.be.true
+            expect(logLines()).to.include(
+                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com — '
+            )
+        })
+
+        it('logs resource metadata of a link for another resource with the origin only', async () => {
+            serve({ [link]: { resource: 'https://other.example.com/mcp' } }, linkHeader)
+
+            await (OAuthClient as any).discoverAS(serverWithPath)
+
+            expect(logLines()).to.include(
+                'OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at https://mcp.example.com is not the MCP server URL'
+            )
+        })
+
+        it('logs resource metadata of a link without an authorization server with the origin only', async () => {
+            serve({ [link]: { resource: serverWithPath.href } }, linkHeader)
+
+            await (OAuthClient as any).discoverAS(serverWithPath)
+
+            expect(logLines()).to.include(
+                'OAuth: WWW-Authenticate discovery failed — resource_metadata at https://mcp.example.com lacked authorization_server(s)'
+            )
+        })
+
+        it('logs an authorization server on the MCP server URL with the origin only', async () => {
+            serve(
+                {
+                    [link]: { resource: serverWithPath.href, authorization_servers: [serverWithPath.href] },
+                    'https://mcp.example.com/.well-known/oauth-authorization-server/s/SECRET/mcp': {
+                        issuer: 'https://other.example.com',
+                        authorization_endpoint: 'https://mcp.example.com/authorize',
+                        token_endpoint: 'https://mcp.example.com/token',
+                    },
+                },
+                linkHeader
+            )
+
+            await (OAuthClient as any).discoverAS(serverWithPath)
+
+            expect(logLines()).to.include.members([
+                'OAuth: ignoring the authorization server metadata at https://mcp.example.com: its issuer is not the authorization server it was requested for',
+                'OAuth: no well-known on https://mcp.example.com, falling back to static endpoints',
+            ])
+        })
+
+        it('throws the error of a failed JSON request with the origin only', async () => {
+            serve({})
+
+            await (OAuthClient as any).json(link, serverWithPath, 'resource metadata').then(
+                () => expect.fail('should have thrown'),
+                (e: Error) => expect(e.message).to.equal('HTTP 404@https://mcp.example.com — ')
             )
         })
     })
@@ -2521,7 +2636,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 expect(meta).to.deep.equal(accepted ? { issuer, ...endpoints } : undefined)
                 expect(
                     info.calledWith(
-                        `OAuth: ignoring the authorization server metadata at ${url}: its issuer is not ${new URL(asUrl)}`
+                        'OAuth: ignoring the authorization server metadata at https://auth.example.com: its issuer is not the authorization server it was requested for'
                     )
                 ).to.equal(!accepted)
             })
