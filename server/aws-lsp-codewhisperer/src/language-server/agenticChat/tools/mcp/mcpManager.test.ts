@@ -6510,6 +6510,7 @@ describe('registry sync of a new version of an installed registry server', () =>
             const clock = sinon.useFakeTimers()
             try {
                 const startup = mgr.askForServerConsent('wiki-server', wikiCfg, mgr.consentScope(wikiCfg))
+                const startupSettled = trackSettled(startup)
                 await clock.tickAsync(0)
                 sinon.assert.calledOnce(showMessageStub)
 
@@ -6523,12 +6524,17 @@ describe('registry sync of a new version of an installed registry server', () =>
                 expect(mgr.sessionDeniedConsent.size).to.equal(0)
 
                 answers[0]({ title: 'Deny' })
+                await clock.tickAsync(0)
+                expect(startupSettled()).to.be.true
                 await startup
                 const later = reinstall(mgr)
+                const laterSettled = trackSettled(later)
                 await clock.tickAsync(0)
                 sinon.assert.calledTwice(showMessageStub)
                 expect(showMessageStub.secondCall.args[0].message).to.include('@example/docs-server@1.2.4')
                 answers[1]({ title: 'Deny' })
+                await clock.tickAsync(0)
+                expect(laterSettled()).to.be.true
                 expect(await later).to.be.false
             } finally {
                 clock.restore()
