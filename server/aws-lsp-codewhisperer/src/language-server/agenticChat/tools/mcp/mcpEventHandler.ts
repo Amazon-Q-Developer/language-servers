@@ -786,15 +786,15 @@ export class McpEventHandler {
                     }
                 } else {
                     // A new server takes no name of another server, in any state. The exception is a server that this
-                    // form added in this session and that failed to start, which the user saves again: the server of
+                    // form added in this session and that is not enabled, which the user saves again: the server of
                     // that name still has the configuration that the add created.
                     const addedConfig = this.#newlyAddedServers.get(values.name)
-                    const isFailedAdd = (name: string) =>
+                    const isAddNotEnabled = (name: string) =>
                         addedConfig !== undefined &&
                         existingServers.get(name) === addedConfig &&
-                        McpManager.instance.getServerState(name)?.status === McpServerStatus.FAILED
+                        McpManager.instance.getServerState(name)?.status !== McpServerStatus.ENABLED
                     const taken = [values.name, sanitizeName(values.name)].some(
-                        name => existingServers.has(name) && !isFailedAdd(name)
+                        name => existingServers.has(name) && !isAddNotEnabled(name)
                     )
                     if (taken) {
                         errors.push(`Server name "${values.name}" already exists`)

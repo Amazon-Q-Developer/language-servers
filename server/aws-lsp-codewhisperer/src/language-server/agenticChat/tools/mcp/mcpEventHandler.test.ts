@@ -1625,6 +1625,31 @@ describe('McpEventHandler error handling', () => {
                     sinon.assert.calledTwice(addServer)
                 })
 
+                it('may be saved again under its name after it was added by this form and its consent was denied', async () => {
+                    const configs = new Map<string, MCPServerConfig>()
+                    await setupServers(configs, {})
+                    const mgr = McpManager.instance
+                    sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
+                    sinon.stub(mgr, 'removeServerFromConfigFile').resolves()
+                    // A Deny leaves the server in memory as DISABLED, with the reason that the form shows
+                    const addServer = sinon.stub(mgr, 'addServer').callsFake(async () => {
+                        configs.set('a', serverA)
+                        mgr.getAllServerStates().set('a', {
+                            status: McpServerStatus.DISABLED,
+                            toolsCount: 0,
+                            lastError: 'consent not granted',
+                        })
+                    })
+
+                    const denied: any = await addAs('a')
+                    const again: any = await addAs('a')
+
+                    expect(denied.id).to.equal('add-new-mcp')
+                    expect(denied.header.status.title).to.equal('consent not granted')
+                    sinon.assert.calledTwice(addServer)
+                    expect(again.header.status.title).to.equal('consent not granted')
+                })
+
                 it('is refused under the name of a failed add after another config file loaded a failed server of that name', async () => {
                     const configs = new Map<string, MCPServerConfig>()
                     await setupServers(configs, {})
