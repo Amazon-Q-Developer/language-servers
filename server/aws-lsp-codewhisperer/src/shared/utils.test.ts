@@ -31,7 +31,6 @@ import {
     sanitizeInputWithOffsets,
     hasRemovedCharacters,
     sanitizeRequestInput,
-    restoreSanitizedLines,
     createLineRestorer,
     isUsingIAMAuth,
     getBearerTokenFromProviderWithType,
@@ -1419,14 +1418,15 @@ describe('hasRemovedCharacters', () => {
     })
 })
 
-describe('restoreSanitizedLines', () => {
+describe('the text of createLineRestorer', () => {
     const original = 'const who = "\u{1F469}\u200D\u{1F4BB}"\r\nconst word = "co\u00ADop"\r\nconst n = 1\r\n'
+    const restoreText = (output: string, from: string) => createLineRestorer(from)(output).text
 
     it('restores the invisible characters of lines that are unchanged', () => {
         const output = 'const who = "\u{1F469}\u{1F4BB}"\nconst word = "coop"\n'
 
         assert.strictEqual(
-            restoreSanitizedLines(output, original),
+            restoreText(output, original),
             'const who = "\u{1F469}\u200D\u{1F4BB}"\nconst word = "co\u00ADop"\n'
         )
     })
@@ -1434,21 +1434,21 @@ describe('restoreSanitizedLines', () => {
     it('inserts nothing in changed lines and leaves lines without invisible characters as they are', () => {
         const output = 'const who = "\u{1F469}\u{1F4BB}!"\nconst words = "coop"\nconst n = 1'
 
-        assert.strictEqual(restoreSanitizedLines(output, original), output)
+        assert.strictEqual(restoreText(output, original), output)
     })
 
     it('leaves a line as it is when two different original lines have its sanitized form', () => {
         const output = 'x = "ab"\n'
 
-        assert.strictEqual(restoreSanitizedLines(output, 'x = "a\u200Bb"\nx = "a\u200Cb"\n'), output)
-        assert.strictEqual(restoreSanitizedLines(output, 'x = "a\u200Bb"\nx = "ab"\n'), output)
-        assert.strictEqual(restoreSanitizedLines(output, 'x = "a\u200Bb"\nx = "a\u200Bb"\n'), 'x = "a\u200Bb"\n')
+        assert.strictEqual(restoreText(output, 'x = "a\u200Bb"\nx = "a\u200Cb"\n'), output)
+        assert.strictEqual(restoreText(output, 'x = "a\u200Bb"\nx = "ab"\n'), output)
+        assert.strictEqual(restoreText(output, 'x = "a\u200Bb"\nx = "a\u200Bb"\n'), 'x = "a\u200Bb"\n')
     })
 
     it('leaves blank lines as they are', () => {
         const output = 'a\n\n  \nb'
 
-        assert.strictEqual(restoreSanitizedLines(output, 'a\n\u200B\n  \u00AD\nb'), output)
+        assert.strictEqual(restoreText(output, 'a\n\u200B\n  \u00AD\nb'), output)
     })
 })
 

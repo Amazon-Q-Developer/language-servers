@@ -821,11 +821,6 @@ export function createLineRestorer(original: string): (output: string, keep?: nu
     }
 }
 
-/** `createLineRestorer(original)(output).text` */
-export function restoreSanitizedLines(output: string, original: string): string {
-    return createLineRestorer(original)(output).text
-}
-
 /**
  * `keys` without the characters that `sanitizeInput` removes. A key that changes, and would then equal another key,
  * shows those characters as visible text such as <U+200B> instead, so that no value replaces another one.
