@@ -611,6 +611,8 @@ describe('OAuthClient request connections', function () {
         assert.equal(captured?.options.host, undefined)
         assert.equal(typeof captured?.options.lookup, 'function')
         assert.equal(captured?.options.agent, false)
+        // Not set, so the request keeps Node's default certificate check
+        assert.equal(captured?.options.rejectUnauthorized, undefined)
     })
 
     describe('connectLookup()', () => {
@@ -867,8 +869,13 @@ describe('OAuthClient scope of the MCP server', function () {
         ])
     })
 
-    it('counts a host name as public when its certificate does not match, with NODE_TLS_REJECT_UNAUTHORIZED=0', async () => {
+    it('counts a host name as public when its self-signed certificate fails the check, with NODE_TLS_REJECT_UNAUTHORIZED=0', async () => {
         const tlsServer = tls.createServer(selfSignedCertificate('other.example.test'), socket => socket.end())
+        let tlsConnections = 0
+        tlsServer.on('connection', (socket: net.Socket) => {
+            tlsConnections++
+            socket.on('error', () => {})
+        })
         await new Promise<void>(resolve => tlsServer.listen(0, '127.0.0.1', resolve))
         const before = process.env.NODE_TLS_REJECT_UNAUTHORIZED
         process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
@@ -877,6 +884,11 @@ describe('OAuthClient scope of the MCP server', function () {
             const tlsPort = (tlsServer.address() as AddressInfo).port
 
             assert.equal(await serverScope(`https://mcp.example.test:${tlsPort}/mcp`), 'public')
+            assert.equal(tlsConnections, 1)
+            assert.equal(connections, 0)
+            assert.deepEqual(scopeLogLines(), [
+                `OAuth: the MCP server at https://mcp.example.test:${tlsPort} counts as public, from a failed or timed-out TLS check`,
+            ])
         } finally {
             if (before === undefined) {
                 delete process.env.NODE_TLS_REJECT_UNAUTHORIZED
@@ -1476,5 +1488,6 @@ describe('OAuthClient sign-in for an MCP server URL with a user name and passwor
         sinon.assert.calledOnce(showDocument)
         const opened = new URL(showDocument.firstCall.args[0].uri)
         assert.equal(opened.origin + opened.pathname, `http://127.0.0.1:${port}/authorize`)
+        assert.equal(opened.searchParams.get('resource'), `http://127.0.0.1:${port}/mcp`)
     })
 })
