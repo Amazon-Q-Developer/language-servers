@@ -76,9 +76,22 @@ async function returnCheckedPath(_workspace: unknown, _logging: unknown, configP
     return configPath
 }
 
-/** Waits until the servers that discovery left waiting for a consent prompt have started or stopped */
+/**
+ * Waits until every server init mutex that exists when it is called is unlocked, such as the mutex of a start that
+ * waits for a consent prompt
+ */
 async function waitForServerStarts(mgr: any): Promise<void> {
     await Promise.all([...mgr.serverInitMutexes.values()].map((mutex: any) => mutex.waitForUnlock()))
+}
+
+/** Whether the promise has settled. A test checks it before an await, so a wait that never ends fails the test */
+function trackSettled(promise: Promise<unknown>): () => boolean {
+    let settled = false
+    promise.then(
+        () => (settled = true),
+        () => (settled = true)
+    )
+    return () => settled
 }
 
 function stubInitOneServer(): sinon.SinonStub {
@@ -1534,9 +1547,14 @@ describe('server changes with a config write that is refused or fails', () => {
         it('leaves the agent config and the server when the write is refused', async () => {
             const { mgr, cfg, statusEvents, agentConfigBefore } = await startManager()
             refuse(checkAgentConfigWriteStub, 'x.json')
+            const errorLog = sinon.spy(features.logging, 'error')
 
             await mgr.removeServerFromConfigFile('srv')
 
+            sinon.assert.calledOnce(errorLog)
+            expect(errorLog.firstCall.args[0]).to.equal(
+                `Error removing server 'srv' from agent config file: ${new mcpUtils.ConfigWriteRefusedError(reason)}`
+            )
             // The write check of the server's file refused
             sinon.assert.calledOnceWithExactly(checkAgentConfigWriteStub, sinon.match.any, sinon.match.any, 'x.json')
             expect(await checkAgentConfigWriteStub.firstCall.returnValue.catch((e: Error) => e)).to.be.instanceOf(
@@ -2924,7 +2942,7 @@ describe('discovery while a server waits for a consent prompt', () => {
         } catch {}
     })
 
-    it('starts the other servers in batches and finishes without waiting for the prompt', async () => {
+    it('starts the other servers at most five at a time and finishes without waiting for the prompt', async () => {
         const names = Array.from({ length: 7 }, (_, i) => `svc${i + 1}`)
         // svc1 needs a prompt, svc2-svc4 have approvals, svc5-svc7 come from the global config
         const cfgs = new Map<string, MCPServerConfig>(
@@ -2987,7 +3005,7 @@ describe('discovery while a server waits for a consent prompt', () => {
         for (const name of names.slice(1)) {
             expect(mgr.getServerState(name)?.status, name).to.equal(McpServerStatus.ENABLED)
         }
-        // The six servers start in a batch of five and a batch of one
+        // The six servers connect at most five at a time
         expect(mostConnecting).to.equal(5)
         // The permission setup after the start loop ran for every server
         expect([...mgr.mcpServerPermissions.keys()]).to.have.members(names)
@@ -3887,7 +3905,10 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
             expect(approved.outcome).to.equal('approved')
             expect(showMessageStub.callCount).to.equal(1)
+            const promptedSettled = trackSettled(prompted)
             answers[0]({ title: 'Deny' })
+            await settle()
+            expect(promptedSettled()).to.be.true
             await prompted
         })
 
@@ -3896,9 +3917,14 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
             const first = ask(mgr, 'svc1')
             const again = ask(mgr, 'svc1')
+            const firstSettled = trackSettled(first)
+            const againSettled = trackSettled(again)
             await settle()
             answers[0]({ title: 'Deny' })
+            await settle()
 
+            expect(firstSettled()).to.be.true
+            expect(againSettled()).to.be.true
             expect((await first).outcome).to.equal('denied')
             expect((await again).outcome).to.equal('denied')
             expect(showMessageStub.callCount).to.equal(1)
@@ -3918,10 +3944,13 @@ describe('consent gate for workspace-scoped MCP servers', () => {
                 const saved = mgr.initOneServerInternal('svc3', cfgOf('svc3'), AuthIntent.Interactive, {
                     fromUserAction: true,
                 })
+                const savedSettled = trackSettled(saved)
                 await clock.tickAsync(0)
                 expect(showMessageStub.callCount).to.equal(2)
                 expect(showMessageStub.secondCall.args[0].message).to.include('Server: svc3\n')
                 answers[1]({ title: 'Deny' })
+                await clock.tickAsync(0)
+                expect(savedSettled()).to.be.true
                 await saved
 
                 await clock.tickAsync(59_999)
@@ -3931,9 +3960,15 @@ describe('consent gate for workspace-scoped MCP servers', () => {
                 expect(showMessageStub.thirdCall.args[0].message).to.include('Server: svc2\n')
 
                 // The first prompt stays open, and its answer still counts
+                const firstSettled = trackSettled(first)
+                const secondSettled = trackSettled(second)
                 answers[0]({ title: 'Allow for this server' })
+                await clock.tickAsync(0)
+                expect(firstSettled()).to.be.true
                 expect((await first).outcome).to.equal('allowed')
                 answers[2]({ title: 'Deny' })
+                await clock.tickAsync(0)
+                expect(secondSettled()).to.be.true
                 expect((await second).outcome).to.equal('denied')
             } finally {
                 clock.restore()
@@ -3968,9 +4003,15 @@ describe('consent gate for workspace-scoped MCP servers', () => {
                 expect(showMessageStub.callCount).to.equal(2)
                 expect(showMessageStub.secondCall.args[0].message).to.include('Server: svc2\n')
 
+                const enablingSettled = trackSettled(enabling)
+                const startedSettled = trackSettled(started)
                 answers[1]({ title: 'Deny' })
+                await clock.tickAsync(0)
+                expect(enablingSettled()).to.be.true
                 await enabling
                 answers[0]({ title: 'Deny' })
+                await clock.tickAsync(0)
+                expect(startedSettled()).to.be.true
                 await started
             } finally {
                 clock.restore()
@@ -4344,6 +4385,13 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
             answerPrompts({ title: 'Deny' })
             await discovery
+            // Discovery does not wait for the servers that wait for a prompt; the prompt of svc is the sixth
+            for (let i = 0; i < 1000 && showMessageStub.callCount < 6; i++) {
+                await new Promise(resolve => setImmediate(resolve))
+            }
+            await waitForServerStarts(mgr)
+            expect(showMessageStub.callCount).to.equal(6)
+            expect(showMessageStub.lastCall.args[0].message).to.include('Server: svc\n')
             expect(mgr.requiresApproval('svc', 'write_file')).to.be.true
         })
     })
@@ -5099,13 +5147,17 @@ describe('consent gate for MCP registry servers', () => {
         })
     }
 
-    // Each character that can make hidden text shell syntax, as written and percent-encoded, and percent escapes that
-    // cannot be decoded
+    // Each character that can make hidden text shell syntax, as written and percent-encoded, except '\' and
+    // whitespace, which reach the credential check only percent-encoded (other rules handle them as written); and
+    // percent escapes that cannot be decoded
     const notPlainCredentials = [
         ...[...'$`(){};|&<>\'"'].flatMap(char => [
             `index-user${char}x`,
             `index-user%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}x`,
         ]),
+        'index-user%5Cx',
+        'index-user%20x',
+        'index-user%09x',
         'index-user%zz',
         'index-user%E0%A4%A',
     ]
@@ -5409,7 +5461,7 @@ describe('consent gate for MCP registry servers', () => {
 
     for (const [kind, configPath] of [
         ['a registry server', globalAgent],
-        ['a server from a workspace config', '/tmp/ws-a/.amazonq/agents/default.json'],
+        ['a registry server in a workspace agent config', '/tmp/ws-a/.amazonq/agents/default.json'],
     ]) {
         it(`shows hidden characters of the server name as escapes for ${kind}`, async () => {
             const mgr = await buildMgr()
@@ -5711,7 +5763,7 @@ describe('consent gate for MCP registry servers', () => {
 
     for (const [kind, configPath] of [
         ['a registry server', globalAgent],
-        ['a server from a workspace config', '/tmp/ws-a/.amazonq/agents/default.json'],
+        ['a registry server in a workspace agent config', '/tmp/ws-a/.amazonq/agents/default.json'],
     ]) {
         it(`shows a package index that is not a URL as a placeholder for ${kind}`, async () => {
             const mgr = await buildMgr()
@@ -5843,7 +5895,7 @@ describe('consent gate for MCP registry servers', () => {
 
     for (const [kind, configPath] of [
         ['a registry server', globalAgent],
-        ['a server from a workspace config', '/tmp/ws-a/.amazonq/agents/default.json'],
+        ['a registry server in a workspace agent config', '/tmp/ws-a/.amazonq/agents/default.json'],
     ]) {
         it(`does not start ${kind} when the consent prompt cannot be shown`, async () => {
             const mgr = await buildMgr()
@@ -6108,6 +6160,7 @@ describe('registry sync of a new version of an installed registry server', () =>
             running.disabled = true
             return { title: 'Allow for this server' }
         })
+        const approvedBefore = [...approvals]
 
         const updated = await (mgr as any).checkAndUpdateVersion(
             'docs-server',
@@ -6119,6 +6172,8 @@ describe('registry sync of a new version of an installed registry server', () =>
         expect(updated).to.be.false
         sinon.assert.notCalled(removeServerSpy)
         sinon.assert.notCalled(addRegistryServerSpy)
+        sinon.assert.notCalled(require('./mcpConsentStore').recordApproval)
+        expect([...approvals]).to.deep.equal(approvedBefore)
     })
 
     for (const periodic of [false, true]) {
@@ -6312,8 +6367,8 @@ describe('registry sync of a new version of an installed registry server', () =>
             expect(settled).to.be.false
             // Past the timeout, the unanswered prompt counts as a denial
             await clock.tickAsync(2)
-            expect(await reinstall).to.be.false
             expect(settled).to.be.true
+            expect(await reinstall).to.be.false
         } finally {
             clock.restore()
         }
@@ -6347,18 +6402,33 @@ describe('registry sync of a new version of an installed registry server', () =>
     it('does not open a second prompt in the same session after a periodic sync prompt timed out', async () => {
         const mgr = await buildMgr()
         ;(mgr as any).isPeriodicSync = true
+        let failFirstPrompt!: (error: Error) => void
         showMessageStub.returns(new Promise(() => {}))
+        showMessageStub.onFirstCall().returns(new Promise((_, reject) => (failFirstPrompt = reject)))
 
         const clock = sinon.useFakeTimers()
         try {
-            const first = (mgr as any).reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
+            // The fake clock passes the sync timeout, so a prompt or a wait here fails the test instead of hanging it
+            let firstSettled = false
+            const first = (mgr as any)
+                .reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
+                .finally(() => (firstSettled = true))
             await clock.tickAsync(60_001)
+            expect(firstSettled).to.be.true
             expect(await first).to.be.false
             sinon.assert.calledOnce(showMessageStub)
 
-            // A later periodic sync of the same version must honour the "won't be asked again" promise
-            const second = (mgr as any).reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
+            // The timed-out prompt now ends with an error, which records nothing and leaves no prompt open, so
+            // only the session denial of the timeout keeps the next sync from asking
+            failFirstPrompt(new Error('no window'))
+            await clock.tickAsync(0)
+            expect((mgr as any).openConsentPrompts.size).to.equal(0)
+            let secondSettled = false
+            const second = (mgr as any)
+                .reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
+                .finally(() => (secondSettled = true))
             await clock.tickAsync(60_001)
+            expect(secondSettled).to.be.true
             expect(await second).to.be.false
             sinon.assert.calledOnce(showMessageStub)
         } finally {
@@ -6466,7 +6536,9 @@ describe('registry sync of a new version of an installed registry server', () =>
 
                 await clock.tickAsync(59_999)
                 expect(mgr.sessionDeniedConsent.size).to.equal(1)
+                const syncSettled = trackSettled(sync)
                 await clock.tickAsync(1)
+                expect(syncSettled()).to.be.true
                 await sync
                 expect(mgr.sessionDeniedConsent.size).to.equal(2)
             } finally {
@@ -6481,7 +6553,9 @@ describe('registry sync of a new version of an installed registry server', () =>
             const clock = sinon.useFakeTimers()
             try {
                 const first = reinstall(mgr)
+                const firstSettled = trackSettled(first)
                 await clock.tickAsync(60_001)
+                expect(firstSettled()).to.be.true
                 expect(await first).to.be.false
                 expect(mgr.sessionDeniedConsent.size).to.equal(1)
 
@@ -6576,7 +6650,9 @@ describe('registry sync of a new version of an installed registry server', () =>
             const clock = sinon.useFakeTimers()
             try {
                 const first = reinstall(mgr)
+                const firstSettled = trackSettled(first)
                 await clock.tickAsync(60_001)
+                expect(firstSettled()).to.be.true
                 expect(await first).to.be.false
                 answers[0]({ title: 'Deny' })
                 await clock.tickAsync(0)
@@ -6769,7 +6845,9 @@ describe('a late Allow of a new registry version, with the real consent store', 
         const clock = sinon.useFakeTimers()
         try {
             const first = mgr.reinstallServer('docs-server', 'docs-server', registryServer('1.2.4'))
+            const firstSettled = trackSettled(first)
             await clock.tickAsync(60_001)
+            expect(firstSettled()).to.be.true
             expect(await first).to.be.false
             answers[0]({ title: 'Allow for this server' })
             await clock.tickAsync(0)
@@ -6848,13 +6926,14 @@ describe('approval of a registry server from the install preview, with the real 
         sinon.assert.notCalled(showMessageRequest)
 
         const changed = { ...started, url: 'https://mcp.other.example.com/docs' }
+        mgr.mcpServers.set(mcpUtils.sanitizeName(registryName), changed)
         await mgr.initOneServerInternal(mcpUtils.sanitizeName(registryName), changed)
         sinon.assert.calledOnce(showMessageRequest)
+        expect(mgr.getServerState(mcpUtils.sanitizeName(registryName))?.status).to.equal(McpServerStatus.DISABLED)
     })
 
     it('checks a registry server that the loader reads, before discoverAllServers starts it', async () => {
-        // A home folder with a drive on Windows, as a real one has: the loader reads a path without a
-        // drive, such as \home\testuser\..., as the UNC path \\home\testuser\...
+        // On Windows, path.resolve gives the home folder a drive, as a real home folder has
         const home = require('path').resolve('/home/testuser')
         const globalAgent = mcpUtils.getGlobalAgentConfigPath(home)
         const files = new Map<string, string>([
@@ -7243,7 +7322,7 @@ describe('workspace trust for stdio MCP servers', () => {
         expect(maxActive).to.equal(5)
     })
 
-    it('starts the other held servers in batches and returns while a consent prompt is unanswered', async () => {
+    it('starts the other held servers at most five at a time and returns while a consent prompt is unanswered', async () => {
         const mgr = await buildMgr('restricted')
         // Discovery of no servers sets up the tool permissions that a started server reads
         await mgr.discoverAllServers()
@@ -7286,7 +7365,7 @@ describe('workspace trust for stdio MCP servers', () => {
         for (const name of names.slice(1)) {
             expect(mgr.getServerState(name)?.status, name).to.equal(McpServerStatus.ENABLED)
         }
-        // s2-s7 start in a batch of five and a batch of one
+        // s2-s7 connect at most five at a time
         expect(mostConnecting).to.equal(5)
     })
 
