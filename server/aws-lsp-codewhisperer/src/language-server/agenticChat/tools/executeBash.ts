@@ -226,8 +226,8 @@ export function windowsCommandWords(command: string): string[] | undefined {
 
 /**
  * True when a segment of a Windows path, other than `.` and `..`, ends in a period or a space, as in
- * `.env.`, `".env "`, or `app.\.env`. Windows can remove those characters when it opens the path, so
- * the path that opens can differ from the path that was checked.
+ * `.env.`, `.env` followed by a space, or `app.\.env`. Windows can remove those characters when it
+ * opens the path, so the path that opens can differ from the path that was checked.
  *
  * The function is platform-independent so it can be unit-tested on any host; the caller applies it
  * only on Windows.

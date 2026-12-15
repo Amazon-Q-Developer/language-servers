@@ -1890,11 +1890,11 @@ describe('isRemoteWindowsPath (UNC and device paths that are not checked on disk
 describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
     // These forms change the approval decision only on Windows, where cmd.exe runs the raw command.
     // IS_WINDOWS_PLATFORM is read when executeBash loads, and this suite uses the module as loaded, so
-    // it is skipped on other hosts. The detection functions are covered on every platform by the
-    // suites above, and the link checks by the suite below. Each case calls
-    // requiresAcceptance or linksToRemoteWindowsPath, and no command runs. The workspace is a real temporary folder and the
-    // cwd is the workspace, so the control cases run without approval: a prompt in another case
-    // comes from its path, not from a workspace or cwd that the check cannot find.
+    // it is skipped on other hosts. The suites above cover the detection functions on every host, and
+    // the suite below covers the link checks on other hosts. Most cases call requiresAcceptance with the
+    // workspace as the cwd, two call linksToRemoteWindowsPath, and no command runs. The workspace is a
+    // real temporary folder, so the control cases run without approval: a prompt in another case comes
+    // from its path or cwd, not from a workspace or cwd that the check cannot find.
     let features: TestFeatures
     let root: string
     let ws: string
