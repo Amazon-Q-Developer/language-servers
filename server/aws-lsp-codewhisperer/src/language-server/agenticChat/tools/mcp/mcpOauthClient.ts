@@ -423,7 +423,7 @@ export class OAuthClient {
 
     /**
      * The endpoints pinned at the last sign-in, or undefined when none were pinned (a token cached before
-     * pinning existed) or when the pinned token endpoint is not secure.
+     * pinning existed) or when the pinned token endpoint fails validateTokenEndpoint.
      */
     private static async readPinnedMeta(metaPath: string): Promise<Meta | undefined> {
         const pinned = await this.read<Meta>(metaPath)
@@ -725,7 +725,7 @@ export class OAuthClient {
             throw new Error('OAuth: AS does not support dynamic registration')
         }
         // The registration endpoint is server-supplied via discovery; require a secure transport.
-        this.assertSecureEndpoint(meta.registration_endpoint, 'registration endpoint')
+        this.assertSignInEndpoint(meta.registration_endpoint, 'registration endpoint')
 
         // Let the server decide token_endpoint_auth_method and scope
         const body = {
@@ -795,7 +795,8 @@ export class OAuthClient {
         server: http.Server
     ): Promise<Token> {
         this.validateTokenEndpoint(meta.token_endpoint)
-        // Check the token endpoint before the browser opens, so that a sign-in that cannot finish does not start
+        // Check the token endpoint before the browser opens, so that a sign-in does not start with one that these
+        // checks refuse
         await this.assertAllowedTarget(new URL(meta.token_endpoint), rs, 'token endpoint')
         const DEFAULT_PKCE_TIMEOUT_MS = 90_000
 
@@ -981,7 +982,7 @@ export class OAuthClient {
      * Require HTTPS for remote endpoints while retaining the OAuth loopback exception for local development.
      */
     private static validateTokenEndpoint(endpoint: string): void {
-        this.assertSecureEndpoint(endpoint, 'token endpoint')
+        this.assertSignInEndpoint(endpoint, 'token endpoint')
     }
 
     /**
@@ -992,7 +993,19 @@ export class OAuthClient {
      * URL for the caller.
      */
     private static validateAuthorizationEndpoint(endpoint: string): URL {
-        return this.assertSecureEndpoint(endpoint, 'authorization endpoint')
+        return this.assertSignInEndpoint(endpoint, 'authorization endpoint')
+    }
+
+    /**
+     * assertSecureEndpoint for an authorization, token or registration endpoint, which also refuses a URL with a user
+     * name or password. Returns the parsed URL.
+     */
+    private static assertSignInEndpoint(endpoint: string, label: string): URL {
+        const url = this.assertSecureEndpoint(endpoint, label)
+        if (url.username || url.password) {
+            throw new Error(`OAuth: the ${label} URL must not include a user name or password`)
+        }
+        return url
     }
 
     /**
