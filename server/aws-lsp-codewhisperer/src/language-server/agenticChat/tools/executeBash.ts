@@ -247,8 +247,8 @@ const plainWindowsCommandPattern = /^[A-Za-z0-9 \t._\-/\\]*$/
 
 /**
  * True when a Windows path has a `:` other than the colon of a leading drive letter, as in `.env::$DATA`
- * or `notes.txt:x`. Windows reads the text after such a colon as a stream name, so the file that opens
- * can differ from the name that was checked.
+ * or `notes.txt:x`. Windows can read the text after such a colon as a stream name, so the file that
+ * opens can differ from the name that was checked.
  *
  * The function is platform-independent so it can be unit-tested on any host; the caller applies it
  * only on Windows.
@@ -598,8 +598,9 @@ export class ExecuteBash {
                 // own gets the out-of-workspace warning
                 const cwdWarning =
                     cwdNeedingApproval || !params.cwd ? { warning: outOfWorkspaceWarningmessage } : undefined
-                // cmd.exe reads the command name as written. Ask unless the line starts with the name that shlex
-                // read, followed by a space, a tab, a comma, a semicolon, an equals sign or the end: with a quote or
+                // cmd.exe reads the command name as written. Ask unless the line, after spaces and tabs, starts with
+                // the name that shlex read, followed by a space, a tab, a comma, a semicolon, an equals sign or the
+                // end: with a quote or
                 // a backslash in or before the name (for example `"type"` or `ty\pe`), cmd.exe can read another
                 // name than shlex, and cmd.exe /c can remove the first and the last quote of a line that starts
                 // with one.
@@ -803,7 +804,7 @@ export class ExecuteBash {
      * word that is not also a shlex token goes through the path checks, because the loop over the
      * tokens already checked the others. A word with a segment that ends in a period or a space, or with a
      * stream name, always needs approval (see {@link hasWindowsTrailingDotOrSpace} and
-     * {@link hasWindowsStreamName}).
+     * {@link hasWindowsStreamName}), and so does a word after the name of `dir` or `type` that starts with `-`.
      */
     private async windowsWordsApproval(
         command: string,
@@ -816,8 +817,14 @@ export class ExecuteBash {
             return { requiresAcceptance: true, commandCategory }
         }
         const checkedTokens = new Set(tokens)
-        for (const word of words) {
+        // `dir` and `type` take switches only after `/`, so for them a word that starts with `-` is a file name,
+        // which the path checks do not check (they skip a word that starts with `-` as a flag)
+        const isBuiltInLine = words.length > 0 && windowsBuiltinReadOnlyCommands.has(words[0])
+        for (const [index, word] of words.entries()) {
             if (hasWindowsTrailingDotOrSpace(word) || hasWindowsStreamName(word)) {
+                return { requiresAcceptance: true, commandCategory }
+            }
+            if (isBuiltInLine && index > 0 && word.startsWith('-')) {
                 return { requiresAcceptance: true, commandCategory }
             }
             if (checkedTokens.has(word)) {
