@@ -3640,6 +3640,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         showMessageStub.rejects(new Error('client does not support prompts'))
         const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
 
+        ;(mgr as any).mcpServers.set('svc', cfg)
         await (mgr as any).initOneServerInternal('svc', cfg)
 
         expect(connectStub.called).to.be.false
@@ -3656,6 +3657,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         showMessageStub.onSecondCall().resolves({ title: 'Deny' })
         const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
 
+        ;(mgr as any).mcpServers.set('svc', cfg)
         await (mgr as any).initOneServerInternal('svc', cfg)
 
         expect(connectStub.called).to.be.false
@@ -3672,6 +3674,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         showMessageStub.resolves({ title: 'Deny' })
         const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
         try {
+            ;(mgr as any).mcpServers.set('svc', cfg)
             await (mgr as any).initOneServerInternal('svc', cfg)
         } catch {}
         expect(setStateSpy.calledWith('svc', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
@@ -4313,6 +4316,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         }
 
         try {
+            ;(mgr as any).mcpServers.set('svc', cfg)
             await (mgr as any).initOneServerInternal('svc', cfg)
         } catch {}
 
@@ -4519,6 +4523,44 @@ describe('consent gate for workspace-scoped MCP servers', () => {
             })
         }
 
+        for (const [answer, respond] of [
+            ['Allow', async () => ({ title: 'Allow for this server' })],
+            ['Deny', async () => ({ title: 'Deny' })],
+            [
+                'a failed prompt',
+                async () => {
+                    throw new Error('no window')
+                },
+            ],
+        ] as const) {
+            it(`changes nothing after ${answer} when a server with a tool grant is deleted while its prompt is open`, async () => {
+                const mgr = await buildMgr()
+                const start = sinon.stub(mgr as any, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
+                ;(mgr as any).agentConfig = { allowedTools: ['@svc/t'] }
+                const cfg = startedCfg()
+                ;(mgr as any).mcpServers.set('svc', cfg)
+                const statusEvents: string[] = []
+                mgr.events.on(MCP_SERVER_STATUS_CHANGED, (server: string) => statusEvents.push(server))
+                showMessageStub.callsFake(async () => {
+                    // What removeServer changes in memory: the server, its tools entries and its state
+                    ;(mgr as any).mcpServers.delete('svc')
+                    ;(mgr as any).agentConfig = { allowedTools: [] }
+                    ;(mgr as any).mcpServerStates.delete('svc')
+                    return respond()
+                })
+
+                await (mgr as any).initOneServer('svc', cfg)
+
+                sinon.assert.calledOnce(showMessageStub)
+                expect(showMessageStub.firstCall.args[0].message).to.include('"t"')
+                expect((mgr as any).mcpServerStates.has('svc')).to.be.false
+                expect(statusEvents).to.be.empty
+                sinon.assert.notCalled(recordApprovalStub)
+                sinon.assert.notCalled(start)
+                expect((mgr as any).consentedToolGrants.has('svc')).to.be.false
+            })
+        }
+
         it('starts the server and records the approval when nothing changed while the prompt was open', async () => {
             const mgr = await buildMgr()
             const start = sinon.stub(mgr as any, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
@@ -4565,6 +4607,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
                 return { title: 'Deny' }
             })
             const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
+            ;(mgr as any).mcpServers.set('svc', cfg)
             await (mgr as any).initOneServerInternal('svc', cfg)
 
             expect(stoppedBeforePrompt).to.be.true
@@ -4729,6 +4772,7 @@ describe('consent gate for MCP registry servers', () => {
         showMessageStub.resolves({ title: 'Deny' })
         const cfg = localCfg()
 
+        ;(mgr as any).mcpServers.set('docs-server', cfg)
         await (mgr as any).initOneServerInternal('docs-server', cfg)
 
         expect(showMessageStub.calledOnce).to.be.true
@@ -4946,6 +4990,7 @@ describe('consent gate for MCP registry servers', () => {
                 __registryServer__: true,
             }
 
+            ;(mgr as any).mcpServers.set('docs-server', cfg)
             await (mgr as any).initOneServerInternal('docs-server', cfg)
 
             const request = showMessageStub.firstCall.args[0]
@@ -5044,6 +5089,7 @@ describe('consent gate for MCP registry servers', () => {
             __registryServer__: true,
         }
 
+        ;(mgr as any).mcpServers.set('docs-server', cfg)
         await (mgr as any).initOneServerInternal('docs-server', cfg)
 
         expect(showMessageStub.calledOnce).to.be.true
@@ -5709,7 +5755,9 @@ describe('consent gate for MCP registry servers', () => {
             const mgr = await buildMgr()
             showMessageStub.rejects(new Error('no window'))
 
-            await (mgr as any).initOneServerInternal('docs-server', { ...localCfg(), __configPath__: configPath })
+            const cfg: MCPServerConfig = { ...localCfg(), __configPath__: configPath }
+            ;(mgr as any).mcpServers.set('docs-server', cfg)
+            await (mgr as any).initOneServerInternal('docs-server', cfg)
 
             expect(setStateSpy.calledWith('docs-server', McpServerStatus.FAILED, 0, 'consent prompt failed')).to.be.true
             expect(recordApprovalStub.called).to.be.false
