@@ -2804,7 +2804,7 @@ describe('handleError()', () => {
     }
 
     for (const message of [
-        'The agent config "/src/RecipePipeline/.amazonq/agents/default.json" was not saved',
+        'The agent config "/work/ws/recipepipes/.amazonq/agents/default.json" was not saved',
         "MCP: server 'repipe' failed to connect: ECONNRESETS is not a code",
     ]) {
         it(`reports an error whose message has the letters of a connection error code only inside a word: ${message}`, () => {
@@ -3444,6 +3444,7 @@ describe('Registry Synchronization', () => {
             sinon.assert.calledOnce(recordApprovalStub)
             expect(removeServerStub.called).to.be.true
             expect(addRegistryServerStub.called).to.be.true
+            sinon.assert.callOrder(showMessageRequest, removeServerStub, recordApprovalStub, addRegistryServerStub)
         })
     })
 })
@@ -5690,8 +5691,10 @@ describe('consent gate for MCP registry servers', () => {
             })
         }
 
-        // The first URL has nothing after its host. In one part, the shown text then holds the second URL's scheme in
-        // the first URL's authority, and the second URL's user name and password after a '//' with no scheme before it
+        // The first URL has nothing after its host. In the ',' and ';' rows, the shown text holds the second URL's
+        // scheme in the first URL's authority. In those rows and in the tab and '\n' rows of PIP_INDEX_URL and
+        // UV_EXTRA_INDEX_URL, the second URL's user name and password follow a '//' with no scheme shown before it.
+        // PIP_EXTRA_INDEX_URL splits its tab and '\n' rows into two URLs.
         const allow = ['Allow for this server', 'Deny']
         for (const [name, separator, shown, titles] of [
             ['PIP_INDEX_URL', '\t', 'https://***//***@b.example/simple', ['Deny']],
@@ -6209,7 +6212,7 @@ describe('consent gate for MCP registry servers', () => {
         sinon.assert.calledWith(recordApprovalStub, sinon.match.any, sinon.match.any, 'docs-server', cfg, globalAgent)
     })
 
-    it('asks about no tool grants for a registry server, and records its approval with none', async () => {
+    it('asks about no tool grants for a registry server of the global agent config, and records its approval with none', async () => {
         const mgr = await buildMgr()
         ;(mgr as any).agentConfig = {
             name: 'default',
@@ -6237,7 +6240,8 @@ describe('consent gate for MCP registry servers', () => {
         expect(hasApprovalStub.firstCall.args[5]).to.deep.equal([])
         sinon.assert.calledOnce(recordApprovalStub)
         expect(recordApprovalStub.firstCall.args[5]).to.deep.equal([])
-        // A registry server's approval covers no tool grants, so none is recorded as consented
+        // The approval of a registry server of the global agent config covers no tool grants, so none is recorded
+        // as consented
         sinon.assert.notCalled(setConsentedToolGrants)
     })
 
@@ -6555,7 +6559,7 @@ describe('registry sync of a new version of an installed registry server', () =>
     })
 
     for (const periodic of [false, true]) {
-        it(`asks once and changes nothing when a workspace registry server with a tool grant is deleted while its ${periodic ? 'sync' : 'reinstall'} prompt is open`, async () => {
+        it(`asks once, leaves the consent store as it was, and neither removes nor adds the server when a workspace registry server with a tool grant is deleted while its ${periodic ? 'sync' : 'reinstall'} prompt is open`, async () => {
             const mgr = await buildMgr()
             const workspaceAgent = '/tmp/ws-a/.amazonq/agents/default.json'
             const running = { ...runningCfg(), __configPath__: workspaceAgent }

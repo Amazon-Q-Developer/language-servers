@@ -815,7 +815,7 @@ describe('checkMcpConfigWrite', () => {
             `The MCP config ${JSON.stringify(mcpPath)} was not saved because it is outside the workspace folder ` +
                 'after symbolic links are followed'
         )
-        // The user is told which file, and the log says the same
+        // The error names the file, and the log says the same
         expect(warnings).to.deep.equal([error.message])
     })
 
@@ -917,7 +917,7 @@ describe('checkMcpConfigWrite', () => {
         expect(error).to.be.instanceOf(ConfigWriteRefusedError)
     })
 
-    it('allows the global mcp.json with no workspace folder open, and refuses a file that no folder holds', async () => {
+    it('allows the global mcp.json with no workspace folder open, and refuses a file that no open folder holds', async () => {
         workspace.getAllWorkspaceFolders = () => []
 
         await checkMcpConfigWrite(workspace, logger, getGlobalMcpConfigPath(path.join(tmpDir, 'home')))
