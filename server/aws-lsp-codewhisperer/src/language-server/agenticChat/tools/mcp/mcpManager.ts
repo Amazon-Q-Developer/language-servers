@@ -114,8 +114,9 @@ function formatConsentPreview(value: string, truncate: boolean = true): string {
 }
 
 /**
- * The package index variables whose values the prompt shows, matched case-insensitively, without any user name or
- * password. Every other variable shows its name only, because a value can hold a token. That includes variables
+ * The package index variables whose values the prompt shows, matched case-insensitively, with each user name and
+ * password that {@link PACKAGE_INDEX_URL_CREDENTIALS} finds replaced by a marker. Every other variable shows its
+ * name only, because a value can hold a token. That includes variables
  * that also change where a package is fetched from, such as UV_INDEX, UV_FIND_LINKS and PIP_FIND_LINKS.
  */
 const PACKAGE_INDEX_ENV_VARS = new Set(
@@ -161,6 +162,13 @@ type ConsentPromptAnswer = { outcome: 'allowed' | 'denied' | 'failed'; toolGrant
  * group 2. The scheme has at most 64 characters. A URL with a backslash before its '@' is left as it is.
  */
 const URL_CREDENTIALS = /\b([a-z][a-z\d+.-]{0,63}:\/\/)([^\s/\\?#]*)@/gi
+
+/**
+ * The user name and password of a URL anywhere in a package index text, also right after a letter or digit and with
+ * a backslash in them: the text from a scheme and '://' to the next '@' with no '/', '?', '#' or whitespace in
+ * between. The groups are those of {@link URL_CREDENTIALS}.
+ */
+const PACKAGE_INDEX_URL_CREDENTIALS = /([a-z][a-z\d+.-]{0,63}:\/\/)([^\s/?#]*)@/gi
 
 /**
  * The characters that make hidden text indistinguishable from shell syntax. A user name or password holding
@@ -240,12 +248,12 @@ function isPathReadDifferently(writtenPath: string): boolean {
 }
 
 /**
- * Every URL in a text with its user name and password replaced by {@link CREDENTIALS_MARKER}. isWindowsCommandLine
- * is passed to isPlainCredential.
+ * A text with each user name and password that the pattern finds replaced by {@link CREDENTIALS_MARKER}.
+ * isWindowsCommandLine is passed to isPlainCredential.
  */
-function hideUrlCredentials(text: string, isWindowsCommandLine: boolean): ConsentPreview {
+function hideUrlCredentials(text: string, pattern: RegExp, isWindowsCommandLine: boolean): ConsentPreview {
     let hidesCredential = false
-    const hidden = text.replace(URL_CREDENTIALS, (match, scheme: string, credentials: string) => {
+    const hidden = text.replace(pattern, (match, scheme: string, credentials: string) => {
         // 'scheme://@host' carries no credential, so it hides nothing and stays as it is
         if (credentials.length === 0) {
             return match
@@ -1301,6 +1309,7 @@ export class McpManager {
         const isWindows = process.platform === 'win32'
         const commandPreview = hideUrlCredentials(
             [cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' '),
+            URL_CREDENTIALS,
             isWindows
         )
         // A value is cut only when the file that View full configuration opens holds it. That file does not hold
@@ -1320,17 +1329,21 @@ export class McpManager {
                 : `Environment variables: (none)\n`
         const headerLine =
             headerNames.length > 0 ? `Headers: ${formatConsentPreview(headerNames.join(', '), truncate)}\n` : ''
-        // The exception is a package index, whose URL is shown without a user name or password. A variable that the
-        // tools read as a list (PACKAGE_INDEX_LIST_SEPARATORS) is split into its URLs; any other is one URL.
+        // The exception is a package index, whose value is shown with each user name and password that
+        // PACKAGE_INDEX_URL_CREDENTIALS finds replaced by a marker, also those of a second URL inside one part. A
+        // variable that the tools read as a list (PACKAGE_INDEX_LIST_SEPARATORS) is split into its URLs; any other
+        // is one URL.
         const packageIndexes = Object.entries(env).filter(
             ([name, value]) => PACKAGE_INDEX_ENV_VARS.has(name.toLowerCase()) && !!value
         )
         const indexValueWithoutCredentials = (name: string, value: string): ConsentPreview => {
             const separator = PACKAGE_INDEX_LIST_SEPARATORS.get(name.toLowerCase())
             const urls = (separator ? value.split(separator).filter(Boolean) : [value]).map(urlWithoutCredentials)
+            // A shown part can still hold a URL with a user name and password, such as a raw path or a query
+            const shown = hideUrlCredentials(urls.map(url => url.text).join(' '), PACKAGE_INDEX_URL_CREDENTIALS, false)
             return {
-                text: urls.map(url => url.text).join(' '),
-                hidesCredential: urls.some(url => url.hidesCredential),
+                text: shown.text,
+                hidesCredential: shown.hidesCredential || urls.some(url => url.hidesCredential),
                 hidesAuthority: urls.some(url => url.hidesAuthority),
                 isNotOneUrl: urls.some(url => url.isNotOneUrl),
                 isPathNotExact: urls.some(url => url.isPathNotExact),
