@@ -223,7 +223,8 @@ export function windowsCommandWords(command: string): string[] | undefined {
 
 /**
  * True when a segment of a Windows path, other than `.` and `..`, ends in a period or a space, as in
- * `.env.`, `".env "`, or `app.\.env`. Windows removes those characters when cmd.exe opens such a path.
+ * `.env.`, `".env "`, or `app.\.env`. Windows can remove those characters when it opens the path, so
+ * the path that opens can differ from the path that was checked.
  *
  * The function is platform-independent so it can be unit-tested on any host; the caller applies it
  * only on Windows.
@@ -234,8 +235,8 @@ export function hasWindowsTrailingDotOrSpace(windowsPath: string): boolean {
 
 /**
  * True for a UNC or device path (`\\host\share`, `//host/share`, `\\?\C:\...`) that is not in a
- * workspace folder. Such a path is not checked on disk, because a file system call on it makes Windows
- * connect to the host that it names. A path in a workspace folder on a share is on a host that the IDE
+ * workspace folder. Such a path is not checked on disk. A file system call on a UNC path can make
+ * Windows connect to the host that it names. A path in a workspace folder on a share is on a host that the IDE
  * already uses. A mapped network drive letter (`Z:\`) is not detected as a network path.
  *
  * The function uses Windows path rules on every host so it can be unit-tested anywhere; the caller
@@ -269,8 +270,9 @@ const maxLinksToRead = 40
  * first part that gives ENOENT or ENOTDIR, rethrows other lstat errors and every readlink error, and
  * throws ELOOP after {@link maxLinksToRead} links.
  *
- * The walk splits and joins paths with the host's path rules and tests link targets with Windows
- * path rules. It is meant for Windows; the caller applies it only on Windows.
+ * The walk splits paths at `\` and `/` on every host, finds roots and joins and resolves paths with
+ * the host's path rules, and tests link targets with Windows path rules. It is meant for Windows; the
+ * caller applies it only on Windows.
  */
 export async function linksToRemoteWindowsPath(inputPath: string, workspaceFolders: string[]): Promise<boolean> {
     const pathParts = (absolutePath: string) => {
@@ -444,15 +446,16 @@ export class ExecuteBash {
             const canonicalWorkspaceFolders = await canonicalizeWorkspaceFolders(
                 getWorkspaceFolderPaths(this.workspace)
             )
-            // The two cwd returns below run before the loop over the commands, so they give the highest
-            // category of all the commands and the warning of the first command with that category.
+            // The cwd returns below end before the loop and give the highest category of the commands and the warning
+            // of the first command with it: for mixed commands this can be above the loop's result (both ask). For
+            // ReadOnly, the UNC return gives the out-of-workspace warning and the trailing-period return gives none.
             const { category: commandCategory, warning: commandWarning } = ExecuteBash.highestCategory(
                 allCommands,
                 params.command
             )
             // On Windows, do not check a UNC or device cwd outside the workspace on disk (see
-            // isRemoteWindowsPath), or a cwd with a link to one: the checks below would make Windows
-            // connect to its host.
+            // isRemoteWindowsPath), or a cwd with a link to one: for a UNC path, the checks below can make
+            // Windows connect to its host.
             if (
                 IS_WINDOWS_PLATFORM &&
                 params.cwd &&
@@ -656,8 +659,8 @@ export class ExecuteBash {
         }
 
         // On Windows, do not check a UNC or device path outside the workspace on disk (see
-        // isRemoteWindowsPath), or a path with a link to one: the file system call could connect to a
-        // host before the user approves.
+        // isRemoteWindowsPath), or a path with a link to one: for a UNC path, the file system call can
+        // connect to its host before the user approves.
         if (
             IS_WINDOWS_PLATFORM &&
             (isRemoteWindowsPath(candidate, context.canonicalWorkspaceFolders) ||
