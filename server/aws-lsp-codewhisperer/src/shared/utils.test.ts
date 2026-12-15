@@ -1498,6 +1498,20 @@ describe('createLineRestorer', () => {
         assert.deepStrictEqual(restoreMixed('plain\nx').restoredLines, [])
         assert.deepStrictEqual(restore(output, [output.indexOf('word')]).restoredLines, [1])
     })
+
+    it('uses the lines of shown as the shown forms when shown has as many lines', () => {
+        // Alone, the leading U+FE0F is removed; in the text that the model reads it belongs to an emoji before it
+        const cut = '\uFE0F\u200Babc\nx = a\u200Bb'
+
+        assert.strictEqual(createLineRestorer(cut)('abc').text, '\uFE0F\u200Babc')
+        assert.strictEqual(createLineRestorer(cut, '\uFE0Fabc\nx = ab')('abc\nx = ab').text, 'abc\nx = a\u200Bb')
+        assert.strictEqual(createLineRestorer(cut, '\uFE0Fabc\nx = ab')('\uFE0Fabc').text, '\uFE0F\u200Babc')
+    })
+
+    it('uses the sanitizeInput forms when shown has fewer lines', () => {
+        // The U+200B between \r and \n splits that line break in the original text only
+        assert.strictEqual(createLineRestorer('y\r\u200B\na\u200Bb', 'y\r\nab')('ab').text, 'a\u200Bb')
+    })
 })
 
 describe('sanitizeRequestInput', () => {

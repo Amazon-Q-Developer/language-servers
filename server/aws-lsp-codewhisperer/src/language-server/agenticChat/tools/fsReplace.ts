@@ -189,10 +189,11 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         const exactMatch = findExactMatch(fileContent, normalizedOldStr, diff.oldStr)
         const [startIndex, endIndex] = exactMatch ?? findSanitizedMatch(fileContent, normalizedOldStr, diff.oldStr)
         // For a match in the text that the model reads, see createLineRestorer for the lines of newStr that get
-        // removed characters back
+        // removed characters back. normalizedOldStr is what the model reads for the matched text.
         let replacement = normalizedNewStr
         if (!exactMatch) {
-            const restored = createLineRestorer(fileContent.substring(startIndex, endIndex))(normalizedNewStr)
+            const matched = fileContent.substring(startIndex, endIndex)
+            const restored = createLineRestorer(matched, normalizedOldStr)(normalizedNewStr)
             replacement = restored.text
             restoredLineCount += restored.restoredLines.length
         }

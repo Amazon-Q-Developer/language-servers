@@ -497,6 +497,20 @@ describe('FsReplace Tool', function () {
                     assert.deepStrictEqual(keptLogs, [])
                 }
             })
+
+            it('removes a U+FE0F that the model sees at the start or end of the match when newStr leaves it out', async function () {
+                // Each U+FE0F belongs to an emoji whose other part is outside the match, so the model sees it
+                for (const [fileText, oldStr, newStr, expected] of [
+                    ['\u26A0\uFE0F\u200Babc', '\uFE0Fabc', 'abc', '\u26A0abc'],
+                    ['ab\u200Bc 1\uFE0F\u20E3', 'abc 1\uFE0F', 'abc 1', 'abc 1\u20E3'],
+                ]) {
+                    const { output, keptLogs, content } = await replaceWithOutput(fileText, [{ oldStr, newStr }])
+
+                    assert.strictEqual(content, expected)
+                    assert.strictEqual(output, 'File updated successfully')
+                    assert.deepStrictEqual(keptLogs, [])
+                }
+            })
         })
 
         it('throws when the text is not found with or without those characters', async function () {

@@ -778,21 +778,30 @@ export interface RestoredLines {
 }
 
 /**
- * Returns a function that replaces each line of its `output` that equals the `sanitizeInput` form of a line of
- * `original` with that original line, when exactly one distinct line of `original` has that form and the form is
- * not blank. A line that one of the `keep` offsets falls strictly inside is left as it is.
+ * Returns a function that replaces each line of its `output` that equals the shown form of a line of `original`
+ * with that original line, when exactly one distinct line of `original` has that form and the form is not blank.
+ * The shown form of a line is its `sanitizeInput` form or, when `shown` has as many lines as `original`, the line of
+ * `shown` at the same place. Pass as `shown` the text that the model reads for `original` when `original` is cut
+ * from a larger text, because a character just outside it can decide what `sanitizeInput` keeps at its edges.
+ * A line that one of the `keep` offsets falls strictly inside is left as it is.
  */
-export function createLineRestorer(original: string): (output: string, keep?: number[]) => RestoredLines {
-    // Sanitized form -> its original line, or undefined when more than one distinct line has that form
+export function createLineRestorer(
+    original: string,
+    shown?: string
+): (output: string, keep?: number[]) => RestoredLines {
+    const lines = original.split(LINE_BREAK).filter((_, i) => i % 2 === 0)
+    const shownLines = shown?.split(LINE_BREAK).filter((_, i) => i % 2 === 0)
+    // Removed characters between \r and \n give `original` more lines than `shown`, and the lines do not pair up
+    const forms = shownLines?.length === lines.length ? shownLines : lines.map(line => sanitizeInput(line))
+    // Shown form -> its original line, or undefined when more than one distinct line has that form
     const originals = new Map<string, string | undefined>()
-    for (const line of original.split(LINE_BREAK).filter((_, i) => i % 2 === 0)) {
-        const sanitized = sanitizeInput(line)
-        if (!originals.has(sanitized)) {
-            originals.set(sanitized, line)
-        } else if (originals.get(sanitized) !== line) {
-            originals.set(sanitized, undefined)
+    lines.forEach((line, i) => {
+        if (!originals.has(forms[i])) {
+            originals.set(forms[i], line)
+        } else if (originals.get(forms[i]) !== line) {
+            originals.set(forms[i], undefined)
         }
-    }
+    })
     return (output: string, keep: number[] = []) => {
         // For each restored line: its end offset in `output` and the number of units that it added
         const added: { end: number; length: number }[] = []
