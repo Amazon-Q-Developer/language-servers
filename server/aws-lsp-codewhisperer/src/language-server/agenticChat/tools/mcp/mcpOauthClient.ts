@@ -979,7 +979,8 @@ export class OAuthClient {
 
     /**
      * Token exchanges carry refresh tokens, authorization codes, and potentially client credentials.
-     * Require HTTPS for remote endpoints while retaining the OAuth loopback exception for local development.
+     * Require HTTPS for remote endpoints while retaining the OAuth loopback exception for local development,
+     * and refuse a URL with a user name or password.
      */
     private static validateTokenEndpoint(endpoint: string): void {
         this.assertSignInEndpoint(endpoint, 'token endpoint')
@@ -989,8 +990,8 @@ export class OAuthClient {
      * The authorization endpoint is handed to the OS browser via showDocument,
      * and an MCP server supplies it through discovery. Restrict it to HTTPS (or
      * a loopback HTTP address for local development), so that the browser opens
-     * only a web URL and never a plaintext remote login page. Returns the parsed
-     * URL for the caller.
+     * only a web URL and never a plaintext remote login page, and refuse a URL
+     * with a user name or password. Returns the parsed URL for the caller.
      */
     private static validateAuthorizationEndpoint(endpoint: string): URL {
         return this.assertSignInEndpoint(endpoint, 'authorization endpoint')
