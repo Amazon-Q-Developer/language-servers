@@ -1378,7 +1378,8 @@ describe('OAuthClient response bodies', function () {
             (OAuthClient as any).json(`http://127.0.0.1:${port}/register`, rs, 'registration endpoint', {
                 method: 'POST',
             }),
-            (error: Error) => error.message === `HTTP 500@http://127.0.0.1:${port} — ${'x'.repeat(300)}`
+            (error: Error) =>
+                error.message === `HTTP 500@http://127.0.0.1:${port} (registration endpoint) — ${'x'.repeat(300)}`
         )
     })
 

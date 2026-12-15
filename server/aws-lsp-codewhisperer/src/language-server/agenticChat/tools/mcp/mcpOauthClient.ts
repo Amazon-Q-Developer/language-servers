@@ -904,7 +904,7 @@ export class OAuthClient {
         }
         if (!r.ok) {
             const txt = await r.text().catch(() => '')
-            throw new Error(`HTTP ${r.status}@${urlForLog(url)} — ${txt?.slice(0, 300)}`)
+            throw new Error(`HTTP ${r.status}@${urlForLog(url)} (${label}) — ${txt?.slice(0, 300)}`)
         }
         return (await r.json()) as T
     }
@@ -1055,16 +1055,17 @@ export class OAuthClient {
      * Throws unless the client may send a request to `target`, a URL from the OAuth metadata of the MCP server at
      * `rs` or a redirect of a discovery request. A public MCP server may send the client to public addresses only,
      * an MCP server on a private network also to private addresses, and an MCP server on this computer also to
-     * loopback addresses. Link-local, unspecified, multicast and reserved addresses are never allowed. Where the
-     * MCP server is comes from serverScope.
+     * loopback addresses. On a host other than the MCP server's, link-local, unspecified, multicast and reserved
+     * addresses are never allowed. Where the MCP server is comes from serverScope.
      *
      * A host name is checked by the addresses that it resolves to now: one blocked address blocks it, and otherwise
      * the address closest to this computer decides. A name that does not resolve is refused. fetchCompat applies the
      * same rule again to the addresses that a request connects to.
      *
-     * A URL on the host name of the MCP server is allowed, because the user chose that host. A connection to that
-     * host refuses only blocked addresses, and for a localhost name also addresses that are not loopback
-     * (connectLookup). Over HTTP, a URL on that host with another port must pass assertSecureEndpoint (HTTPS or a
+     * A URL on the host name of the MCP server is allowed, because the user chose that host. When that host is a
+     * name, a connection to it refuses only blocked addresses, and for a localhost name also addresses that are not
+     * loopback (connectLookup); when it is an IP address, Node does not look it up, so connectLookup does not check
+     * that address. Over HTTP, a URL on that host with another port must pass assertSecureEndpoint (HTTPS or a
      * loopback address), so a same-host redirect over HTTP keeps the port. Over HTTPS, any port of that host is
      * allowed, under Node's default certificate check, which NODE_TLS_REJECT_UNAUTHORIZED=0 turns off for these
      * requests.
@@ -1141,8 +1142,9 @@ export class OAuthClient {
     /**
      * Opens one TLS connection to the host and port of the MCP server at `rs`, with SNI and a certificate check for
      * its host name, and returns the address that the connection reached. Undefined when the lookup, the connection
-     * or the certificate check fails, or the connection does not complete within CONNECT_TIMEOUT_MS. The lookup is
-     * connectLookup, so a blocked address fails the connection. A separate method so that tests can replace it.
+     * or the certificate check fails, the connection does not complete within CONNECT_TIMEOUT_MS, or the address
+     * that it reached is not one that the lookup handed to the socket. The lookup is connectLookup, so a blocked
+     * address fails the connection. A separate method so that tests can replace it.
      */
     private static checkedServerAddress(rs: URL): Promise<string | undefined> {
         const lookup = this.connectLookup(rs, 'MCP server')
