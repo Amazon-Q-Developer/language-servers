@@ -187,11 +187,12 @@ export function hasWindowsRootedPath(command: string): boolean {
 
 /**
  * Splits a command into the words that cmd.exe gives to a built-in command such as `type` or `dir`.
- * Whitespace, a comma, or an equals sign outside double quotes ends a word, and the double quotes are
- * removed. A backslash stays in its word. cmd.exe also splits at a semicolon, but requiresAcceptance
+ * A space, a tab, a comma, or an equals sign outside double quotes ends a word, and the double quotes
+ * are removed. A backslash stays in its word. cmd.exe also splits at a semicolon, but requiresAcceptance
  * always asks for approval for a command that contains a semicolon.
  *
- * Returns undefined when a double quote is not closed, so the caller can ask for approval.
+ * Returns undefined when a double quote is not closed, or when another whitespace character or U+00FF
+ * is outside double quotes (cmd.exe may split a word there or not), so the caller can ask for approval.
  *
  * The function is platform-independent so it can be unit-tested on any host; the caller applies it
  * only on Windows.
@@ -203,11 +204,13 @@ export function windowsCommandWords(command: string): string[] | undefined {
     for (const char of command) {
         if (char === '"') {
             isQuoted = !isQuoted
-        } else if (!isQuoted && /[\s,=]/.test(char)) {
+        } else if (!isQuoted && /[ \t,=]/.test(char)) {
             if (word) {
                 words.push(word)
             }
             word = ''
+        } else if (!isQuoted && (/\s/.test(char) || char === '\u00ff')) {
+            return undefined
         } else {
             word += char
         }
@@ -621,7 +624,7 @@ export class ExecuteBash {
 
     /**
      * The approval that one argument of a command needs, or undefined when the argument is not a
-     * path, or is a path that passes the credential, binary, hard link, and workspace checks
+     * path or passes every check below. An approved path skips only the workspace check.
      */
     private async pathArgumentApproval(
         arg: string,
