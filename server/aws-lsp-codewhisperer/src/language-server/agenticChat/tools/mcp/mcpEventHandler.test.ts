@@ -2171,10 +2171,32 @@ describe('McpEventHandler error handling', () => {
             registryServers.set(name, { ...JSON.parse(JSON.stringify(localServer)), name })
             await preview('docs-server 1.2.3')
 
-            await confirm('docs\\u200bserver')
+            const view: any = await confirm('docs\\u200bserver')
 
             sinon.assert.notCalled(addRegistryServer)
             sinon.assert.notCalled(recordApproval)
+            // The escaped text names no registry server, so the registry list shows
+            expect(view.id).to.equal('add-new-mcp')
+            expect(view.isMcpRegistry).to.be.true
+            expect(view.header.description).to.equal('Select a server from the registry')
+        })
+
+        it('shows the preview again with a warning when Install sends the escaped name of a server that the registry changed', async () => {
+            const name = 'docs\u200Bserver'
+            registryServers.set(name, { ...JSON.parse(JSON.stringify(localServer)), name })
+            const shownName = field(await preview(`${name} 1.2.3`), 'name').value
+            registryServers.get(name)!.version = '1.2.4'
+
+            const view: any = await confirm(shownName)
+
+            sinon.assert.notCalled(addRegistryServer)
+            sinon.assert.notCalled(recordApproval)
+            expect(field(view, 'name').value).to.equal('docs\\u200bserver')
+            expect(view.header.status).to.include({
+                title: 'This server changed in the registry. Review it again before you install it.',
+                status: 'warning',
+            })
+            expect(view.header.status.description).to.include('"@example/docs-server@1.2.4"')
         })
 
         it('shows hidden characters in the URL and header fields of a remote server as escapes', async () => {

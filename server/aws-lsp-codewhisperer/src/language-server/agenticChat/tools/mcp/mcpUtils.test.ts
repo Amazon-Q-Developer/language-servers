@@ -1817,7 +1817,13 @@ describe('migrateToAgentConfig', () => {
             )
 
             expect(error).to.be.instanceOf(ConfigWriteRefusedError)
-            expect(warnings.filter(warning => warning.includes('was not saved because'))).to.have.length(1)
+            const refused = warnings.filter(warning => warning.includes('was not saved because'))
+            expect(refused).to.have.length(1)
+            // The save is given the path that the migration's own check resolved
+            const agentPath = path.join(fs.realpathSync.native(wsDir), '.amazonq', 'agents', 'default.json')
+            expect(
+                refused[0].startsWith(`The agent config ${JSON.stringify(agentPath)} was not saved because`)
+            ).to.equal(true, refused[0])
             expect(errors).to.deep.equal([])
             expect(fs.existsSync(path.join(wsDir, '.amazonq', 'agents', 'default.json'))).to.be.false
         })
@@ -1878,10 +1884,12 @@ describe('migrateToAgentConfig', () => {
         })
 
         it('checks each workspace folder against its own agent config', async () => {
-            // The first folder's agents folder links out; the second folder has no links
+            // The first folder's agents folder links into the second open folder; the second folder has no links
             const otherDir = path.join(tmpDir, 'other-repo')
+            const sharedInOther = path.join(otherDir, 'shared-agents')
+            fs.mkdirSync(sharedInOther, { recursive: true })
             writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
-            linkFolder(outsideDir, path.join(wsDir, '.amazonq', 'agents'))
+            linkFolder(sharedInOther, path.join(wsDir, '.amazonq', 'agents'))
             writeRepoMcpConfig(path.join(otherDir, '.amazonq'))
             workspace.getAllWorkspaceFolders = () => [
                 { uri: URI.file(wsDir).toString(), name: 'repo' },
@@ -1890,7 +1898,7 @@ describe('migrateToAgentConfig', () => {
 
             await migrateToAgentConfig(workspace, logger, mockAgent)
 
-            expect(fs.readdirSync(outsideDir)).to.deep.equal([])
+            expect(fs.readdirSync(sharedInOther)).to.deep.equal([])
             const written = JSON.parse(
                 fs.readFileSync(path.join(otherDir, '.amazonq', 'agents', 'default.json'), 'utf-8')
             )
@@ -2960,16 +2968,19 @@ describe('saveServerSpecificAgentConfig', () => {
         }
         const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
 
-        await saveServerSpecificAgentConfig(
-            workspace,
-            logger,
-            'testServer',
-            { command: 'c' },
-            ['@testServer'],
-            [],
-            configPath
-        ).catch(() => undefined)
+        const thrown = await rejectionOf(
+            saveServerSpecificAgentConfig(
+                workspace,
+                logger,
+                'testServer',
+                { command: 'c' },
+                ['@testServer'],
+                [],
+                configPath
+            )
+        )
 
+        expect(thrown).to.be.instanceOf(SyntaxError)
         sinon.assert.calledOnce(error)
         expect(error.firstCall.args[0]).to.satisfy((line: string) =>
             line.startsWith(
@@ -3951,6 +3962,9 @@ describe('isGlobalConfigPath()', () => {
         ]) {
             expect(isGlobalConfigPath(configPath, home), configPath).to.be.true
         }
+        // A '..' segment that only normalization turns into the global MCP config
+        const unnormalized = `${path.join(home, '.aws', 'amazonq', 'agents')}${path.sep}..${path.sep}mcp.json`
+        expect(isGlobalConfigPath(unnormalized, home), unnormalized).to.be.true
     })
 
     it('is false for the config files of a workspace folder, also when the folder is the home folder', () => {
