@@ -2438,6 +2438,7 @@ export class McpEventHandler {
         const registryService = McpManager.instance.getRegistryService()
         const registryServer = registryService?.getServerByName(sanitizedServerName)
         if (!registryServer) {
+            params.id = 'edit-mcp'
             return this.#handleEditRegistryMcpServer(params, 'Server not found')
         }
 
@@ -2520,7 +2521,9 @@ export class McpEventHandler {
         } catch (error) {
             this.#features.logging.error(`Failed to update registry server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
-            // Show the reason, as the add and edit forms do, without the error type in front of it
+            // Show the reason on the registry edit form, as the add and edit forms do, without the error type in
+            // front of it
+            params.id = 'edit-mcp'
             return this.#handleEditRegistryMcpServer(params, error instanceof Error ? error.message : String(error))
         }
     }
