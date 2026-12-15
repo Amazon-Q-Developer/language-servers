@@ -2858,7 +2858,9 @@ describe('AgenticChatController', () => {
                 const userInputMessage = (
                     generateAssistantResponseStub.firstCall.firstArg as GenerateAssistantResponseCommandInput
                 ).conversationState?.currentMessage?.userInputMessage
-                assert.ok(!userInputMessage?.userInputMessageContext?.editorState?.document?.text?.includes('\u00AD'))
+                const sentText = userInputMessage?.userInputMessageContext?.editorState?.document?.text
+                assert.ok(typeof sentText === 'string', 'the request has the document text')
+                assert.ok(!sentText.includes('\u00AD'))
                 assert.ok(!(result instanceof ResponseError))
                 assert.strictEqual(
                     (result as InlineChatResult).body,
