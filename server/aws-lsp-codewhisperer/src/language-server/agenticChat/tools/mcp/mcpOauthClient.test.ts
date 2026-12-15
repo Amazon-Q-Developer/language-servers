@@ -267,6 +267,108 @@ describe('OAuthClient.pkceGrant() authorization endpoint', () => {
     }
 })
 
+describe('OAuthClient sign-in endpoints with a user name or password', () => {
+    const rs = new URL('https://mcp.example.com/mcp')
+    const redirectUri = 'http://localhost:12345/oauth/callback'
+    const reg = { client_id: 'cid', redirect_uri: redirectUri }
+    const authorize = 'https://auth.example.com/authorize'
+    const token = 'https://auth.example.com/token'
+    let showDocument: sinon.SinonStub
+    let fetchStub: sinon.SinonStub
+
+    beforeEach(() => {
+        sinon.restore()
+        showDocument = sinon.stub().rejects(new Error('BROWSER_LAUNCHED'))
+        OAuthClient.initialize(fakeWorkspace, fakeLogger as any, { window: { showDocument } } as any)
+        fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
+        stubPublicDns()
+    })
+
+    afterEach(() => sinon.restore())
+
+    function grant(meta: { authorization_endpoint: string; token_endpoint: string }): Promise<unknown> {
+        return (OAuthClient as any).pkceGrant(meta, reg, rs, ['openid'], redirectUri, new EventEmitter())
+    }
+
+    async function errorOf(promise: Promise<unknown>): Promise<Error | undefined> {
+        try {
+            await promise
+        } catch (e: any) {
+            return e
+        }
+        return undefined
+    }
+
+    const withUserInfo = [
+        'https://u:p@auth.example.com/',
+        'https://u@auth.example.com/',
+        'https://:p@auth.example.com/',
+    ]
+    for (const prefix of withUserInfo) {
+        it(`does not open the browser for the token endpoint ${prefix}token`, async () => {
+            const error = await errorOf(grant({ authorization_endpoint: authorize, token_endpoint: `${prefix}token` }))
+
+            expect(error?.message).to.equal('OAuth: the token endpoint URL must not include a user name or password')
+            sinon.assert.notCalled(showDocument)
+            sinon.assert.notCalled(fetchStub)
+        })
+
+        it(`does not open the browser for the authorization endpoint ${prefix}authorize`, async () => {
+            const error = await errorOf(grant({ authorization_endpoint: `${prefix}authorize`, token_endpoint: token }))
+
+            expect(error?.message).to.equal(
+                'OAuth: the authorization endpoint URL must not include a user name or password'
+            )
+            sinon.assert.notCalled(showDocument)
+            sinon.assert.notCalled(fetchStub)
+        })
+
+        it(`does not register at the registration endpoint ${prefix}register`, async () => {
+            sinon.stub(OAuthClient as any, 'read').resolves(undefined)
+            const meta = {
+                authorization_endpoint: authorize,
+                token_endpoint: token,
+                registration_endpoint: `${prefix}register`,
+            }
+
+            const error = await errorOf(
+                (OAuthClient as any).obtainClient(meta, '/tmp/test.registration.json', [], redirectUri, rs)
+            )
+
+            expect(error?.message).to.equal(
+                'OAuth: the registration endpoint URL must not include a user name or password'
+            )
+            sinon.assert.notCalled(fetchStub)
+        })
+    }
+
+    it('opens the browser for endpoints without a user name or password', async () => {
+        const error = await errorOf(grant({ authorization_endpoint: authorize, token_endpoint: token }))
+
+        expect(error?.message).to.equal('BROWSER_LAUNCHED')
+        sinon.assert.calledOnce(showDocument)
+        const opened = new URL(showDocument.firstCall.args[0].uri)
+        expect(opened.origin + opened.pathname).to.equal(authorize)
+    })
+
+    it('does not open the browser for fallback endpoints built from an authorization server URL with them', async () => {
+        fetchStub.resolves({ ok: false, status: 404, headers: { get: () => null }, text: async () => '' })
+        const meta = await (OAuthClient as any).fetchASFromResourceMeta(
+            { authorization_server: 'https://u:p@as.example.com' },
+            'https://mcp.example.com/.well-known/oauth-protected-resource',
+            rs
+        )
+        expect(meta.token_endpoint).to.equal('https://u:p@as.example.com/access_token')
+        fetchStub.resetHistory()
+
+        const error = await errorOf(grant(meta))
+
+        expect(error?.message).to.equal('OAuth: the token endpoint URL must not include a user name or password')
+        sinon.assert.notCalled(showDocument)
+        sinon.assert.notCalled(fetchStub)
+    })
+})
+
 describe('OAuthClient.selectAuthMethod()', () => {
     const selectAuthMethod = (reg: any, meta?: any) => (OAuthClient as any).selectAuthMethod(reg, meta)
 
@@ -1166,6 +1268,11 @@ describe('OAuthClient getValidAccessToken()', () => {
             [
                 'the pinned token endpoint is not secure',
                 { token_endpoint: 'http://insecure.example.com/token' },
+                cachedReg,
+            ],
+            [
+                'the pinned token endpoint has a user name or password',
+                { token_endpoint: 'https://u:p@pinned.example.com/token' },
                 cachedReg,
             ],
             ['no client registration is saved', { token_endpoint: 'https://pinned.example.com/token' }, null],
