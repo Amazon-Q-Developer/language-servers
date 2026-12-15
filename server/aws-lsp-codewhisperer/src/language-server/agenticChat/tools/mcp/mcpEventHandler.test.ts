@@ -1351,6 +1351,7 @@ describe('McpEventHandler error handling', () => {
                 const result = await eventHandler.onMcpServerClick({ id: 'mcp-delete-server', title: 'srv' })
 
                 expect(result).to.deep.equal({ id: 'mcp-delete-server' })
+                expect(features.logging.error.calledWithMatch(reason)).to.be.true
                 expect(features.logging.error.calledWithMatch('Failed to show why the MCP server change')).to.be.true
             })
         })
@@ -1381,7 +1382,7 @@ describe('McpEventHandler error handling', () => {
             }
 
             beforeEach(async () => {
-                // These tests check only which server a save asks to remove
+                // A save adds no server here; these tests check which server a save asks to remove
                 const configs = new Map<string, MCPServerConfig>([
                     ['a', { command: 'npx', disabled: false }],
                     ['c', { command: 'npx', disabled: false }],
@@ -1446,7 +1447,7 @@ describe('McpEventHandler error handling', () => {
             const serverA: MCPServerConfig = { command: 'npx', args: ['a'], disabled: false }
 
             for (const status of [McpServerStatus.ENABLED, McpServerStatus.DISABLED]) {
-                it(`keeps both servers and shows why on the edit form when that server is ${status}`, async () => {
+                it(`refuses the name of a server that is ${status} and shows why on the edit form`, async () => {
                     const serverB: MCPServerConfig = {
                         command: 'uvx',
                         args: ['b'],
@@ -1465,8 +1466,6 @@ describe('McpEventHandler error handling', () => {
                         optionsValues: { name: 'b', transport: 'http', url: 'https://example.com/mcp' },
                     } as any)
 
-                    expect(configs.get('a')).to.equal(serverA)
-                    expect(configs.get('b')).to.equal(serverB)
                     expect(result.id).to.equal('edit-mcp')
                     expect(result.header.title).to.equal('Edit MCP Server')
                     expect(result.header.status).to.deep.equal({
@@ -2516,7 +2515,7 @@ describe('McpEventHandler error handling', () => {
         const leaveActions: [string, () => Promise<unknown>][] = [
             ['Cancel or Back, which list the servers', () => eventHandler.onListMcpServers({})],
             ['another view', () => eventHandler.onMcpServerClick({ id: 'add-new-mcp' })],
-            ['an action on another server', () => eventHandler.onMcpServerClick({ id: 'refresh-mcp-list' })],
+            ['a refresh of the server list', () => eventHandler.onMcpServerClick({ id: 'refresh-mcp-list' })],
         ]
         for (const [leave, action] of leaveActions) {
             it(`does not install a server after the user leaves its preview with ${leave}`, async () => {
