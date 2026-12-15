@@ -2347,7 +2347,7 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             }
         })
 
-        it('gives mixed commands the highest category of their commands for a UNC cwd or a link to one, or a cwd with a trailing period, and a lower category in the workspace', async () => {
+        it('gives these mixed commands the highest category of their commands for a UNC cwd or a link to one, or a cwd with a trailing period, and a lower category in the workspace', async () => {
             // In the workspace these commands get a lower category (Mutate, Mutate, ReadOnly); both results ask
             const cases: Array<[string, string, CommandCategory, string | undefined]> = [
                 // [command, warning outside, category in the workspace, warning in the workspace]
