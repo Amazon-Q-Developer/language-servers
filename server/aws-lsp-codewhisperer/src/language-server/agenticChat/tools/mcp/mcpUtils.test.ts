@@ -2359,10 +2359,16 @@ describe('saveServerSpecificAgentConfig', () => {
         expect(content.mcpServers.testServer).to.deep.equal({ command: 'new-cmd' })
     })
 
-    // Loading skips these fields when they are missing or have another type, so a save must not fail on them
-    for (const [description, lists] of [
-        ['are missing', {}],
-        ['are not arrays', { tools: '*', allowedTools: { tool: true } }],
+    // Loading skips these fields when they are missing or have another type, and skips an entry that is not a
+    // string, so a save must not fail on them
+    for (const [description, lists, kept] of [
+        ['are missing', {}, { tools: [], allowedTools: [] }],
+        ['are not arrays', { tools: '*', allowedTools: { tool: true } }, { tools: [], allowedTools: [] }],
+        [
+            'hold an entry that is not a string',
+            { tools: [['@testServer'], '@testServer/old'], allowedTools: [{ tool: '@testServer' }] },
+            { tools: [['@testServer']], allowedTools: [{ tool: '@testServer' }] },
+        ],
     ] as const) {
         it(`writes the entries of the server when tools and allowedTools ${description}`, async () => {
             const configPath = path.join(tmpDir, 'agent-config.json')
@@ -2382,8 +2388,8 @@ describe('saveServerSpecificAgentConfig', () => {
             )
 
             const content = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
-            expect(content.tools).to.deep.equal(['@testServer'])
-            expect(content.allowedTools).to.deep.equal(['@testServer/newTool'])
+            expect(content.tools).to.deep.equal([...kept.tools, '@testServer'])
+            expect(content.allowedTools).to.deep.equal([...kept.allowedTools, '@testServer/newTool'])
             expect(content.mcpServers.testServer).to.deep.equal({ command: 'new-cmd' })
         })
     }
