@@ -688,6 +688,36 @@ describe('McpMynahUi', () => {
             return (mynahUi.openDetailedList as sinon.SinonStub).lastCall.args[0]
         }
 
+        it('opens the registry edit form with the error of an edit-mcp result and hides the splash loader', () => {
+            const status = { title: 'disk busy', icon: 'cancel-circle', status: 'error' }
+
+            mcpMynahUi.mcpServerClick({
+                id: 'edit-mcp',
+                isMcpRegistry: true,
+                header: { title: 'Edit MCP Server', status },
+                filterOptions: [{ type: 'textinput', id: 'name', title: 'Name', value: 'docs-server' }],
+                filterActions: [{ id: 'save-mcp', text: 'Save' }],
+                list: [],
+            } as any)
+
+            sinon.assert.calledWith(mynahUi.toggleSplashLoader as sinon.SinonStub, false)
+            sinon.assert.calledOnce(mynahUi.openDetailedList as sinon.SinonStub)
+            const { detailedList, events } = (mynahUi.openDetailedList as sinon.SinonStub).lastCall.args[0]
+            assert.strictEqual(detailedList.header.title, 'Edit MCP Server')
+            assert.deepStrictEqual(detailedList.header.status, status)
+            // Save on the registry form sends the server name from the form, not the manual form's title
+            events.onFilterActionClick({ id: 'save-mcp' }, { name: 'docs-server' })
+            sinon.assert.calledWith(mynahUi.toggleSplashLoader as sinon.SinonStub, true, '**Installing MCP Server**')
+            sinon.assert.calledOnceWithExactly(
+                messager.onMcpServerClick as sinon.SinonStub,
+                'save-mcp',
+                'docs-server',
+                {
+                    name: 'docs-server',
+                }
+            )
+        })
+
         it('asks for the install preview when Install is clicked in the registry list', () => {
             const { events } = openRegistryView({
                 header: { title: 'Add MCP Server' },

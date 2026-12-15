@@ -542,7 +542,7 @@ describe('McpEventHandler error handling', () => {
                 expect(result.header.status).to.deep.equal({ title: reason, icon: 'cancel-circle', status: 'error' })
             })
 
-            it('does not remove a registry server when the updated server cannot be saved where it goes', async () => {
+            it('does not remove a registry server that cannot be saved where it goes, and shows why on the registry edit form', async () => {
                 await setupServers(new Map([['srv', { url: 'https://example.com/mcp', disabled: false }]]), {
                     srv: McpServerStatus.ENABLED,
                 })
@@ -570,8 +570,33 @@ describe('McpEventHandler error handling', () => {
                 sinon.assert.calledOnce(check)
                 sinon.assert.notCalled(removeServer)
                 sinon.assert.notCalled(addRegistryServer)
+                // The chat client opens the registry edit form for this id and flag
+                expect(result.id).to.equal('edit-mcp')
+                expect(result.isMcpRegistry).to.equal(true)
                 // The reason as the user should read it, without the error type in front of it
                 expect(result.header.status.title).to.equal(reason)
+            })
+
+            it('shows on the registry edit form that a saved registry server is not in the registry', async () => {
+                await setupServers(new Map([['srv', { url: 'https://example.com/mcp', disabled: false }]]), {
+                    srv: McpServerStatus.ENABLED,
+                })
+                sinon.stub(McpManager.instance, 'getRegistryService').returns({
+                    isRegistryActive: () => true,
+                    getServerByName: () => undefined,
+                } as any)
+                const removeServer = sinon.stub(McpManager.instance, 'removeServer').resolves()
+
+                const result: any = await eventHandler.onMcpServerClick({
+                    id: 'save-mcp',
+                    title: 'srv',
+                    optionsValues: { name: 'srv', timeout: '60', scope: 'workspace', additional_headers: [] },
+                } as any)
+
+                sinon.assert.notCalled(removeServer)
+                expect(result.id).to.equal('edit-mcp')
+                expect(result.isMcpRegistry).to.equal(true)
+                expect(result.header.status.title).to.equal('Server not found')
             })
 
             it('stays on the add form with the reason and does not add a server that cannot be saved', async () => {
@@ -651,6 +676,8 @@ describe('McpEventHandler error handling', () => {
                 } as any)
 
                 sinon.assert.notCalled(removeServer)
+                expect(result.id).to.equal('edit-mcp')
+                expect(result.isMcpRegistry).to.equal(true)
                 expect(result.header.status.title).to.equal('disk busy')
             })
         })
