@@ -223,6 +223,13 @@ describe('FsWrite Tool', function () {
                 assert.deepStrictEqual(keptLogs, [
                     'fsWrite: 12 lines kept characters that are not shown: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 2 more',
                 ])
+
+                const ten = lines.slice(0, 10)
+                const tenText = [...ten.map(line => line.replace('\u200B', '')), 'end'].join('\n')
+                assert.strictEqual(
+                    (await createWithOutput(tenText, ten.join('\n'))).output,
+                    'File created successfully. 10 lines kept characters that are not shown: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10.'
+                )
             })
 
             it('stays "File created successfully" with no debug line when no line kept such characters', async function () {
