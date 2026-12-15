@@ -854,7 +854,7 @@ export class CodeWhispererServiceToken extends CodeWhispererServiceBase {
                 const r = await this.client.send(new CreateSubscriptionTokenCommand(this.withProfileArn(request)))
                 // A statusOnly request normally gets no URL, so only other requests log a missing one
                 if (!r.encodedVerificationUrl && !request.statusOnly) {
-                    // Log only the status fields, never the request, response body, headers or token.
+                    // Log only these four fields, not the request, the headers, the token or the rest of the response.
                     this.logging.error(`setpaidtier: no encodedVerificationUrl
     status: ${r.status}
     hasToken: ${!!r.token}
