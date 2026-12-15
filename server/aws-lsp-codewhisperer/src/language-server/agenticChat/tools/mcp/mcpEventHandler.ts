@@ -2685,8 +2685,15 @@ export class McpEventHandler {
      * server's configuration after the preview, or there was no preview, shows the preview instead.
      */
     async #handleInstallRegistryServer(params: McpServerClickParams) {
-        const serverName = params.title?.split(' ')[0]
-        if (!serverName) return
+        const requestedName = params.title?.split(' ')[0]
+        if (!requestedName) return
+        // The chat client sends the Name field of the preview, which shows hidden characters as escapes. That text
+        // stands for the previewed name.
+        const previewedName = this.#previewedRegistryInstall?.serverName
+        const serverName =
+            previewedName !== undefined && requestedName === showHiddenCharacters(previewedName)
+                ? previewedName
+                : requestedName
 
         const resolved = this.#resolveRegistryServer(serverName)
         if (!resolved) {
@@ -2705,7 +2712,7 @@ export class McpEventHandler {
                     changedInRegistry ? 'its registry entry changed' : 'it was not the server in the preview'
                 }`
             )
-            return this.#handleShowRegistryInstallPreview(params, changedInRegistry)
+            return this.#handleShowRegistryInstallPreview({ ...params, title: serverName }, changedInRegistry)
         }
         this.#previewedRegistryInstall = undefined
         config.__cachedVersion__ = registryServer.version

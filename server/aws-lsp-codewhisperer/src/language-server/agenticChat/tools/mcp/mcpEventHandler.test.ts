@@ -2109,6 +2109,34 @@ describe('McpEventHandler error handling', () => {
             expect(config.env).to.include({ 'DOCS\u200BNAME': 'x\ny' })
         })
 
+        it('installs a server whose name holds a hidden character when Install sends the escaped Name field', async () => {
+            const name = 'docs\u200Bserver'
+            registryServers.set(name, { ...JSON.parse(JSON.stringify(localServer)), name })
+
+            const view = await preview(`${name} 1.2.3`)
+            const shownName = field(view, 'name').value
+            expect(shownName).to.equal('docs\\u200bserver')
+
+            // The chat client sends the value of the Name field as the title of the Install click
+            await confirm(shownName)
+
+            sinon.assert.calledOnce(recordApproval)
+            sinon.assert.calledOnce(addRegistryServer)
+            expect(addRegistryServer.firstCall.args[0]).to.equal(name)
+            expect(recordApproval.firstCall.args[0]).to.equal(name)
+        })
+
+        it('does not take the escaped name of another server for the previewed one', async () => {
+            const name = 'docs\u200Bserver'
+            registryServers.set(name, { ...JSON.parse(JSON.stringify(localServer)), name })
+            await preview('docs-server 1.2.3')
+
+            await confirm('docs\\u200bserver')
+
+            sinon.assert.notCalled(addRegistryServer)
+            sinon.assert.notCalled(recordApproval)
+        })
+
         it('shows hidden characters in the URL and header fields of a remote server as escapes', async () => {
             const server = registryServers.get('remote-docs')!
             server.remotes![0].url = 'https://mcp.example.com/do\u202Ecs'
