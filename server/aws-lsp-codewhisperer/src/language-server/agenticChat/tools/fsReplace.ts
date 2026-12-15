@@ -204,8 +204,9 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
 }
 
 /**
- * The start and end of the only exact match of `searchStr`, or undefined when there is none. `searchStr` must also
- * match at most once in the file text without the characters that `sanitizeInput` removes.
+ * The start and end of the only exact match of `searchStr`, or undefined when there is none. In the file text without
+ * the characters that `sanitizeInput` removes, `searchStr` must have no match, or one match that starts at the same
+ * character as the exact match.
  */
 const findExactMatch = (fileContent: string, searchStr: string, oldStr: string): [number, number] | undefined => {
     const startIndex = fileContent.indexOf(searchStr)
@@ -217,9 +218,9 @@ const findExactMatch = (fileContent: string, searchStr: string, oldStr: string):
     }
     if (hasRemovedCharacters(fileContent)) {
         // A searchStr with a character that sanitizeInput removes wherever it is has no match in this text
-        const { sanitized } = sanitizeInputWithOffsets(fileContent)
+        const { sanitized, toOriginal } = sanitizeInputWithOffsets(fileContent)
         const first = sanitized.indexOf(searchStr)
-        if (first !== -1 && sanitized.indexOf(searchStr, first + 1) !== -1) {
+        if (first !== -1 && (toOriginal(first) !== startIndex || sanitized.indexOf(searchStr, first + 1) !== -1)) {
             throw new MultipleMatchesError(oldStr)
         }
     }

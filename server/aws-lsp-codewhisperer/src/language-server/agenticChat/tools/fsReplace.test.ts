@@ -398,6 +398,26 @@ describe('FsReplace Tool', function () {
 
         it('uses the exact match of an oldStr that has those characters', async function () {
             assert.strictEqual(await replace('co\u00ADop coop', 'co\u00ADop', 'coop'), 'coop coop')
+            // The U+FE0F after b is removed, so the text without those characters has no match
+            assert.strictEqual(await replace('b\uFE0F a', '\uFE0F a', 'x'), 'bx')
+        })
+
+        it('throws and changes nothing when the one match without those characters is not at the exact match', async function () {
+            // Each exact match starts at a U+FE0F that is removed; the text without them matches at the emoji
+            for (const [fileText, oldStr] of [
+                ['b\uFE0F a \u26A0\uFE0F\u200B a', '\uFE0F a'],
+                ['a 1\uFE0Fz a\u200B 1\uFE0F\u20E3', 'a 1\uFE0F'],
+            ]) {
+                const filePath = await tempFolder.write('invisible.txt', fileText)
+                const params: ReplaceParams = { path: filePath, diffs: [{ oldStr, newStr: 'x' }] }
+
+                await assert.rejects(
+                    new FsReplace(features).invoke(params, await checkedTarget(params.path)),
+                    (error: Error) =>
+                        error.message.includes(`Multiple occurrences of "${oldStr}" were found when only 1 is expected`)
+                )
+                assert.strictEqual(await features.workspace.fs.readFile(filePath), fileText)
+            }
         })
 
         it('throws and changes nothing when an oldStr that starts or ends inside an emoji matches twice without those characters', async function () {
