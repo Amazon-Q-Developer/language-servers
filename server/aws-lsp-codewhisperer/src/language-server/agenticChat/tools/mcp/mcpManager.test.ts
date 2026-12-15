@@ -4481,7 +4481,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         const credentialSentence =
             "A URL above holds text in place of its user name and password that this prompt cannot show, such as the shell syntax '$(…)', '${…}' or a quoted word. "
         const authoritySentence =
-            "A URL above has a backslash in its user name, password, host or port, which this prompt cannot show exactly, so that part of the URL is shown as '***'. "
+            "A URL above has a backslash between the '://' after its scheme and the next '/', '?' or '#', which this prompt cannot show exactly, so that part of the URL is shown as '***', and so is a user name and password that a WHATWG URL parser reads after that part. "
         const cannotAllow =
             'The command that runs would therefore differ from the command above, so this server cannot be allowed here.\n'
         const removeCredential = 'Remove the credential from the URL in the configuration file and save it again. '
@@ -4526,7 +4526,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         })
 
         const notOneUrlSentence =
-            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it without the user name, password, host and port at its start, or as '(not a URL)'. "
+            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows as '***' the part between the '://' after its scheme and the next '/', '?' or '#', and a user name and password that a WHATWG URL parser reads after that part, or it shows '(not a URL)'. "
         const setToUrl =
             'Set each package index in the configuration file to a URL with no control character and no whitespace at its ends, or to a list of such URLs where the variable holds a list, and save it again. Write a local folder as a file:// URL. '
 
@@ -4567,7 +4567,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
             expect(message).to.include('Package index: https://***/team-a/../simple\n')
             expect(message).to.include(
-                "\nA package index above has a backslash, or a '.' or '..' segment (a dot may be written as '%2e'), in its path, which URL parsers read differently. This prompt cannot show it exactly, so it shows it without the user name, password, host and port at its start, or as '(not a URL)'. " +
+                "\nA package index above has a backslash, or a '.' or '..' segment (a dot may be written as '%2e'), in its path, which URL parsers read differently. This prompt cannot show it exactly, so it shows as '***' the part between the '://' after its scheme and the next '/', '?' or '#', and a user name and password that a WHATWG URL parser reads after that part, or it shows '(not a URL)'. " +
                     cannotAllow +
                     "Remove the backslash and each '.' or '..' segment from the path of the package index URL in the configuration file and save it again. " +
                     sameCheck
@@ -5626,7 +5626,7 @@ describe('consent gate for MCP registry servers', () => {
         expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
         expect(request.message).to.include('Package index: https://***/simple\n')
         expect(request.message).to.include(
-            "\nA URL above has a backslash in its user name, password, host or port, which this prompt cannot show exactly, so that part of the URL is shown as '***'. " +
+            "\nA URL above has a backslash between the '://' after its scheme and the next '/', '?' or '#', which this prompt cannot show exactly, so that part of the URL is shown as '***', and so is a user name and password that a WHATWG URL parser reads after that part. " +
                 'The command that runs would therefore differ from the command above, so this server cannot be allowed here.\n' +
                 'This value comes from your MCP registry, so it cannot be corrected from here. '
         )
@@ -5743,9 +5743,68 @@ describe('consent gate for MCP registry servers', () => {
         }
     })
 
+    describe('the user name and password after extra slashes or a backslash at the start of a uv package index', () => {
+        const promptFor = async (name: string, value: string) => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(level =>
+                sinon.spy(fakeLogging, level)
+            )
+            await (mgr as any).initOneServerInternal('docs-server', { ...localCfg(), env: { [name]: value } })
+            const request = showMessageStub.firstCall.args[0]
+            const message = request.message as string
+            return {
+                indexLine: message.split('\n').find(line => line.startsWith('Package index: ')) ?? '',
+                message,
+                titles: request.actions.map((a: { title: string }) => a.title),
+                logged: spies.flatMap(spy => spy.getCalls().map(call => String(call.args[0]))).join('\n'),
+            }
+        }
+
+        // A URL parser skips each '/' and '\' after 'https:', and drops a tab, so it reads the user name u and the
+        // password tok from each of these values
+        for (const name of ['UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'UV_EXTRA_INDEX_URL']) {
+            for (const [value, shown] of [
+                ['https:///u:tok@b.example/./simple', 'https://***/***@b.example/./simple'],
+                ['https://\t/u:tok@b.example/simple', 'https://***/***@b.example/simple'],
+                ['https://\\/u:tok@b.example/simple', 'https://***/***@b.example/simple'],
+                ['https:///\\u:tok@b.example/simple', 'https://***/\\***@b.example/simple'],
+                ['https:///u:tok@b.example/simple ', 'https://***/***@b.example/simple '],
+            ]) {
+                // UV_EXTRA_INDEX_URL is split at spaces, so the trailing space leaves one URL, shown as the parser reads it
+                const isSplitUrl = name === 'UV_EXTRA_INDEX_URL' && value.endsWith(' ')
+                const titles = isSplitUrl ? ['Allow for this server', 'Deny'] : ['Deny']
+                it(`hides the user name and password of ${JSON.stringify(value)} in ${name}, and ${isSplitUrl ? 'still offers' : 'offers no'} Allow`, async () => {
+                    const result = await promptFor(name, value)
+
+                    expect(result.indexLine).to.equal(
+                        `Package index: ${isSplitUrl ? 'https://***@b.example/simple' : shown}`
+                    )
+                    expect(result.indexLine).to.not.include('tok')
+                    expect(result.indexLine).to.not.include('u:')
+                    expect(result.message).to.not.include('u:tok')
+                    expect(result.logged).to.not.include('u:tok')
+                    expect(result.titles).to.deep.equal(titles)
+                    if (!isSplitUrl) {
+                        expect(result.message).to.include(
+                            'a user name and password that a WHATWG URL parser reads after that part'
+                        )
+                    }
+                })
+            }
+        }
+
+        it('shows the path after an authority with a host as written, an "@" in it included', async () => {
+            const result = await promptFor('UV_DEFAULT_INDEX', 'https://a.example/team@b/./simple')
+
+            expect(result.indexLine).to.equal('Package index: https://***/team@b/./simple')
+            expect(result.titles).to.deep.equal(['Deny'])
+        })
+    })
+
     describe('a package index path with a backslash or a dot segment', () => {
         const pathSentence =
-            "A package index above has a backslash, or a '.' or '..' segment (a dot may be written as '%2e'), in its path, which URL parsers read differently. This prompt cannot show it exactly, so it shows it without the user name, password, host and port at its start, or as '(not a URL)'. "
+            "A package index above has a backslash, or a '.' or '..' segment (a dot may be written as '%2e'), in its path, which URL parsers read differently. This prompt cannot show it exactly, so it shows as '***' the part between the '://' after its scheme and the next '/', '?' or '#', and a user name and password that a WHATWG URL parser reads after that part, or it shows '(not a URL)'. "
 
         for (const [description, value, shown] of [
             ['a backslash in its path', 'https://pypi.example.com/simple\\extra', 'https://***/simple\\extra'],
@@ -5864,7 +5923,7 @@ describe('consent gate for MCP registry servers', () => {
 
     describe('a package index that is not one URL', () => {
         const notOneUrlSentence =
-            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it without the user name, password, host and port at its start, or as '(not a URL)'. "
+            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows as '***' the part between the '://' after its scheme and the next '/', '?' or '#', and a user name and password that a WHATWG URL parser reads after that part, or it shows '(not a URL)'. "
         const promptFor = async (env: Record<string, string>) => {
             const mgr = await buildMgr()
             showMessageStub.resolves({ title: 'Deny' })

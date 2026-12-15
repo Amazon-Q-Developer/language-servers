@@ -189,6 +189,15 @@ const CMD_EXPANSION_CHARACTER = /[%!]/
 /** A URL as written: the scheme with '://' in group 1, the authority (up to the first '/', '?' or '#') in group 2 */
 const URL_AUTHORITY = /^([a-z][a-z\d+.-]*:\/\/)([^/?#]*)(.*)$/is
 
+/** An authority as written that a WHATWG URL parser skips after a special scheme: only '\', tabs and line breaks */
+const SKIPPED_AUTHORITY = /^[\\\t\n\r]*$/
+
+/**
+ * The user name and password that a WHATWG URL parser then reads from the text after such an authority, in group 2:
+ * after each '/', '\', tab and line break, up to the last '@' before the next '/', '\', '?' or '#'
+ */
+const USER_INFO_AFTER_SKIPPED_AUTHORITY = /^([/\\\t\n\r]*)([^/\\?#\t\n\r][^/\\?#]*)@/
+
 /** Stands in for the hidden user name and password, so the preview says that a credential was there */
 const CREDENTIALS_MARKER = '***'
 
@@ -267,9 +276,20 @@ function hideUrlCredentials(text: string, pattern: RegExp, isWindowsCommandLine:
 }
 
 /**
+ * A URL as written with its authority replaced by {@link CREDENTIALS_MARKER}, and, after an authority that
+ * {@link SKIPPED_AUTHORITY} matches, the user name and password that {@link USER_INFO_AFTER_SKIPPED_AUTHORITY} finds
+ */
+function urlWithoutAuthority(written: RegExpExecArray): string {
+    const rest = SKIPPED_AUTHORITY.test(written[2])
+        ? written[3].replace(USER_INFO_AFTER_SKIPPED_AUTHORITY, `$1${CREDENTIALS_MARKER}@`)
+        : written[3]
+    return `${written[1]}${CREDENTIALS_MARKER}${rest}`
+}
+
+/**
  * A URL with its user name and password replaced by a marker. A URL that the prompt cannot show exactly is shown
- * without its authority. The text is '(not a URL)' when the URL parser rejects it, or when it cannot be shown
- * exactly and does not begin with a scheme and '://'.
+ * as urlWithoutAuthority gives it. The text is '(not a URL)' when the URL parser rejects it, or when it cannot be
+ * shown exactly and does not begin with a scheme and '://'.
  */
 function urlWithoutCredentials(text: string): ConsentPreview {
     const written = URL_AUTHORITY.exec(text)
@@ -278,7 +298,7 @@ function urlWithoutCredentials(text: string): ConsentPreview {
     // with a control character or with whitespace at an end exactly, so a URL is shown without its authority.
     if (CONTROL_CHARACTER.test(text) || EDGE_WHITESPACE.test(text)) {
         return {
-            text: written ? `${written[1]}${CREDENTIALS_MARKER}${written[3]}` : '(not a URL)',
+            text: written ? urlWithoutAuthority(written) : '(not a URL)',
             hidesCredential: false,
             hidesAuthority: false,
             isNotOneUrl: true,
@@ -287,7 +307,7 @@ function urlWithoutCredentials(text: string): ConsentPreview {
     // URL parsers read an authority that holds a '\' differently, so the preview cannot show its host exactly. Such a
     // URL is shown without its authority and cannot be allowed.
     if (written && written[2].includes('\\')) {
-        return { text: `${written[1]}${CREDENTIALS_MARKER}${written[3]}`, hidesCredential: false, hidesAuthority: true }
+        return { text: urlWithoutAuthority(written), hidesCredential: false, hidesAuthority: true }
     }
     let url: URL
     try {
@@ -299,7 +319,7 @@ function urlWithoutCredentials(text: string): ConsentPreview {
     // and cannot be allowed. With no 'scheme://', the whole text is checked.
     if (isPathReadDifferently(written ? written[3] : text)) {
         return {
-            text: written ? `${written[1]}${CREDENTIALS_MARKER}${written[3]}` : '(not a URL)',
+            text: written ? urlWithoutAuthority(written) : '(not a URL)',
             hidesCredential: false,
             hidesAuthority: false,
             isPathNotExact: true,
@@ -1382,19 +1402,24 @@ export class McpManager {
                     `such as the shell syntax '$(…)', '\${…}'${isWindows ? `, '%…%', '!…!'` : ''} or a quoted word. `
                   : '') +
               (hidesAuthority
-                  ? `A URL above has a backslash in its user name, password, host or port, which this prompt ` +
-                    `cannot show exactly, so that part of the URL is shown as '${CREDENTIALS_MARKER}'. `
+                  ? `A URL above has a backslash between the '://' after its scheme and the next '/', '?' or '#', ` +
+                    `which this prompt cannot show exactly, so that part of the URL is shown as ` +
+                    `'${CREDENTIALS_MARKER}', and so is a user name and password that a WHATWG URL parser reads ` +
+                    `after that part. `
                   : '') +
               (isNotOneUrl
                   ? `A package index above holds a control character such as a tab or line break, begins or ends ` +
-                    `with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it ` +
-                    `without the user name, password, host and port at its start, or as '(not a URL)'. `
+                    `with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows ` +
+                    `as '${CREDENTIALS_MARKER}' the part between the '://' after its scheme and the next '/', '?' ` +
+                    `or '#', and a user name and password that a WHATWG URL parser reads after that part, or it ` +
+                    `shows '(not a URL)'. `
                   : '') +
               (isPathNotExact
                   ? `A package index above has a backslash, or a '.' or '..' segment (a dot may be written as ` +
                     `'%2e'), in its path, which URL parsers read differently. This prompt cannot show it exactly, ` +
-                    `so it shows it without the user name, password, host and port at its start, or as ` +
-                    `'(not a URL)'. `
+                    `so it shows as '${CREDENTIALS_MARKER}' the part between the '://' after its scheme and the ` +
+                    `next '/', '?' or '#', and a user name and password that a WHATWG URL parser reads after that ` +
+                    `part, or it shows '(not a URL)'. `
                   : '') +
               `The command that runs would therefore differ from the command above, so this server cannot be ` +
               `allowed here.\n` +
