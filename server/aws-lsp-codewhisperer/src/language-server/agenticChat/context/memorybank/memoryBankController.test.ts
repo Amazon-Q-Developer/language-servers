@@ -532,9 +532,12 @@ describe('MemoryBankController', () => {
                 // Two links that point at each other, so the path cannot be resolved
                 fs.symlinkSync(path.join(workspacePath, 'loop'), path.join(workspacePath, '.amazonq'), 'dir')
                 fs.symlinkSync(path.join(workspacePath, '.amazonq'), path.join(workspacePath, 'loop'), 'dir')
-            } catch {
+            } catch (e) {
                 // A directory link on Windows needs a privilege that the test may not have
-                this.skip()
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
             }
 
             // Memory bank generation goes on: the cleanup does not throw

@@ -501,9 +501,12 @@ describe('addServer() of a legacy server', () => {
             const mcpPath = path.join(workspaceDir, '.amazonq', 'mcp.json')
             try {
                 fs.symlinkSync(target, mcpPath, 'file')
-            } catch {
+            } catch (e) {
                 // A file link on Windows needs a privilege that the test may not have
-                this.skip()
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
             }
             const linkedFeatures = {
                 ...features,
@@ -855,9 +858,12 @@ describe('removeServer()', () => {
             fs.writeFileSync(target, original)
             try {
                 fs.symlinkSync(target, path.join(workspaceDir, '.amazonq', 'mcp.json'), 'file')
-            } catch {
+            } catch (e) {
                 // A file link on Windows needs a privilege that the test may not have
-                this.skip()
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
             }
             const linkedFeatures = {
                 ...features,

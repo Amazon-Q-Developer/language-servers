@@ -538,9 +538,12 @@ describe('saveAgentConfig', () => {
                 path.join(wsDir, '.amazonq', 'agents'),
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
-        } catch {
-            // A link on Windows may need a privilege the test does not have
-            this.skip()
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
         const errors: string[] = []
         const warnings: string[] = []
@@ -610,9 +613,12 @@ describe('saveAgentConfig', () => {
                 path.join(wsDir, '.amazonq', 'agents'),
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
-        } catch {
-            // A link on Windows may need a privilege the test does not have
-            this.skip()
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
         const usedPaths: string[] = []
         for (const name of ['mkdir', 'writeFile']) {
@@ -683,9 +689,12 @@ describe('checkMcpConfigWrite', () => {
         fs.mkdirSync(shared, { recursive: true })
         try {
             fs.symlinkSync(shared, path.join(wsDir, '.amazonq'), process.platform === 'win32' ? 'junction' : 'dir')
-        } catch {
-            // A link on Windows may need a privilege the test does not have
-            this.skip()
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
 
         const target = await checkMcpConfigWrite(workspace, logger, path.join(wsDir, '.amazonq', 'mcp.json'))
@@ -706,9 +715,12 @@ describe('checkMcpConfigWrite', () => {
                 path.join(wsDir, '.amazonq'),
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
-        } catch {
-            // A link on Windows may need a privilege the test does not have
-            this.skip()
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
 
         const error = await rejectionOf(
@@ -740,9 +752,12 @@ describe('checkMcpConfigWrite', () => {
                 path.join(wsDir, 'x'),
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
-        } catch {
-            // A link on Windows may need a privilege the test does not have
-            this.skip()
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
 
         // As written, the path is the mcp.json of wsDir, so it is checked against wsDir and written there. Taking the
@@ -767,9 +782,12 @@ describe('checkMcpConfigWrite', () => {
         fs.mkdirSync(outsideDir)
         try {
             fs.symlinkSync(outsideDir, path.join(wsDir, '.amazonq'), process.platform === 'win32' ? 'junction' : 'dir')
-        } catch {
-            // A link on Windows may need a privilege the test does not have
-            this.skip()
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
         const mcpPath = path.join(wsDir, '.amazonq', 'mcp.json')
 
@@ -789,9 +807,12 @@ describe('checkMcpConfigWrite', () => {
             // Two links that point at each other, so the path cannot be resolved
             fs.symlinkSync(path.join(wsDir, 'loop'), path.join(wsDir, '.amazonq'), 'dir')
             fs.symlinkSync(path.join(wsDir, '.amazonq'), path.join(wsDir, 'loop'), 'dir')
-        } catch {
+        } catch (e) {
             // A directory link on Windows needs a privilege that the test may not have
-            this.skip()
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
         }
         const mcpPath = path.join(wsDir, '.amazonq', 'mcp.json')
 
@@ -952,9 +973,12 @@ describe('checkMcpConfigWrite', () => {
                     path.join(wsDir, '.amazonq'),
                     process.platform === 'win32' ? 'junction' : 'dir'
                 )
-            } catch {
-                // A link on Windows may need a privilege the test does not have
-                this.skip()
+            } catch (e) {
+                // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
             }
 
             const error = await rejectionOf(
@@ -1670,7 +1694,7 @@ describe('migrateToAgentConfig', () => {
                 try {
                     linkFolder(shared, path.join(wsDir, '.amazonq', 'agents'))
                 } catch (e) {
-                    // A link on Windows may need a privilege the test does not have
+                    // Skip on Windows if the junction cannot be made; elsewhere the link must be made
                     if (process.platform === 'win32') {
                         this.skip()
                     }
@@ -1765,9 +1789,12 @@ describe('migrateToAgentConfig', () => {
             const target = path.join(outsideDir, 'mcp.json')
             try {
                 fs.symlinkSync(target, path.join(wsDir, '.amazonq', 'agents', 'default.json'), 'file')
-            } catch {
+            } catch (e) {
                 // A file link on Windows needs a privilege that the test may not have
-                this.skip()
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
             }
 
             await migrateToAgentConfig(workspace, logger, mockAgent)
@@ -1784,9 +1811,12 @@ describe('migrateToAgentConfig', () => {
                 // Two links that point at each other
                 fs.symlinkSync(path.join(agentsDir, 'loop.json'), path.join(agentsDir, 'default.json'), 'file')
                 fs.symlinkSync(path.join(agentsDir, 'default.json'), path.join(agentsDir, 'loop.json'), 'file')
-            } catch {
+            } catch (e) {
                 // A file link on Windows needs a privilege that the test may not have
-                this.skip()
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
             }
 
             await migrateToAgentConfig(workspace, logger, mockAgent)
@@ -1949,9 +1979,12 @@ describe('migrateToAgentConfig', () => {
             fs.writeFileSync(target, legacyAgentConfig)
             try {
                 fs.symlinkSync(target, path.join(wsDir, '.amazonq', 'agents', 'default.json'), 'file')
-            } catch {
+            } catch (e) {
                 // A file link on Windows needs a privilege that the test may not have
-                this.skip()
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
             }
 
             await migrateAgentConfigsToCLIFormat(workspace, logger)
@@ -2650,7 +2683,7 @@ describe('saveServerSpecificAgentConfig', () => {
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
         } catch (e) {
-            // A link on Windows may need a privilege the test does not have
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
             if (process.platform === 'win32') {
                 this.skip()
             }
@@ -2798,7 +2831,7 @@ describe('saveServerSpecificAgentConfig', () => {
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
         } catch (e) {
-            // A link on Windows may need a privilege the test does not have
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
             if (process.platform === 'win32') {
                 this.skip()
             }
@@ -2840,7 +2873,7 @@ describe('saveServerSpecificAgentConfig', () => {
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
         } catch (e) {
-            // A link on Windows may need a privilege the test does not have
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
             if (process.platform === 'win32') {
                 this.skip()
             }
@@ -2879,7 +2912,7 @@ describe('saveServerSpecificAgentConfig', () => {
                 process.platform === 'win32' ? 'junction' : 'dir'
             )
         } catch (e) {
-            // A link on Windows may need a privilege the test does not have
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
             if (process.platform === 'win32') {
                 this.skip()
             }
@@ -3008,7 +3041,7 @@ describe('saveServerSpecificAgentConfig', () => {
                     process.platform === 'win32' ? 'junction' : 'dir'
                 )
             } catch (e) {
-                // A link on Windows may need a privilege the test does not have
+                // Skip on Windows if the junction cannot be made; elsewhere the link must be made
                 if (process.platform === 'win32') {
                     this.skip()
                 }
