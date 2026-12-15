@@ -1124,6 +1124,56 @@ describe('jsonParseErrorMessage', () => {
 
         expect(jsonParseErrorMessage('Invalid', error, '[x in JSON at position 3]')).to.equal('Invalid')
     })
+
+    const parseErrorOf = (text: string): unknown => {
+        try {
+            JSON.parse(text)
+        } catch (e) {
+            return e
+        }
+        throw new Error('expected the text not to parse')
+    }
+
+    it('gives the line and column of text after the JSON', () => {
+        const text = '{\n  "a": 1\n}\n}'
+
+        expect(jsonParseErrorMessage('Invalid', parseErrorOf(text), text)).to.equal('Invalid: line 4, column 1')
+        expect(jsonParseErrorMessage('Invalid', parseErrorOf('{"a":1} x'), '{"a":1} x')).to.equal(
+            'Invalid: line 1, column 9'
+        )
+    })
+
+    it('counts a CR alone as a line break', () => {
+        const text = '{\r"a":1\r"b":2}'
+
+        expect(jsonParseErrorMessage('Invalid', parseErrorOf(text), text)).to.equal('Invalid: line 3, column 1')
+    })
+
+    it('computes the line and column from the position when the parser message gives only the position', () => {
+        const crOnly = '{\r"a":1\r"b":2}'
+        const crlf = '{\r\n"a":1\r\n"b":2}'
+        const after = '{"a":1}}'
+
+        expect(
+            jsonParseErrorMessage('Invalid', new SyntaxError('Unexpected string in JSON at position 8'), crOnly)
+        ).to.equal('Invalid: line 3, column 1')
+        expect(
+            jsonParseErrorMessage('Invalid', new SyntaxError('Unexpected string in JSON at position 10'), crlf)
+        ).to.equal('Invalid: line 3, column 1')
+        expect(
+            jsonParseErrorMessage(
+                'Invalid',
+                new SyntaxError('Unexpected non-whitespace character after JSON at position 7'),
+                after
+            )
+        ).to.equal('Invalid: line 1, column 8')
+    })
+
+    it('takes the line and column from the parser message when it gives them', () => {
+        const error = new SyntaxError('Unexpected token in JSON at position 2 (line 7 column 4)')
+
+        expect(jsonParseErrorMessage('Invalid', error, 'abc')).to.equal('Invalid: line 7, column 4')
+    })
 })
 
 describe('enabledMCP', () => {
