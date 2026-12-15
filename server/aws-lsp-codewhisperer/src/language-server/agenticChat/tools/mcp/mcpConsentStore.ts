@@ -94,7 +94,8 @@ function unicodeEscapes(text: string): string {
  * - private use and unassigned code points, whose look depends on the font
  * - <, > and &, as JSON encoders that make text safe to put in HTML escape them
  * Line feeds and U+0020 are left alone: JSON.stringify uses them for the layout and already escapes a line feed in a
- * string, and U+0020 is not escaped, so a run of them in a string stays a run of U+0020 in this text. The other
+ * string, and U+0020 is not escaped, so a run of them in a string stays a run of U+0020 in the text (a client that
+ * renders the text as HTML can still collapse it). The other
  * characters can occur only in strings, where a \u escape keeps the value.
  */
 const ESCAPED_CHARACTERS =
