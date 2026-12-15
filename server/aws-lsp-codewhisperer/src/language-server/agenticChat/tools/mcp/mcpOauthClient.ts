@@ -195,6 +195,14 @@ function urlForLog(url: string | URL): string {
     return parsed.origin + parsed.pathname
 }
 
+/** The MCP server URL for the OAuth `resource` parameter: a copy without its user name, password and fragment */
+function resourceParameter(rs: URL): string {
+    const resource = resourceUrlFromServerUrl(rs)
+    resource.username = ''
+    resource.password = ''
+    return resource.toString()
+}
+
 /**
  * The body of a response, decoded by its content encoding, and the encoding that was decoded, if any. Throws for an
  * encoding that the client cannot decode.
@@ -755,7 +763,7 @@ export class OAuthClient {
         const formParams: Record<string, string> = {
             grant_type: 'refresh_token',
             refresh_token: refresh,
-            resource: rs.toString(),
+            resource: resourceParameter(rs),
         }
         const headers: Record<string, string> = { 'content-type': 'application/x-www-form-urlencoded' }
 
@@ -802,7 +810,7 @@ export class OAuthClient {
             response_type: 'code',
             code_challenge: challenge,
             code_challenge_method: 'S256',
-            resource: rs.toString(),
+            resource: resourceParameter(rs),
             scope: scopes.join(' '),
             redirect_uri: redirectUri,
             state,
@@ -840,7 +848,7 @@ export class OAuthClient {
             code,
             code_verifier: verifier,
             redirect_uri: redirectUri,
-            resource: rs.toString(),
+            resource: resourceParameter(rs),
         }
         const tokenHeaders: Record<string, string> = { 'content-type': 'application/x-www-form-urlencoded' }
 
