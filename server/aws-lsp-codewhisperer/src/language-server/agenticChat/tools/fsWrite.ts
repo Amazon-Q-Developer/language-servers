@@ -73,7 +73,8 @@ export class FsWrite {
                     if (oldContent === params.fileText) {
                         throw new FileExistsWithSameContentError()
                     }
-                    // The model reads the file without invisible characters, and the write would keep them
+                    // The model reads the file without invisible characters, so this text is the file as the model
+                    // sees it
                     if (sanitizeInput(oldContent) === params.fileText) {
                         throw new FileDiffersOnlyByHiddenCharactersError()
                     }
