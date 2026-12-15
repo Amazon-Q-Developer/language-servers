@@ -206,7 +206,7 @@ export class FsWrite {
                 '- When you need to modify or delete specific portions of a file (use fsReplace instead)\n' +
                 '- When you need to rename, move, or delete a file\n\n' +
                 '## Command details\n' +
-                '- `create`: Creates a new file at `path` with the specified `fileText` content. If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file keeps the characters of that line that are not shown. To remove them, use fsReplace with an `oldStr` that includes them, or a shell command. Use this command for initial file creation, scaffolding new projects, or replacing entire file contents.\n' +
+                '- `create`: Creates a new file at `path` with the specified `fileText` content. If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file keeps the characters of that line that are not shown. To remove them, use fsReplace with an `oldStr` that includes them, or a shell command. A `fileText` that equals the file, or the file as shown, is refused. Use this command for initial file creation, scaffolding new projects, or replacing entire file contents.\n' +
                 '- `append`: Adds the specified `fileText` content to the end of an existing file at `path`. Automatically adds a newline if the file does not end with one. The file must exist before using this command.',
             inputSchema: {
                 type: 'object',

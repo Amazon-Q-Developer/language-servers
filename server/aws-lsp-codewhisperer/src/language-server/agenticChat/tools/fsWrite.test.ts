@@ -87,12 +87,12 @@ describe('FsWrite Tool', function () {
         assert.ok(!stream.locked)
     })
 
-    it('says in the spec which lines of an overwritten file keep characters that are not shown', function () {
+    it('says in the spec which lines of an overwritten file keep characters that are not shown and which fileText is refused', function () {
         const { description } = new FsWrite(features).getSpec()
 
         assert.ok(
             description.includes(
-                'If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file keeps the characters of that line that are not shown. To remove them, use fsReplace with an `oldStr` that includes them, or a shell command.'
+                'If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file keeps the characters of that line that are not shown. To remove them, use fsReplace with an `oldStr` that includes them, or a shell command. A `fileText` that equals the file, or the file as shown, is refused.'
             )
         )
         assert.ok(!description.includes('it will be overwritten'))
