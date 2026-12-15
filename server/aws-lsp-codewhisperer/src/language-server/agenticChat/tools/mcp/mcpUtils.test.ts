@@ -47,6 +47,8 @@ import {
     MAX_TOOL_EXEC_TIMEOUT_MS,
     isUsableToolExecTimeout,
     resolveMcpRequestTimeoutMs,
+    readAgentConfigToChange,
+    jsonParseErrorMessage,
 } from './mcpUtils'
 import { getReservedBuiltInToolNames, STATIC_BUILT_IN_TOOL_NAMES } from '../../constants/toolConstants'
 import type { AgentConfig, MCPServerConfig } from './mcpTypes'
@@ -56,6 +58,9 @@ import { pathToFileURL } from 'url'
 import * as sinon from 'sinon'
 import { URI } from 'vscode-uri'
 import { sanitizeInput } from '../../../../shared/utils'
+
+/** A config file with an unquoted value: the parser's message quotes the text around it, part of the value too */
+const UNQUOTED_TOKEN_JSON = '{"mcpServers":{"a":{"env":{"API_KEY":sk-live-ABCDEF123456}}}}'
 
 /** The error that `promise` rejects with. Fails the test if the promise resolves. */
 async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
@@ -287,6 +292,18 @@ describe('loadAgentConfig', () => {
         expect(fs.existsSync(agentPath)).to.be.true
         const content = fs.readFileSync(agentPath, 'utf-8')
         expect(content).to.contain('tools')
+    })
+
+    it('reports an agent config that is not valid JSON with its line and column and no text from the file', async () => {
+        const agentPath = path.join(tmpDir, 'agent.json')
+        fs.writeFileSync(agentPath, '{\n  "name": "mine"\n  "env": "sk-live-ABCDEF123456"\n}')
+        const warn = sinon.spy(logger, 'warn')
+
+        const result = await loadAgentConfig(workspace, logger, [agentPath], null, false)
+
+        const expected = `Invalid JSON in agent config at ${agentPath}: line 3, column 3`
+        expect(result.errors.get(agentPath)).to.equal(expected)
+        sinon.assert.calledWith(warn, expected)
     })
 
     it('creates the default agent config at no other global config path', async () => {
@@ -1036,6 +1053,18 @@ describe('loadMcpServerConfigs error handling', () => {
         expect(result.errors.get(invalidJsonPath)).to.include('Invalid JSON')
     })
 
+    it('reports an MCP config that is not valid JSON with no text from the file', async () => {
+        const invalidJsonPath = path.join(tmpDir, 'invalid.json')
+        fs.writeFileSync(invalidJsonPath, UNQUOTED_TOKEN_JSON)
+        const warn = sinon.spy(logger, 'warn')
+
+        const result = await loadMcpServerConfigs(workspace, logger, [invalidJsonPath])
+
+        expect(result.errors.get(invalidJsonPath)).to.equal(`Invalid JSON in MCP config at ${invalidJsonPath}`)
+        sinon.assert.calledWith(warn, `Invalid JSON in MCP config at ${invalidJsonPath}`)
+        warn.restore()
+    })
+
     it('captures missing mcpServers field errors', async () => {
         const missingFieldPath = path.join(tmpDir, 'missing-field.json')
         fs.writeFileSync(missingFieldPath, '{"someOtherField": {}}')
@@ -1074,6 +1103,26 @@ describe('loadMcpServerConfigs error handling', () => {
         expect(result.servers.has('validServer')).to.be.true
         expect(result.errors.size).to.equal(1)
         expect(result.errors.get(invalidPath)).to.include('Invalid JSON')
+    })
+})
+
+describe('jsonParseErrorMessage', () => {
+    it('gives the line and column of a position in a later line', () => {
+        const text = '{\r\n  "a": 1\r\n  "b": 2\r\n}'
+        let error: unknown
+        try {
+            JSON.parse(text)
+        } catch (e) {
+            error = e
+        }
+
+        expect(jsonParseErrorMessage('Invalid', error, text)).to.equal('Invalid: line 3, column 3')
+    })
+
+    it('reads no position from file text that a parser message quotes', () => {
+        const error = new SyntaxError(`Unexpected token 'x', "[x in JSON at position 3]" is not valid JSON`)
+
+        expect(jsonParseErrorMessage('Invalid', error, '[x in JSON at position 3]')).to.equal('Invalid')
     })
 })
 
@@ -2403,6 +2452,36 @@ describe('saveServerSpecificAgentConfig', () => {
         expect(error).to.be.instanceOf(SyntaxError)
         expect(fs.readFileSync(configPath, 'utf-8')).to.equal(original)
     })
+
+    for (const [kind, text, detail] of [
+        ['an unquoted value (its parser message gives no position)', UNQUOTED_TOKEN_JSON, ''],
+        ['a missing comma', '{\n  "name": "mine"\n  "env": "sk-live-ABCDEF123456"\n}', ': line 3, column 3'],
+        ['an early end', '{"token": "sk-live-ABCDEF123456", "on": tr', ': the file ends early'],
+    ]) {
+        it(`names the file and holds no text from it for an agent config with ${kind}`, async () => {
+            const configPath = path.join(tmpDir, 'agent-config.json')
+            fs.writeFileSync(configPath, text)
+            const error = sinon.spy(logger, 'error')
+            const message = (file: string) => `The agent config ${JSON.stringify(file)} is not valid JSON${detail}`
+
+            const read = await rejectionOf(readAgentConfigToChange(workspace, configPath))
+            const saved = await rejectionOf(
+                saveServerSpecificAgentConfig(workspace, logger, 's', { command: 'c' }, ['@s'], [], configPath)
+            )
+
+            expect(read).to.be.instanceOf(SyntaxError)
+            expect(read.message).to.equal(message(configPath))
+            // The save reads the file at the path that its write check resolved
+            const resolvedPath = path.join(fs.realpathSync.native(tmpDir), 'agent-config.json')
+            expect(saved).to.be.instanceOf(SyntaxError)
+            expect(saved.message).to.equal(message(resolvedPath))
+            sinon.assert.calledOnce(error)
+            expect(error.firstCall.args[0]).to.not.include('sk-live')
+            expect(error.firstCall.args[0]).to.include(message(resolvedPath))
+            expect(fs.readFileSync(configPath, 'utf-8')).to.equal(text)
+            error.restore()
+        })
+    }
 
     it('fails without writing when the existing file cannot be read', async () => {
         const configPath = path.join(tmpDir, 'agent-config.json')

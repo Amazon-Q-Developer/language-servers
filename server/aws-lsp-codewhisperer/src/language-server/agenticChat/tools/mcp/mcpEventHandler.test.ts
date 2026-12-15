@@ -934,6 +934,24 @@ describe('McpEventHandler error handling', () => {
                 expect(readAgentConfig().mcpServers.a).to.include({ command: 'node' })
             })
 
+            it('shows and logs an agent config that is not valid JSON with no text from the file', async () => {
+                await openEditForm(tools, allowedTools)
+                const invalid = '{"mcpServers":{"a":{"env":{"API_KEY":sk-live-ABCDEF123456}}}}'
+                fs.writeFileSync(agentPath, invalid)
+
+                const result: any = await saveA()
+
+                expect(result.id).to.equal('edit-mcp')
+                expect(result.header.status.title).to.equal(
+                    `The agent config ${JSON.stringify(agentPath)} is not valid JSON`
+                )
+                sinon.assert.notCalled(addServer)
+                const logged = features.logging.error.getCalls().map((call: sinon.SinonSpyCall) => String(call.args[0]))
+                expect(logged).to.not.be.empty
+                expect(logged.join('\n')).to.not.include('sk-live')
+                expect(fs.readFileSync(agentPath, 'utf8')).to.equal(invalid)
+            })
+
             it('leaves no entries of the server in memory when it cannot be added back either', async () => {
                 await openEditForm(tools, allowedTools)
                 addServer.onFirstCall().rejects(new Error('MCP: server is busy'))
