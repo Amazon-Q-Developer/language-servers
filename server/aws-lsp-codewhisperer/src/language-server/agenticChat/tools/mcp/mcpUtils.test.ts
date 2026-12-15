@@ -1793,11 +1793,15 @@ describe('migrateToAgentConfig', () => {
                 fs.mkdirSync(path.dirname(globalAgentPath), { recursive: true })
                 fs.writeFileSync(globalAgentPath, legacyAgentConfig)
                 workspace.fs.writeFile = () => Promise.reject(new Error('disk full'))
+                // The migration builds the requested path from the folder URI, as getWorkspaceAgentConfigPaths does
+                // (on Windows that path has a lower-case drive letter)
+                const [requestedPath] = getWorkspaceAgentConfigPaths([URI.file(wsDir).toString()])
 
-                await migrateToAgentConfig(workspace, logger, mockAgent).catch(() => undefined)
+                const error = await rejectionOf(migrateToAgentConfig(workspace, logger, mockAgent))
 
+                expect(error.message).to.equal('disk full')
                 expect(errors).to.include(
-                    `Failed to save agent config to ${realAgentPath} (requested as ${agentPath}): Error: disk full`
+                    `Failed to save agent config to ${realAgentPath} (requested as ${requestedPath}): Error: disk full`
                 )
             })
         })
