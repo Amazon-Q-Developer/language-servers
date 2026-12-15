@@ -768,12 +768,13 @@ export function sanitizeInputWithOffsets(text: string): {
 const LINE_BREAK = /(\r\n|\r|\n)/
 
 /**
- * The result of a line restorer: the restored text, and `shift`, which maps an offset in the input to `text` when the
- * offset is not strictly inside a restored line
+ * The result of a line restorer: the restored text; `shift`, which maps an offset in the input to `text` when the
+ * offset is not strictly inside a restored line; and `restoredLines`, the 1-based numbers of the lines that it changed
  */
 export interface RestoredLines {
     text: string
     shift: (offset: number) => number
+    restoredLines: number[]
 }
 
 /**
@@ -795,6 +796,7 @@ export function createLineRestorer(original: string): (output: string, keep?: nu
     return (output: string, keep: number[] = []) => {
         // For each restored line: its end offset in `output` and the number of units that it added
         const added: { end: number; length: number }[] = []
+        const restoredLines: number[] = []
         let start = 0
         const text = output
             .split(LINE_BREAK)
@@ -807,12 +809,15 @@ export function createLineRestorer(original: string): (output: string, keep?: nu
                     return part
                 }
                 added.push({ end, length: restored.length - part.length })
+                if (restored !== part) {
+                    restoredLines.push(i / 2 + 1)
+                }
                 return restored
             })
             .join('')
         const shift = (offset: number) =>
             added.reduce((sum, line) => (line.end <= offset ? sum + line.length : sum), offset)
-        return { text, shift }
+        return { text, shift, restoredLines }
     }
 }
 

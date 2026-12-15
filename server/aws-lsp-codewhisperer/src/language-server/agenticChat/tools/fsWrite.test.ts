@@ -164,6 +164,67 @@ describe('FsWrite Tool', function () {
             assert.strictEqual(content, 'who = "👩\u200D💻"\nword = "co\u00ADop"\nn = 2\nzw = "ac"\n')
         })
 
+        describe('the tool output and the debug log', function () {
+            async function createWithOutput(fileText: string, fileContent: string) {
+                const filePath = await tempFolder.write('restore.txt', fileContent)
+                const debug = features.logging.debug
+                debug.resetHistory()
+                const result = await new FsWrite(features).invoke(
+                    { command: 'create', fileText, path: filePath },
+                    await resolveCanonicalPath(filePath)
+                )
+                const keptLogs = debug.getCalls().filter(call => String(call.args[0]).includes('not shown'))
+                return { output: result.output.content, keptLogs: keptLogs.map(call => String(call.args[0])) }
+            }
+
+            it('lists the lines that kept characters that are not shown', async function () {
+                const { output, keptLogs } = await createWithOutput(
+                    'who = "👩💻"\nword = "coop"\nn = 2\nzw = "ac"\n',
+                    existing
+                )
+
+                assert.strictEqual(
+                    output,
+                    'File created successfully. 2 lines kept characters that are not shown: 1, 2.'
+                )
+                assert.deepStrictEqual(keptLogs, ['fsWrite: 2 lines kept characters that are not shown: 1, 2'])
+                for (const text of ['who', 'word', 'coop', '👩']) {
+                    assert.ok(!keptLogs[0].includes(text), `the debug line has "${text}"`)
+                }
+            })
+
+            it('says "1 line" for one line', async function () {
+                const { output } = await createWithOutput('n = 2\nword = "coop"\n', existing)
+
+                assert.strictEqual(output, 'File created successfully. 1 line kept characters that are not shown: 2.')
+            })
+
+            it('lists at most 10 line numbers and counts the rest', async function () {
+                const lines = Array.from({ length: 12 }, (_, i) => `v${i + 1} = "a\u200Bb"`)
+                const fileText = [...lines.map(line => line.replace('\u200B', '')), 'end'].join('\n')
+
+                const { output, keptLogs } = await createWithOutput(fileText, lines.join('\n'))
+
+                assert.strictEqual(
+                    output,
+                    'File created successfully. 12 lines kept characters that are not shown: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 2 more.'
+                )
+                assert.deepStrictEqual(keptLogs, [
+                    'fsWrite: 12 lines kept characters that are not shown: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 2 more',
+                ])
+            })
+
+            it('stays "File created successfully" with no debug line when no line kept such characters', async function () {
+                const changed = await createWithOutput('who = "x"\nn = 1\n', existing)
+                const plain = await createWithOutput('n = 2\n', 'n = 1\n')
+
+                for (const { output, keptLogs } of [changed, plain]) {
+                    assert.strictEqual(output, 'File created successfully')
+                    assert.deepStrictEqual(keptLogs, [])
+                }
+            })
+        })
+
         it('validate refuses a rewrite equal to what the model read, saying that only hidden characters differ', async function () {
             const filePath = await tempFolder.write('restore.txt', existing)
             const params: CreateParams = { command: 'create', fileText: modelView, path: filePath }

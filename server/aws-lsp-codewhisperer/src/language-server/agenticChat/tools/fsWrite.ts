@@ -16,7 +16,7 @@ import {
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import { LocalProjectContextController } from '../../../shared/localProjectContextController'
 import { URI } from 'vscode-uri'
-import { restoreSanitizedLines, sanitizeInput } from '../../../shared/utils'
+import { createLineRestorer, sanitizeInput } from '../../../shared/utils'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -94,10 +94,17 @@ export class FsWrite {
         let content = ''
         let fileUpdate: InvokeOutput['fileUpdate']
         switch (params.command) {
-            case 'create':
-                fileUpdate = await this.handleCreate(params, targetPath)
+            case 'create': {
+                const created = await this.handleCreate(params, targetPath)
+                fileUpdate = created.fileUpdate
                 content = 'File created successfully'
+                if (created.restoredLines.length > 0) {
+                    const kept = describeKeptLines(created.restoredLines)
+                    this.logging.debug(`fsWrite: ${kept}`)
+                    content += `. ${kept}.`
+                }
                 break
+            }
             case 'append':
                 fileUpdate = await this.handleAppend(params, targetPath)
                 content = 'File appended successfully'
@@ -141,13 +148,20 @@ export class FsWrite {
                 : targetPath.state === 'existing'
         // The model reads the file without invisible characters. createLineRestorer says which lines get them back.
         let readDone = false
+        let restoredLines: number[] = []
         const write = (readExisting: boolean) =>
             updateCheckedFile(
                 this.workspace,
                 targetPath,
                 existing => {
                     readDone = true
-                    return readExisting ? restoreSanitizedLines(content, existing) : content
+                    if (!readExisting) {
+                        restoredLines = []
+                        return content
+                    }
+                    const restored = createLineRestorer(existing)(content)
+                    restoredLines = restored.restoredLines
+                    return restored.text
                 },
                 { create: true, readExisting },
                 this.logging
@@ -165,7 +179,7 @@ export class FsWrite {
             const filePath = URI.file(targetPath.path).fsPath
             return controller.updateIndexAndContextCommand([filePath], true)
         })
-        return outcome
+        return { fileUpdate: outcome, restoredLines }
     }
 
     private async handleAppend(params: AppendParams, targetPath: CheckedTarget) {
@@ -223,6 +237,13 @@ export class FsWrite {
             },
         } as const
     }
+}
+
+/** For example "2 lines kept characters that are not shown: 1, 2", with at most 10 line numbers listed */
+const describeKeptLines = (lines: number[]) => {
+    const listed = lines.slice(0, 10).join(', ')
+    const more = lines.length > 10 ? ` and ${lines.length - 10} more` : ''
+    return `${lines.length === 1 ? '1 line' : `${lines.length} lines`} kept characters that are not shown: ${listed}${more}`
 }
 
 const getAppendContent = (params: AppendParams, oldContent: string) => {

@@ -9,7 +9,7 @@ import {
 import { EmptyPathError, EmptyDiffsError, FileNotExistsError, TextNotFoundError, MultipleMatchesError } from '../errors'
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import * as os from 'os'
-import { hasRemovedCharacters, restoreSanitizedLines, sanitizeInputWithOffsets } from '../../../shared/utils'
+import { createLineRestorer, hasRemovedCharacters, sanitizeInputWithOffsets } from '../../../shared/utils'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -62,13 +62,20 @@ export class FsReplace {
      * The requested `params.path` is not resolved again.
      */
     public async invoke(params: FsReplaceParams, targetPath: CheckedTarget): Promise<InvokeOutput> {
-        const fileUpdate = await this.handleReplace(params, targetPath)
+        const { fileUpdate, restoredLineCount } = await this.handleReplace(params, targetPath)
+        let content = 'File updated successfully'
+        if (restoredLineCount > 0) {
+            const lines = restoredLineCount === 1 ? '1 line' : `${restoredLineCount} lines`
+            const kept = `${lines} of the new text kept characters that are not shown`
+            this.logging.debug(`fsReplace: ${kept}`)
+            content += `. ${kept}.`
+        }
 
         return {
             fileUpdate,
             output: {
                 kind: 'text',
-                content: 'File updated successfully',
+                content,
             },
         }
     }
@@ -86,13 +93,19 @@ export class FsReplace {
     }
 
     private async handleReplace(params: ReplaceParams, targetPath: CheckedTarget) {
-        return updateCheckedFile(
+        let restoredLineCount = 0
+        const fileUpdate = await updateCheckedFile(
             this.workspace,
             targetPath,
-            fileContent => getReplaceContent(params, fileContent),
+            fileContent => {
+                const replaced = getReplaceContent(params, fileContent)
+                restoredLineCount = replaced.restoredLineCount
+                return replaced.content
+            },
             {},
             this.logging
         )
+        return { fileUpdate, restoredLineCount }
     }
 
     public getSpec() {
@@ -153,7 +166,9 @@ export class FsReplace {
     }
 }
 
+/** The new file content, and the number of lines of the new text that createLineRestorer changed */
 const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
+    let restoredLineCount = 0
     // Detect line ending from oldContent (CRLF, LF, or CR)
     const match = fileContent.match(/\r\n|\r|\n/)
     const lineEnding = match ? match[0] : os.EOL
@@ -175,14 +190,17 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         const [startIndex, endIndex] = exactMatch ?? findSanitizedMatch(fileContent, normalizedOldStr, diff.oldStr)
         // For a match in the text that the model reads, see createLineRestorer for the lines of newStr that get
         // removed characters back
-        const replacement = exactMatch
-            ? normalizedNewStr
-            : restoreSanitizedLines(normalizedNewStr, fileContent.substring(startIndex, endIndex))
+        let replacement = normalizedNewStr
+        if (!exactMatch) {
+            const restored = createLineRestorer(fileContent.substring(startIndex, endIndex))(normalizedNewStr)
+            replacement = restored.text
+            restoredLineCount += restored.restoredLines.length
+        }
 
         // Perform the replacement using string operations instead of regex
         fileContent = fileContent.substring(0, startIndex) + replacement + fileContent.substring(endIndex)
     }
-    return fileContent
+    return { content: fileContent, restoredLineCount }
 }
 
 /** The start and end of the only exact match of `searchStr`, or undefined when there is none */

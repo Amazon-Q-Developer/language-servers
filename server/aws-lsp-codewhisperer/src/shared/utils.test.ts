@@ -1489,6 +1489,14 @@ describe('createLineRestorer', () => {
         assert.strictEqual(restore('x').text, 'x')
         assert.strictEqual(restore('const word = "coop"').text, 'const word = "co\u00ADop"')
     })
+
+    it('lists the 1-based numbers of the output lines that it changed', () => {
+        const restoreMixed = createLineRestorer('a\u200Bb\nplain\n')
+
+        assert.deepStrictEqual(restoreMixed('plain\r\nab\r\nab\r\nx').restoredLines, [2, 3])
+        assert.deepStrictEqual(restoreMixed('plain\nx').restoredLines, [])
+        assert.deepStrictEqual(restore(output, [output.indexOf('word')]).restoredLines, [1])
+    })
 })
 
 describe('sanitizeRequestInput', () => {

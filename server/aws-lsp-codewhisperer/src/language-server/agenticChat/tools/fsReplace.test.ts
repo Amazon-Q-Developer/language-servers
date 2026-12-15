@@ -387,6 +387,66 @@ describe('FsReplace Tool', function () {
             assert.strictEqual(result, 'x a\u200Bb')
         })
 
+        describe('the tool output and the debug log', function () {
+            async function replaceWithOutput(fileText: string, diffs: ReplaceParams['diffs']) {
+                const filePath = await tempFolder.write('invisible.txt', fileText)
+                const debug = features.logging.debug
+                debug.resetHistory()
+                const result = await new FsReplace(features).invoke(
+                    { path: filePath, diffs },
+                    await checkedTarget(filePath)
+                )
+                const keptLogs = debug.getCalls().filter(call => String(call.args[0]).includes('not shown'))
+                return {
+                    output: result.output.content,
+                    keptLogs: keptLogs.map(call => String(call.args[0])),
+                    content: await features.workspace.fs.readFile(filePath),
+                }
+            }
+
+            it('counts the lines of the new text that kept characters that are not shown', async function () {
+                const { output, keptLogs, content } = await replaceWithOutput('say("👩\u200D💻")\nx = a\u200Bb', [
+                    { oldStr: 'say("👩💻")\nx = ab', newStr: 'say("👩💻")\nx = c' },
+                ])
+
+                assert.strictEqual(content, 'say("👩\u200D💻")\nx = c')
+                assert.strictEqual(
+                    output,
+                    'File updated successfully. 1 line of the new text kept characters that are not shown.'
+                )
+                assert.deepStrictEqual(keptLogs, [
+                    'fsReplace: 1 line of the new text kept characters that are not shown',
+                ])
+            })
+
+            it('counts the lines over all diffs', async function () {
+                const { output, keptLogs } = await replaceWithOutput('p = a\u200Bb\nq = 1\nr = c\u00ADd\ns = 2', [
+                    { oldStr: 'p = ab\nq = 1', newStr: 'p = ab\nq = 3' },
+                    { oldStr: 'r = cd\ns = 2', newStr: 'r = cd\ns = 4' },
+                ])
+
+                assert.strictEqual(
+                    output,
+                    'File updated successfully. 2 lines of the new text kept characters that are not shown.'
+                )
+                assert.deepStrictEqual(keptLogs, [
+                    'fsReplace: 2 lines of the new text kept characters that are not shown',
+                ])
+            })
+
+            it('stays "File updated successfully" with no debug line when no line kept such characters', async function () {
+                const sanitizedMatch = await replaceWithOutput('let x = "a\uFEFFb"\nnext', [
+                    { oldStr: 'x = "ab"', newStr: 'x = "c"' },
+                ])
+                const exactMatch = await replaceWithOutput('a\u200Bb\nc', [{ oldStr: 'c', newStr: 'd' }])
+
+                for (const { output, keptLogs } of [sanitizedMatch, exactMatch]) {
+                    assert.strictEqual(output, 'File updated successfully')
+                    assert.deepStrictEqual(keptLogs, [])
+                }
+            })
+        })
+
         it('throws when the text is not found with or without those characters', async function () {
             await assert.rejects(replace('a\u200Bb', 'zz', 'x'), /No occurrences of "zz" were found/)
         })
