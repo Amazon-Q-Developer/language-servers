@@ -381,10 +381,23 @@ describe('FsReplace Tool', function () {
             )
         })
 
-        it('uses an exact match first', async function () {
-            const result = await replace('ab a\u200Bb', 'ab', 'x')
+        it('throws and changes nothing when an exact match is one of more matches without those characters', async function () {
+            const filePath = await tempFolder.write('invisible.txt', 'ab a\u200Bb')
+            const params: ReplaceParams = { path: filePath, diffs: [{ oldStr: 'ab', newStr: 'x' }] }
 
-            assert.strictEqual(result, 'x a\u200Bb')
+            await assert.rejects(
+                new FsReplace(features).invoke(params, await checkedTarget(params.path)),
+                /Multiple occurrences of "ab" were found when only 1 is expected/
+            )
+            assert.strictEqual(await features.workspace.fs.readFile(filePath), 'ab a\u200Bb')
+        })
+
+        it('uses an exact match when the text without those characters has one match', async function () {
+            assert.strictEqual(await replace('ab c\u200Bd', 'ab', 'x'), 'x c\u200Bd')
+        })
+
+        it('uses the exact match of an oldStr that has those characters', async function () {
+            assert.strictEqual(await replace('co\u00ADop coop', 'co\u00ADop', 'coop'), 'coop coop')
         })
 
         describe('the tool output and the debug log', function () {
@@ -455,6 +468,7 @@ describe('FsReplace Tool', function () {
             const view = sinon.spy(utils, 'sanitizeInputWithOffsets')
             try {
                 await assert.rejects(replace('plain \u26A0\uFE0F text', 'zz', 'x'), /No occurrences of "zz" were found/)
+                assert.strictEqual(await replace('plain \u26A0\uFE0F text', 'plain', 'x'), 'x \u26A0\uFE0F text')
                 sinon.assert.notCalled(view)
 
                 await assert.rejects(replace('a\u200Bb', 'zz', 'x'), /No occurrences of "zz" were found/)

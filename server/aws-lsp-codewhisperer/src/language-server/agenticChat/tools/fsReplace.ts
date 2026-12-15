@@ -203,7 +203,10 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
     return { content: fileContent, restoredLineCount }
 }
 
-/** The start and end of the only exact match of `searchStr`, or undefined when there is none */
+/**
+ * The start and end of the only exact match of `searchStr`, or undefined when there is none. When `searchStr` has no
+ * character that `sanitizeInput` removes, it must also match at most once in the file text without those characters.
+ */
 const findExactMatch = (fileContent: string, searchStr: string, oldStr: string): [number, number] | undefined => {
     const startIndex = fileContent.indexOf(searchStr)
     if (startIndex === -1) {
@@ -211,6 +214,13 @@ const findExactMatch = (fileContent: string, searchStr: string, oldStr: string):
     }
     if (fileContent.indexOf(searchStr, startIndex + 1) !== -1) {
         throw new MultipleMatchesError(oldStr)
+    }
+    if (hasRemovedCharacters(fileContent) && !hasRemovedCharacters(searchStr)) {
+        const { sanitized } = sanitizeInputWithOffsets(fileContent)
+        const first = sanitized.indexOf(searchStr)
+        if (first !== -1 && sanitized.indexOf(searchStr, first + 1) !== -1) {
+            throw new MultipleMatchesError(oldStr)
+        }
     }
     return [startIndex, startIndex + searchStr.length]
 }
