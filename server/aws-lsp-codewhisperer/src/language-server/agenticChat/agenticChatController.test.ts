@@ -2824,7 +2824,13 @@ describe('AgenticChatController', () => {
         describe('lines that the model returns unchanged', () => {
             const selectedText = 'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\nconst n = 1\nconst m = 2\n'
 
-            async function runInlineChat(chunks: (string | ChatResponseStream)[], partialResultToken?: number) {
+            async function runInlineChat(
+                chunks: (string | ChatResponseStream)[],
+                partialResultToken?: number,
+                cursorState: ({ position: Position } | { range: { start: Position; end: Position } })[] = [
+                    { range: { start: { line: 1, character: 3 }, end: { line: 4, character: 2 } } },
+                ]
+            ) {
                 testFeatures.openDocument(
                     TextDocument.create('file:///restore.ts', 'typescript', 1, `before\n${selectedText}after\n`)
                 )
@@ -2842,12 +2848,21 @@ describe('AgenticChatController', () => {
                     {
                         prompt: { prompt: 'Change m' },
                         textDocument: { uri: 'file:///restore.ts' },
-                        cursorState: [{ range: { start: { line: 1, character: 3 }, end: { line: 4, character: 2 } } }],
+                        cursorState,
                         partialResultToken,
                     },
                     mockCancellationToken
                 )
             }
+
+            it('keep their invisible characters only from the line of a cursor position', async () => {
+                const result = await runInlineChat(['const who = "👩💻"\nconst word = "coop"'], undefined, [
+                    { position: { line: 2, character: 3 } },
+                ])
+
+                assert.ok(!(result instanceof ResponseError))
+                assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"\nconst word = "co\u00ADop"')
+            })
 
             it('keep their invisible characters, and changed lines get none', async () => {
                 const result = await runInlineChat([
