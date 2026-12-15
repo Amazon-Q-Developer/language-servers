@@ -102,8 +102,9 @@ const BUILT_IN_SERVER_NAME = 'builtIn'
 /** The server name that the MCP permissions UI uses for the built-in tools */
 const BUILT_IN_TOOLS_UI_SERVER_NAME = 'Built-in'
 
-// A value is cut only when the file that the prompt's "View full configuration" action opens holds it: the
-// workspace prompt of a server that is not a registry server. Other prompts show values in full (truncate false).
+// A value is cut only when the file that the prompt's "View full configuration" action opens holds it: every value of
+// the workspace prompt of a server that is not a registry server, and the tools line of every workspace prompt. The
+// other values of a registry server's prompt are shown in full (truncate false).
 function formatConsentPreview(value: string, truncate: boolean = true): string {
     const truncated = truncate && value.length > MCP_CONSENT_PREVIEW_MAX_LENGTH
     // A line break or a bidirectional override in a value must not change how the rest of the prompt reads
