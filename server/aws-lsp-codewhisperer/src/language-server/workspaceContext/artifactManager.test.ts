@@ -1,4 +1,5 @@
 import * as sinon from 'sinon'
+import * as assert from 'assert'
 import { URI } from 'vscode-uri'
 import { Logging, Workspace, WorkspaceFolder } from '@aws/language-server-runtimes/server-interface'
 import { ArtifactManager } from './artifactManager'
@@ -59,6 +60,33 @@ describe('ArtifactManager', () => {
                 sinon.match.map,
                 'lib'
             )
+        })
+
+        it('returns the file metadata of every directory that it processes', async () => {
+            const srcFile = { filePath: '/work/proj/src/a.ts' }
+            const libFile = { filePath: '/work/proj/lib/b.ts' }
+            processFilesByLanguage.onFirstCall().resolves([srcFile])
+            processFilesByLanguage.onSecondCall().resolves([libFile])
+
+            const result = await artifactManager.addNewDirectories(
+                [URI.file('/work/proj/src'), URI.file('/work/proj/lib')],
+                proj
+            )
+
+            assert.deepStrictEqual(result, [srcFile, libFile])
+        })
+
+        it('leaves out a directory that fails and returns the metadata of the others', async () => {
+            const libFile = { filePath: '/work/proj/lib/b.ts' }
+            processDirectory.onFirstCall().rejects(new Error('read failed'))
+            processFilesByLanguage.resolves([libFile])
+
+            const result = await artifactManager.addNewDirectories(
+                [URI.file('/work/proj/src'), URI.file('/work/proj/lib')],
+                proj
+            )
+
+            assert.deepStrictEqual(result, [libFile])
         })
     })
 

@@ -96,11 +96,11 @@ export class ArtifactManager {
 
     /**
      * Processes the files of each directory in `newDirectories` as part of `workspaceFolder`, the workspace folder that
-     * the file event handler found for them. Each directory's result replaces the previous one, so the result is that
-     * of the last directory that was processed without an error. Every caller passes one directory.
+     * the file event handler found for them. The result holds the file metadata of every directory that was processed
+     * without an error.
      */
     async addNewDirectories(newDirectories: URI[], workspaceFolder: WorkspaceFolder): Promise<FileMetadata[]> {
-        let zipFileMetadata: FileMetadata[] = []
+        const zipFileMetadata: FileMetadata[] = []
         const fileSizeDetails: FileSizeDetails = {
             includedFileCount: 0,
             includedSize: 0,
@@ -114,11 +114,13 @@ export class ArtifactManager {
                 const relativePath = path.relative(workspacePath, directory.path)
 
                 const filesByLanguage = await this.processDirectory(workspaceFolder, directory.path, relativePath)
-                zipFileMetadata = await this.processFilesByLanguage(
-                    workspaceFolder,
-                    fileSizeDetails,
-                    filesByLanguage,
-                    relativePath
+                zipFileMetadata.push(
+                    ...(await this.processFilesByLanguage(
+                        workspaceFolder,
+                        fileSizeDetails,
+                        filesByLanguage,
+                        relativePath
+                    ))
                 )
             } catch (error) {
                 this.logging.warn(`Error processing new directory ${directory.path}: ${error}`)
