@@ -503,6 +503,8 @@ describe('FsReplace Tool', function () {
                 for (const [fileText, oldStr, newStr, expected] of [
                     ['\u26A0\uFE0F\u200Babc', '\uFE0Fabc', 'abc', '\u26A0abc'],
                     ['ab\u200Bc 1\uFE0F\u20E3', 'abc 1\uFE0F', 'abc 1', 'abc 1\u20E3'],
+                    // The U+200B between \r and \n gives the matched text one more line than the text without it
+                    ['x\r\n\u26A0\uFE0F\u200Babc\r\u200B\nd', '\uFE0Fabc\nd', 'abc\nd', 'x\r\n\u26A0abc\r\nd'],
                 ]) {
                     const { output, keptLogs, content } = await replaceWithOutput(fileText, [{ oldStr, newStr }])
 

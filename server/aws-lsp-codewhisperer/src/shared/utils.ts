@@ -780,9 +780,10 @@ export interface RestoredLines {
 /**
  * Returns a function that replaces each line of its `output` that equals the shown form of a line of `original`
  * with that original line, when exactly one distinct line of `original` has that form and the form is not blank.
- * The shown form of a line is its `sanitizeInput` form or, when `shown` has as many lines as `original`, the line of
- * `shown` at the same place. Pass as `shown` the text that the model reads for `original` when `original` is cut
- * from a larger text, because a character just outside it can decide what `sanitizeInput` keeps at its edges.
+ * The shown form of a line is its `sanitizeInput` form, except that, when `shown` is given, the first and the last
+ * line of `original` take the first and the last line of `shown`. Pass as `shown` the `sanitizeInput` form of the
+ * larger text at the place of `original` when `original` is cut from it, because a character just outside
+ * `original` can decide what `sanitizeInput` keeps at its start or end.
  * A line that one of the `keep` offsets falls strictly inside is left as it is.
  */
 export function createLineRestorer(
@@ -790,9 +791,14 @@ export function createLineRestorer(
     shown?: string
 ): (output: string, keep?: number[]) => RestoredLines {
     const lines = original.split(LINE_BREAK).filter((_, i) => i % 2 === 0)
-    const shownLines = shown?.split(LINE_BREAK).filter((_, i) => i % 2 === 0)
-    // Removed characters between \r and \n give `original` more lines than `shown`, and the lines do not pair up
-    const forms = shownLines?.length === lines.length ? shownLines : lines.map(line => sanitizeInput(line))
+    const forms = lines.map(line => sanitizeInput(line))
+    if (shown !== undefined) {
+        // A line between two line breaks has the same form alone and in the larger text. The first and the last lines
+        // pair up also when removed characters between \r and \n give `original` more lines than `shown`.
+        const shownLines = shown.split(LINE_BREAK).filter((_, i) => i % 2 === 0)
+        forms[0] = shownLines[0]
+        forms[forms.length - 1] = shownLines[shownLines.length - 1]
+    }
     // Shown form -> its original line, or undefined when more than one distinct line has that form
     const originals = new Map<string, string | undefined>()
     lines.forEach((line, i) => {

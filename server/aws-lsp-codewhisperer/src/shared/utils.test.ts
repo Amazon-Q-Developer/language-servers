@@ -1499,18 +1499,24 @@ describe('createLineRestorer', () => {
         assert.deepStrictEqual(restore(output, [output.indexOf('word')]).restoredLines, [1])
     })
 
-    it('uses the lines of shown as the shown forms when shown has as many lines', () => {
-        // Alone, the leading U+FE0F is removed; in the text that the model reads it belongs to an emoji before it
+    it('uses the first and the last line of shown as the shown forms of those lines', () => {
+        // Alone, the leading U+FE0F is removed; in the larger text it belongs to an emoji before it
         const cut = '\uFE0F\u200Babc\nx = a\u200Bb'
 
         assert.strictEqual(createLineRestorer(cut)('abc').text, '\uFE0F\u200Babc')
         assert.strictEqual(createLineRestorer(cut, '\uFE0Fabc\nx = ab')('abc\nx = ab').text, 'abc\nx = a\u200Bb')
         assert.strictEqual(createLineRestorer(cut, '\uFE0Fabc\nx = ab')('\uFE0Fabc').text, '\uFE0F\u200Babc')
+        // Alone, the trailing U+FE0F is removed; in the larger text a U+20E3 after it makes it part of a keycap
+        assert.strictEqual(createLineRestorer('a\u200Bb\nc 1\uFE0F', 'ab\nc 1\uFE0F')('ab\nc 1').text, 'a\u200Bb\nc 1')
     })
 
-    it('uses the sanitizeInput forms when shown has fewer lines', () => {
+    it('pairs the first and the last line also when the original has more lines than shown', () => {
         // The U+200B between \r and \n splits that line break in the original text only
         assert.strictEqual(createLineRestorer('y\r\u200B\na\u200Bb', 'y\r\nab')('ab').text, 'a\u200Bb')
+        assert.strictEqual(
+            createLineRestorer('\uFE0F\u200Babc\r\u200B\nd', '\uFE0Fabc\r\nd')('abc\r\nd').text,
+            'abc\r\nd'
+        )
     })
 })
 
