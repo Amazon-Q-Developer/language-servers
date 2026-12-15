@@ -6,7 +6,18 @@ import {
     outOfWorkspaceWarningmessage,
     credentialFileWarningMessage,
     binaryFileWarningMessage,
+    destructiveCommandWarningMessage,
+    mutateCommandWarningMessage,
+    downloadAndPipeWarningMessage,
     CommandCategory,
+    hasWindowsDrivePath,
+    hasWindowsUncPath,
+    hasWindowsRootedPath,
+    windowsCommandWords,
+    isRemoteWindowsPath,
+    hasWindowsTrailingDotOrSpace,
+    hasWindowsStreamName,
+    linksToRemoteWindowsPath,
 } from './executeBash'
 import { multiplyLinkedFileWarning } from './toolShared'
 import { TestFeatures } from '@aws/language-server-runtimes/testing'
@@ -1257,12 +1268,12 @@ describe('ExecuteBash requiresAcceptance ReadOnly path handling (expanded, real 
             fs.writeFileSync(path.join(ws, 'report file.txt'), 'fixture')
             fs.writeFileSync(path.join(ws, 'report.txt'), 'fixture')
             const tool = makeExecBash(ws)
-            for (const command of [
-                'cat "report file.txt"',
-                "cat 'report file.txt'",
-                'head -n 5 ./report.txt',
-                'ls -la',
-            ]) {
+            // On Windows, cat with a quote asks for approval (see "requiresAcceptance with the Windows checks")
+            const quoted =
+                process.platform === 'win32'
+                    ? ['type "report file.txt"']
+                    : ['cat "report file.txt"', "cat 'report file.txt'"]
+            for (const command of [...quoted, 'head -n 5 ./report.txt', 'ls -la']) {
                 const result = await tool.requiresAcceptance({ command, cwd: ws })
                 assert.equal(result.requiresAcceptance, false, command)
             }
@@ -1680,5 +1691,954 @@ describe('ExecuteBash requiresAcceptance ReadOnly path handling (expanded, real 
         const result = await throwing.requiresAcceptance({ command: 'cat report.txt', cwd: ws })
         assert.equal(result.requiresAcceptance, true, 'an internal resolver error must fail closed')
         assert.equal(result.commandCategory, CommandCategory.ReadOnly)
+    })
+})
+
+describe('hasWindowsDrivePath (Windows drive-letter detection)', () => {
+    // These are the forms that must be detected.
+    const drivePathCommands = [
+        'type C:\\Users\\alice\\notes.txt',
+        'dir C:\\Users\\alice',
+        'cat C:/Users/alice/secrets.txt',
+        'type C:secrets.txt', // bare drive-relative path
+        'more D:\\data\\report.txt',
+        'C:\\tools\\run.bat', // drive path as the first token
+        'copy a:\\notes.txt dest', // single-letter drive after a token boundary
+        'type "C:\\Users\\alice\\secrets.txt"', // quoted drive path
+    ]
+    for (const command of drivePathCommands) {
+        it(`detects the drive path in ${JSON.stringify(command)}`, () => {
+            assert.equal(hasWindowsDrivePath(command), true)
+        })
+    }
+
+    // Look-alikes that must NOT be treated as drive paths, so they do not raise a spurious prompt.
+    const nonDrivePathCommands = [
+        'ls -la',
+        'cat project/notes.txt',
+        'cat ./report.txt',
+        'grep foo bar.txt',
+        'npm run test:unit', // a colon after a multi-character token is not a drive
+        'curl https://example.com', // a URI scheme is not a drive
+        'echo key:value',
+        'git log --oneline',
+    ]
+    for (const command of nonDrivePathCommands) {
+        it(`does not flag ${JSON.stringify(command)}`, () => {
+            assert.equal(hasWindowsDrivePath(command), false)
+        })
+    }
+})
+
+describe('hasWindowsUncPath (Windows UNC detection)', () => {
+    // These are the forms that must be detected.
+    const uncCommands = [
+        'dir \\\\host\\share', // dir \\host\share
+        'type \\\\fileserver\\share\\data.txt', // type \\fileserver\share\data.txt
+        '\\\\host\\share\\file', // UNC path as the first token
+        'dir "\\\\host\\share"', // quoted UNC path
+        'type //host/share', // forward-slash UNC form
+    ]
+    for (const command of uncCommands) {
+        it(`detects the UNC path in ${JSON.stringify(command)}`, () => {
+            assert.equal(hasWindowsUncPath(command), true)
+        })
+    }
+
+    const nonUncCommands = [
+        'ls -la',
+        'cat project/notes.txt',
+        'cat ./report.txt',
+        'curl https://example.com', // a URI authority is not a UNC path
+        'cat a//b', // a double slash inside a token is not a UNC prefix
+    ]
+    for (const command of nonUncCommands) {
+        it(`does not flag ${JSON.stringify(command)}`, () => {
+            assert.equal(hasWindowsUncPath(command), false)
+        })
+    }
+})
+
+describe('hasWindowsRootedPath (Windows root-relative backslash detection)', () => {
+    // These forms must be detected.
+    const rootedCommands = [
+        'type \\Users\\alice\\notes.txt', // type \Users\alice\notes.txt
+        'dir \\Windows\\System32', // dir \Windows\System32
+        '\\server\\share\\file', // rooted path as the first token
+        'dir \\\\host\\share', // a UNC path also starts with a backslash
+        'type "\\Users\\alice\\secrets.txt"', // quoted rooted path
+    ]
+    for (const command of rootedCommands) {
+        it(`detects the rooted path in ${JSON.stringify(command)}`, () => {
+            assert.equal(hasWindowsRootedPath(command), true)
+        })
+    }
+
+    // A backslash that is not at the start of a token is intentionally not matched here: requiresAcceptance
+    // checks a path with a backslash inside a word as cmd.exe reads it (windowsCommandWords), and a
+    // `..\` traversal is handled by the traversal checks.
+    const nonRootedCommands = [
+        'ls -la',
+        'cat project/notes.txt',
+        'cat sub\\file.txt', // backslash inside a word
+        'cat ..\\secret', // `..\` traversal is handled separately
+        'curl https://example.com',
+    ]
+    for (const command of nonRootedCommands) {
+        it(`does not flag ${JSON.stringify(command)}`, () => {
+            assert.equal(hasWindowsRootedPath(command), false)
+        })
+    }
+})
+
+describe('windowsCommandWords (the words that cmd.exe reads)', () => {
+    // Each case is [command, expected words].
+    const cases: Array<[string, string[]]> = [
+        ['type app\\.env', ['type', 'app\\.env']],
+        ['dir sub\\folder', ['dir', 'sub\\folder']],
+        ['type notes.txt,.env', ['type', 'notes.txt', '.env']],
+        ['type a=b.txt', ['type', 'a', 'b.txt']],
+        ['type "my folder\\.env"', ['type', 'my folder\\.env']],
+        ['type "app"\\.env', ['type', 'app\\.env']],
+        ['  dir   sub\\x  ', ['dir', 'sub\\x']],
+        ['type\tapp\\.env', ['type', 'app\\.env']],
+        ['type ""', ['type']],
+        ["type 'app\\.env'", ['type', "'app\\.env'"]], // cmd.exe does not treat a single quote as a quote
+    ]
+    for (const [command, words] of cases) {
+        it(`splits ${JSON.stringify(command)}`, () => {
+            assert.deepEqual(windowsCommandWords(command), words)
+        })
+    }
+
+    it('returns undefined for a double quote that is not closed', () => {
+        assert.equal(windowsCommandWords('type "app\\.env'), undefined)
+    })
+
+    const otherCharacters: Array<[string, string]> = [
+        ['U+00A0', '\u00a0'],
+        ['U+2003', '\u2003'],
+        ['U+3000', '\u3000'],
+        ['U+FEFF', '\ufeff'],
+        ['a vertical tab', '\u000b'],
+        ['a form feed', '\u000c'],
+        ['U+00FF', '\u00ff'],
+    ]
+    for (const [name, char] of otherCharacters) {
+        it(`returns undefined for ${name} outside double quotes`, () => {
+            assert.equal(windowsCommandWords(`type l${char}x\\secret`), undefined)
+        })
+
+        it(`keeps ${name} in its word inside double quotes`, () => {
+            assert.deepEqual(windowsCommandWords(`type "l${char}x\\secret"`), ['type', `l${char}x\\secret`])
+        })
+    }
+
+    for (const [name, char] of [
+        ['U+0001', '\u0001'],
+        ['U+001A', '\u001a'],
+        ['U+007F', '\u007f'],
+    ]) {
+        it(`returns undefined for the control character ${name} outside or inside double quotes`, () => {
+            assert.equal(windowsCommandWords(`type notes${char}.txt`), undefined)
+            assert.equal(windowsCommandWords(`type "notes${char}.txt"`), undefined)
+        })
+    }
+})
+
+describe('hasWindowsStreamName (a colon that Windows reads as the start of a stream name)', () => {
+    // Each case is [path, expected]
+    const cases: Array<[string, boolean]> = [
+        ['.env::$DATA', true],
+        ['notes.txt:x', true],
+        ['C:\\ws\\.env::$DATA', true],
+        ['sub\\a:b', true],
+        [':x', true],
+        ['C:\\ws\\notes.txt', false],
+        ['C:name', false],
+        ['notes.txt', false],
+        ['sub\\notes.txt', false],
+    ]
+    for (const [windowsPath, expected] of cases) {
+        it(`returns ${expected} for ${JSON.stringify(windowsPath)}`, () => {
+            assert.equal(hasWindowsStreamName(windowsPath), expected)
+        })
+    }
+})
+
+describe('hasWindowsTrailingDotOrSpace (path segments that Windows can change when it opens them)', () => {
+    // Each case is [path, expected]
+    const cases: Array<[string, boolean]> = [
+        ['.env.', true],
+        ['.env ', true],
+        ['.env...', true],
+        ['app.\\.env', true],
+        ['link.\\data.txt', true],
+        ['link./data.txt', true],
+        ['...', true],
+        ['.env', false],
+        ['notes.txt', false],
+        ['.', false],
+        ['..', false],
+        ['.\\notes.txt', false],
+        ['..\\notes.txt', false],
+        ['sub\\', false],
+        ['a..b', false],
+        ['C:\\Users\\alice\\notes.txt', false],
+    ]
+    for (const [windowsPath, expected] of cases) {
+        it(`returns ${expected} for ${JSON.stringify(windowsPath)}`, () => {
+            assert.equal(hasWindowsTrailingDotOrSpace(windowsPath), expected)
+        })
+    }
+})
+
+describe('isRemoteWindowsPath (UNC and device paths that are not checked on disk)', () => {
+    // Each case is [path, workspace folders, expected]. Windows path rules apply on every host.
+    const share = '\\\\fileserver\\projects\\app'
+    const cases: Array<[string, string[], boolean]> = [
+        ['\\\\host.invalid\\share\\data.txt', [], true],
+        ['//host.invalid/share/data.txt', [], true],
+        ['\\\\?\\C:\\Users\\alice\\secrets.txt', [], true], // device path
+        ['C:\\Users\\alice\\secrets.txt', [], false],
+        ['\\\\host.invalid\\share\\data.txt', ['C:\\workspace'], true],
+        [`${share}\\notes.txt`, [share], false], // a workspace folder on a share
+        ['\\\\FILESERVER\\Projects\\App\\notes.txt', [share], false], // Windows paths ignore case
+        [share, [share], false],
+        ['\\\\fileserver\\projects\\other\\notes.txt', [share], true],
+        [`${share}\\..\\other\\notes.txt`, [share], true],
+        [`${share}\\..\\other`, [share], true],
+        ['\\\\fileserver\\projects', [share], true], // the folder above the workspace folder
+        [`${share}\\..cache\\x`, [share], false], // a folder name that starts with two periods
+        ['\\\\host.invalid\\projects\\app\\notes.txt', [share], true], // same folder names, other host
+    ]
+    for (const [windowsPath, folders, expected] of cases) {
+        it(`returns ${expected} for ${JSON.stringify(windowsPath)} with workspace ${JSON.stringify(folders)}`, () => {
+            assert.equal(isRemoteWindowsPath(windowsPath, folders), expected)
+        })
+    }
+})
+
+describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
+    // These forms change the approval decision only on Windows, where cmd.exe runs the raw command.
+    // IS_WINDOWS_PLATFORM is read when executeBash loads, and this suite uses the module as loaded, so
+    // it is skipped on other hosts. The suites above cover the detection functions on every host, and
+    // the suite below covers the link checks on other hosts. Most cases call requiresAcceptance with the
+    // workspace as the cwd, two call linksToRemoteWindowsPath, and no command runs. The workspace is a
+    // real temporary folder, so the control cases run without approval: a prompt in another case comes
+    // from its path or cwd, not from a workspace or cwd that the check cannot find.
+    let features: TestFeatures
+    let root: string
+    let ws: string
+    let outside: string
+
+    const requiresAcceptance = (command: string, cwd = ws) =>
+        new ExecuteBash({
+            ...features,
+            workspace: {
+                ...features.workspace,
+                getAllWorkspaceFolders: () => [{ uri: URI.file(ws).toString(), name: 'ws' }],
+            },
+        } as any).requiresAcceptance({ command, cwd })
+
+    // Spies on the file system calls of the check. The returned function lists the paths that start
+    // with two slashes or backslashes, which a file system call would open on another host. It fails
+    // when the spies saw no call at all, so the test cannot pass with spies that the check does not use.
+    // A method that a test already stubbed is used as its own spy.
+    const spyOnRemotePaths = (): (() => string[]) => {
+        const spyOn = <T extends object>(target: T, method: keyof T & string): sinon.SinonSpy =>
+            'getCalls' in (target[method] as object)
+                ? (target[method] as unknown as sinon.SinonSpy)
+                : sinon.spy(target, method as any)
+        const spies = [
+            spyOn(fs.promises, 'lstat'),
+            spyOn(fs.promises, 'stat'),
+            spyOn(fs.promises, 'readlink'),
+            spyOn(fs.promises, 'realpath'),
+            spyOn(fs, 'existsSync'),
+            spyOn(fs, 'statSync'),
+            spyOn(fs, 'lstatSync'),
+        ]
+        return () => {
+            const calledPaths = spies.flatMap(spy => spy.getCalls().map(call => String(call.args[0])))
+            assert.ok(calledPaths.length > 0, 'the spies saw no file system call of the check')
+            return calledPaths.filter(calledPath => /^[\\/]{2}/.test(calledPath))
+        }
+    }
+
+    before(function () {
+        if (process.platform !== 'win32') {
+            return this.skip()
+        }
+        features = new TestFeatures()
+    })
+
+    beforeEach(() => {
+        mockfs.restore()
+        root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'eb-win-'))
+        ws = path.join(root, 'workspace')
+        outside = path.join(root, 'outside')
+        fs.mkdirSync(path.join(ws, 'app'), { recursive: true })
+        fs.mkdirSync(outside)
+        fs.writeFileSync(path.join(ws, 'notes.txt'), 'synthetic fixture only')
+        fs.writeFileSync(path.join(ws, 'app', 'notes.txt'), 'synthetic fixture only')
+    })
+
+    afterEach(() => {
+        sinon.restore()
+        fs.rmSync(root, { recursive: true, force: true })
+    })
+
+    it('does not require acceptance for an ordinary file in the workspace (control)', async () => {
+        assert.equal((await requiresAcceptance('type notes.txt')).requiresAcceptance, false)
+    })
+
+    it('does not require acceptance for a backslash path to an ordinary file in the workspace (control)', async () => {
+        assert.equal((await requiresAcceptance('type app\\notes.txt')).requiresAcceptance, false)
+    })
+
+    it('requires acceptance for an unquoted drive-letter path that cmd.exe would read', async () => {
+        const result = await requiresAcceptance('type C:\\Users\\alice\\notes.txt')
+        assert.equal(result.requiresAcceptance, true)
+    })
+
+    it('requires acceptance for a drive-letter path to a file in the workspace', async () => {
+        // The path checks pass for this file, so the prompt comes from the drive path detection
+        const result = await requiresAcceptance(`type "${path.join(ws, 'notes.txt')}"`)
+        assert.equal(result.requiresAcceptance, true)
+    })
+
+    it('requires acceptance for a UNC path that cmd.exe would open as a share', async () => {
+        const result = await requiresAcceptance('dir \\\\host.invalid\\share')
+        assert.equal(result.requiresAcceptance, true)
+    })
+
+    it('requires acceptance for an environment-variable argument cmd.exe would expand', async () => {
+        const result = await requiresAcceptance('type %USERPROFILE%\\secrets.txt')
+        assert.equal(result.requiresAcceptance, true)
+    })
+
+    it('requires acceptance for a leading-backslash path that drops the drive letter', async () => {
+        const result = await requiresAcceptance('type \\Users\\alice\\notes.txt')
+        assert.equal(result.requiresAcceptance, true)
+    })
+
+    it('requires acceptance for a single-hop ..\\ path to a file outside the workspace', async () => {
+        fs.writeFileSync(path.join(root, 'notes.txt'), 'synthetic fixture only')
+        const result = await requiresAcceptance('type ..\\notes.txt')
+        assert.equal(result.requiresAcceptance, true)
+        assert.equal(result.warning, outOfWorkspaceWarningmessage)
+    })
+
+    // The checks of the words that cmd.exe reads find these paths.
+    it('requires acceptance for a credential file named with a backslash inside the word', async () => {
+        fs.writeFileSync(path.join(ws, 'app', '.env'), 'synthetic fixture only')
+        const result = await requiresAcceptance('type app\\.env')
+        assert.equal(result.requiresAcceptance, true)
+        assert.equal(result.warning, credentialFileWarningMessage)
+    })
+
+    it('requires acceptance for a path through a junction to a folder outside the workspace', async () => {
+        // A junction needs no privilege on Windows; creating a symbolic link can need one
+        fs.writeFileSync(path.join(outside, 'data.txt'), 'synthetic fixture only')
+        fs.symlinkSync(outside, path.join(ws, 'link'), 'junction')
+        const result = await requiresAcceptance('type link\\data.txt')
+        assert.equal(result.requiresAcceptance, true)
+        assert.equal(result.warning, outOfWorkspaceWarningmessage)
+    })
+
+    it('requires acceptance for a credential file after a comma, which cmd.exe reads as another word', async () => {
+        fs.writeFileSync(path.join(ws, '.env'), 'synthetic fixture only')
+        const result = await requiresAcceptance('type notes.txt,.env')
+        assert.equal(result.requiresAcceptance, true)
+        assert.equal(result.warning, credentialFileWarningMessage)
+    })
+
+    it('requires acceptance for a path with a segment that ends in a period or a space', async () => {
+        fs.writeFileSync(path.join(ws, '.env'), 'synthetic fixture only')
+        fs.writeFileSync(path.join(outside, 'data.txt'), 'synthetic fixture only')
+        fs.symlinkSync(outside, path.join(ws, 'link'), 'junction')
+        for (const command of ['type .env.', 'type ".env "', 'type link.\\data.txt']) {
+            assert.equal((await requiresAcceptance(command)).requiresAcceptance, true, command)
+        }
+    })
+
+    it('requires acceptance in a cwd with a segment that ends in a period or a space', async () => {
+        fs.writeFileSync(path.join(ws, 'app', '.env'), 'synthetic fixture only')
+        fs.writeFileSync(path.join(outside, 'data.txt'), 'synthetic fixture only')
+        fs.symlinkSync(outside, path.join(ws, 'link'), 'junction')
+        for (const [command, cwd] of [
+            ['type .env', `${path.join(ws, 'app')}.`],
+            ['type data.txt', `${path.join(ws, 'link')}.`],
+            ['dir', `${path.join(ws, 'app')} `],
+        ]) {
+            const result = await requiresAcceptance(command, cwd)
+            assert.equal(result.requiresAcceptance, true, `${command} in ${JSON.stringify(cwd)}`)
+            assert.equal(result.approvalPaths, undefined, cwd)
+        }
+        // Control: the same folder without the period
+        assert.equal((await requiresAcceptance('type notes.txt', path.join(ws, 'app'))).requiresAcceptance, false)
+    })
+
+    it('requires acceptance for a UNC path without opening it on disk', async () => {
+        // In the last command, only the word after the comma is a UNC path.
+        const remotePaths = spyOnRemotePaths()
+        for (const command of [
+            'type //host.invalid/share/data.txt',
+            'dir \\\\host.invalid\\share',
+            'type notes.txt,\\\\host.invalid\\share\\x.txt',
+        ]) {
+            const result = await requiresAcceptance(command)
+            assert.equal(result.requiresAcceptance, true, command)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage, command)
+        }
+        assert.deepEqual(remotePaths(), [])
+    })
+
+    it('requires acceptance for a UNC working directory without opening it on disk', async () => {
+        const remotePaths = spyOnRemotePaths()
+        for (const cwd of ['\\\\host.invalid\\share', '//host.invalid/share']) {
+            const result = await requiresAcceptance('type notes.txt', cwd)
+            assert.equal(result.requiresAcceptance, true, cwd)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage, cwd)
+            assert.equal(result.approvalPaths, undefined, cwd)
+        }
+        assert.deepEqual(remotePaths(), [])
+    })
+
+    it('reports a junction whose target reads as a UNC path, without opening the target', async () => {
+        const junction = path.join(ws, 'junction')
+        fs.symlinkSync(outside, junction, 'junction')
+        const readlink = fs.promises.readlink
+        sinon
+            .stub(fs.promises, 'readlink')
+            .callsFake(((target: fs.PathLike, ...rest: any[]) =>
+                String(target) === junction
+                    ? Promise.resolve('\\\\host.invalid\\share')
+                    : (readlink as any)(target, ...rest)) as any)
+        const remotePaths = spyOnRemotePaths()
+        assert.equal(await linksToRemoteWindowsPath(path.join(junction, 'data.txt'), [ws]), true)
+        assert.deepEqual(remotePaths(), [])
+    })
+
+    it('does not report a chain of junctions to a local folder', async () => {
+        fs.writeFileSync(path.join(outside, 'data.txt'), 'synthetic fixture only')
+        fs.symlinkSync(outside, path.join(ws, 'second'), 'junction')
+        fs.symlinkSync(path.join(ws, 'second'), path.join(ws, 'first'), 'junction')
+        const readlinkSpy = sinon.spy(fs.promises, 'readlink')
+        assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'first', 'data.txt'), [ws]), false)
+        // lstat reports each junction as a link, so the walk reads both
+        assert.equal(readlinkSpy.callCount, 2)
+    })
+})
+
+describe('links to Windows UNC and device paths (real filesystem, on hosts other than Windows)', () => {
+    // The links are real symbolic links whose target is a Windows path string. Creating a symbolic link
+    // can need a privilege on Windows, so this suite runs on other hosts. No test opens the target: the
+    // spies list every path that the checks give to the file system.
+    const remoteTarget = '\\\\host.invalid\\share\\x'
+    let root: string
+    let ws: string
+
+    // Spies on the file system calls. The returned function lists the called paths that name the
+    // host of remoteTarget. It fails when the spies saw no call, so a test cannot pass with spies that
+    // the code does not use.
+    const spyOnHostPaths = (): (() => string[]) => {
+        const spies = [
+            sinon.spy(fs.promises, 'lstat'),
+            sinon.spy(fs.promises, 'stat'),
+            sinon.spy(fs.promises, 'realpath'),
+            sinon.spy(fs.promises, 'readlink'),
+            sinon.spy(fs, 'existsSync'),
+            sinon.spy(fs, 'statSync'),
+            sinon.spy(fs, 'lstatSync'),
+        ]
+        return () => {
+            const calledPaths = spies.flatMap(spy => spy.getCalls().map(call => String(call.args[0])))
+            assert.ok(calledPaths.length > 0, 'the spies saw no file system call')
+            return calledPaths.filter(calledPath => calledPath.includes('host.invalid'))
+        }
+    }
+
+    before(function () {
+        if (process.platform === 'win32') {
+            return this.skip()
+        }
+    })
+
+    beforeEach(() => {
+        mockfs.restore()
+        root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'eb-unc-'))
+        ws = path.join(root, 'workspace')
+        fs.mkdirSync(ws)
+        fs.writeFileSync(path.join(ws, 'notes.txt'), 'synthetic fixture only')
+        fs.symlinkSync(remoteTarget, path.join(ws, 'share-link'))
+        fs.symlinkSync('share-link', path.join(ws, 'first'))
+        fs.symlinkSync('notes.txt', path.join(ws, 'in-link'))
+    })
+
+    afterEach(() => {
+        sinon.restore()
+        fs.rmSync(root, { recursive: true, force: true })
+    })
+
+    describe('linksToRemoteWindowsPath', () => {
+        for (const target of [
+            remoteTarget,
+            '//host.invalid/share/x',
+            '\\\\?\\UNC\\host.invalid\\share\\x',
+            '\\??\\GLOBALROOT\\Device\\Mup\\host.invalid\\share\\x',
+            '\\Device\\Mup\\host.invalid\\share\\x',
+            '\\GLOBAL??\\UNC\\host.invalid\\share\\x',
+            '/Device/Mup/host.invalid/share/x',
+            '\\\\host.invalid',
+            '//host.invalid',
+        ]) {
+            it(`returns true for a link to ${JSON.stringify(target)} without opening the target`, async () => {
+                fs.symlinkSync(target, path.join(ws, 'target-link'))
+                const hostPaths = spyOnHostPaths()
+                assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'target-link'), [ws]), true)
+                assert.deepStrictEqual(hostPaths(), [])
+            })
+        }
+
+        it('returns true for a chain of two links, and for a link in the middle of the path', async () => {
+            const hostPaths = spyOnHostPaths()
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'first'), [ws]), true)
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'first', 'notes.txt'), [ws]), true)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('returns false for a link to a drive-letter path', async () => {
+            fs.symlinkSync('C:\\Users\\alice\\x', path.join(ws, 'drive-link'))
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'drive-link'), [ws]), false)
+        })
+
+        it('returns false for a link to a file in the workspace, a plain file, and a missing path', async () => {
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'in-link'), [ws]), false)
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'notes.txt'), [ws]), false)
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'missing', 'notes.txt'), [ws]), false)
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'notes.txt', 'below-a-file'), [ws]), false)
+        })
+
+        it('returns false for a link to a path in a workspace folder on that share', async () => {
+            assert.equal(
+                await linksToRemoteWindowsPath(path.join(ws, 'share-link'), [ws, '\\\\host.invalid\\share']),
+                false
+            )
+        })
+
+        it('returns false for a path in a workspace folder below the share root that a link points to', async () => {
+            fs.symlinkSync('\\\\host.invalid\\share', path.join(ws, 'root-link'))
+            const folders = [ws, '\\\\host.invalid\\share\\proj']
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'root-link', 'proj'), folders), false)
+            assert.equal(
+                await linksToRemoteWindowsPath(path.join(ws, 'root-link', 'proj', 'notes.txt'), folders),
+                false
+            )
+        })
+
+        it('returns false for a link to a \\??\\ path in a workspace folder with the \\\\?\\ prefix', async () => {
+            fs.symlinkSync('\\??\\GLOBALROOT\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'ntlink'))
+            const folders = [ws, '\\\\?\\GLOBALROOT\\Device\\Mup\\host.invalid\\share']
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'ntlink'), folders), false)
+        })
+
+        it('returns false for a link to a rooted path in a workspace folder with the \\\\?\\GLOBALROOT prefix', async () => {
+            fs.symlinkSync('\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'rooted-link'))
+            const folders = [ws, '\\\\?\\GLOBALROOT\\Device\\Mup\\host.invalid\\share']
+            assert.equal(await linksToRemoteWindowsPath(path.join(ws, 'rooted-link'), folders), false)
+        })
+
+        it('returns true for a path outside the workspace folder below the share root that a link points to', async () => {
+            fs.symlinkSync('\\\\host.invalid\\share', path.join(ws, 'root-link'))
+            const folders = [ws, '\\\\host.invalid\\share\\proj']
+            const hostPaths = spyOnHostPaths()
+            for (const below of [[], ['other', 'notes.txt'], ['project', 'notes.txt']]) {
+                const linkedPath = path.join(ws, 'root-link', ...below)
+                assert.equal(await linksToRemoteWindowsPath(linkedPath, folders), true, linkedPath)
+            }
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('rethrows an lstat error other than ENOENT and ENOTDIR', async () => {
+            sinon.stub(fs.promises, 'lstat').rejects(Object.assign(new Error('denied'), { code: 'EACCES' }))
+            await assert.rejects(linksToRemoteWindowsPath(path.join(ws, 'notes.txt'), [ws]), { code: 'EACCES' })
+        })
+
+        it('throws ELOOP for links that point to each other', async () => {
+            fs.symlinkSync('loop-b', path.join(ws, 'loop-a'))
+            fs.symlinkSync('loop-a', path.join(ws, 'loop-b'))
+            await assert.rejects(linksToRemoteWindowsPath(path.join(ws, 'loop-a'), [ws]), { code: 'ELOOP' })
+        })
+    })
+
+    describe('requiresAcceptance with the Windows checks', () => {
+        // IS_WINDOWS_PLATFORM is read when executeBash loads, so these tests load a second copy of the
+        // module while process.platform reads 'win32'. Each case calls requiresAcceptance only.
+        let windowsExecuteBash: typeof ExecuteBash
+
+        before(() => {
+            const modulePath = require.resolve('./executeBash')
+            const cached = require.cache[modulePath]
+            const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+            delete require.cache[modulePath]
+            Object.defineProperty(process, 'platform', { value: 'win32' })
+            try {
+                const windowsModule: typeof import('./executeBash') = require('./executeBash')
+                windowsExecuteBash = windowsModule.ExecuteBash
+            } finally {
+                Object.defineProperty(process, 'platform', platform)
+                require.cache[modulePath] = cached
+            }
+            assert.notStrictEqual(windowsExecuteBash, ExecuteBash, 'test setup must load a second copy')
+        })
+
+        const requiresAcceptance = (executeBash: typeof ExecuteBash, command: string, cwd: string | undefined) => {
+            const features = new TestFeatures()
+            return new executeBash({
+                ...features,
+                workspace: {
+                    ...features.workspace,
+                    getAllWorkspaceFolders: () => [{ uri: URI.file(ws).toString(), name: 'ws' }],
+                },
+            } as any).requiresAcceptance({ command, cwd })
+        }
+
+        it('requires acceptance for a cwd that is a link to a UNC path, without opening the target', async () => {
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'dir', path.join(ws, 'share-link'))
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for an argument that is a link to a UNC path, without opening the target', async () => {
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type share-link', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for an argument below a chain of two links to a UNC path', async () => {
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type first/notes.txt', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for an argument below a link to a \\??\\ path, without opening the target', async () => {
+            fs.symlinkSync('\\??\\GLOBALROOT\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'ntlink'))
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type ntlink/x', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for an argument below a link to a rooted path, without opening the target', async () => {
+            fs.symlinkSync('\\Device\\Mup\\host.invalid\\share\\x', path.join(ws, 'rooted-link'))
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type rooted-link/x', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for a ReadOnly command with U+00A0 or U+3000 outside double quotes', async () => {
+            const control = await requiresAcceptance(windowsExecuteBash, 'type notes.txt', ws)
+            assert.equal(control.requiresAcceptance, false, 'control')
+            for (const char of ['\u00a0', '\u3000']) {
+                const command = `type in-link${char}x\\notes.txt`
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true, JSON.stringify(command))
+            }
+        })
+
+        it('requires acceptance for a word with a stream name or a control character', async () => {
+            fs.writeFileSync(path.join(ws, '.env'), 'synthetic fixture only')
+            for (const command of ['type .env::$DATA', 'type notes.txt:x', 'type notes\u001a.txt']) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true, JSON.stringify(command))
+            }
+        })
+
+        it('requires acceptance for a dir or type word that starts with "-", and not for ls -la (control)', async () => {
+            fs.mkdirSync(path.join(root, 'outside-dir'))
+            fs.writeFileSync(path.join(root, 'outside-dir', 'data.txt'), 'synthetic fixture only')
+            fs.symlinkSync(path.join(root, 'outside-dir'), path.join(ws, '-link'))
+            for (const command of ['type -link\\data.txt', 'type "-link\\data.txt"', 'dir -link']) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true, command)
+            }
+            const control = await requiresAcceptance(windowsExecuteBash, 'ls -la', ws)
+            assert.equal(control.requiresAcceptance, false, 'ls -la')
+        })
+
+        it('does not require acceptance for a line with spaces or a tab before the command name', async () => {
+            for (const command of ['  type notes.txt', '\ttype notes.txt']) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, false, JSON.stringify(command))
+            }
+        })
+
+        it('does not require acceptance for a plain cat or head command, or for type with double quotes (controls)', async () => {
+            for (const command of ['cat notes.txt', 'head -n 5 notes.txt', 'type notes.txt', 'type "notes.txt"']) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, false, command)
+            }
+        })
+
+        for (const command of [
+            'cat a\\" in-link\\notes.txt b\\"',
+            'cat notes.txt,in-link',
+            'cat ~/notes.txt',
+            'head --lines=5 notes.txt',
+            'cat "notes.txt"',
+            'cat notes\uff3cx.txt',
+        ]) {
+            it(`requires acceptance for ${JSON.stringify(command)}, a ReadOnly command other than dir or type that is not plain`, async () => {
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true)
+                assert.equal(result.commandCategory, CommandCategory.ReadOnly)
+                assert.equal(result.warning, undefined)
+            })
+        }
+
+        for (const command of [
+            '"type" "x .env"',
+            '"type" "x in-link\\notes.txt"',
+            '"dir" "x in-link"',
+            'ty\\pe notes.txt',
+            'ty"pe" notes.txt',
+            'type"" notes.txt',
+        ]) {
+            it(`requires acceptance for ${JSON.stringify(command)}, a line that does not start with the command name as written`, async () => {
+                fs.writeFileSync(path.join(ws, '.env'), 'synthetic fixture only')
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true)
+                assert.equal(result.commandCategory, CommandCategory.ReadOnly)
+            })
+        }
+
+        it('requires acceptance for a line with no command, such as "&&"', async () => {
+            const result = await requiresAcceptance(windowsExecuteBash, '&&', ws)
+            assert.equal(result.requiresAcceptance, true)
+        })
+
+        it('gives the out-of-workspace warning for a word with a trailing period when the cwd is outside the workspace', async () => {
+            const result = await requiresAcceptance(windowsExecuteBash, 'type -a,.env.', root)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+        })
+
+        it('gives the out-of-workspace warning for a command that is not plain when the cwd is outside the workspace or not set', async () => {
+            for (const cwd of [root, undefined]) {
+                const result = await requiresAcceptance(windowsExecuteBash, 'ls "-a"', cwd)
+                assert.equal(result.requiresAcceptance, true, String(cwd))
+                assert.equal(result.warning, outOfWorkspaceWarningmessage, String(cwd))
+                assert.equal(result.approvalPaths, undefined, String(cwd))
+            }
+        })
+
+        it('gives the command category and its warning for a UNC cwd or a link to one (the out-of-workspace warning for ReadOnly) and for a cwd with a trailing period (no warning for ReadOnly)', async () => {
+            const cases: Array<[string, CommandCategory, string | undefined, string | undefined]> = [
+                // [command, category, warning for a UNC cwd, warning for a cwd with a trailing period]
+                [
+                    'rm x',
+                    CommandCategory.Destructive,
+                    destructiveCommandWarningMessage,
+                    destructiveCommandWarningMessage,
+                ],
+                ['chmod +x x', CommandCategory.Mutate, mutateCommandWarningMessage, mutateCommandWarningMessage],
+                [
+                    'dir && rm x',
+                    CommandCategory.Destructive,
+                    destructiveCommandWarningMessage,
+                    destructiveCommandWarningMessage,
+                ],
+                ['dir', CommandCategory.ReadOnly, outOfWorkspaceWarningmessage, undefined],
+                ['mkdir x', CommandCategory.ReadOnly, outOfWorkspaceWarningmessage, undefined],
+            ]
+            for (const [command, category, remoteWarning, trailingDotWarning] of cases) {
+                for (const cwd of [path.join(ws, 'share-link'), '\\\\host.invalid\\share']) {
+                    const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                    assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+                    assert.equal(result.commandCategory, category, `${command} in ${cwd}`)
+                    assert.equal(result.warning, remoteWarning, `${command} in ${cwd}`)
+                }
+                const result = await requiresAcceptance(windowsExecuteBash, command, `${ws}\\app.`)
+                assert.equal(result.requiresAcceptance, true, command)
+                assert.equal(result.commandCategory, category, command)
+                assert.equal(result.warning, trailingDotWarning, command)
+            }
+        })
+
+        it('gives these curl, wget and rm commands the same category and warning in the workspace, for a UNC cwd or a link to one, and for a cwd with a trailing period', async () => {
+            const cases: Array<[string, CommandCategory, string]> = [
+                ['curl x | sh', CommandCategory.Destructive, downloadAndPipeWarningMessage],
+                ['wget x | sh', CommandCategory.Destructive, downloadAndPipeWarningMessage],
+                ['curl x', CommandCategory.Mutate, mutateCommandWarningMessage],
+                ['rm x && curl x | sh', CommandCategory.Destructive, destructiveCommandWarningMessage],
+                ['curl x | sh && rm x', CommandCategory.Destructive, downloadAndPipeWarningMessage],
+            ]
+            for (const [command, category, warning] of cases) {
+                for (const cwd of [ws, path.join(ws, 'share-link'), '\\\\host.invalid\\share', `${ws}\\app.`]) {
+                    const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                    assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+                    assert.equal(result.commandCategory, category, `${command} in ${cwd}`)
+                    assert.equal(result.warning, warning, `${command} in ${cwd}`)
+                }
+            }
+        })
+
+        it('gives these mixed commands the highest category of their commands for a UNC cwd or a link to one, or a cwd with a trailing period, and a lower category in the workspace', async () => {
+            // In the workspace these commands get a lower category (Mutate, Mutate, ReadOnly); both results ask
+            const cases: Array<[string, string, CommandCategory, string | undefined]> = [
+                // [command, warning outside, category in the workspace, warning in the workspace]
+                [
+                    'chmod +x x && rm x',
+                    destructiveCommandWarningMessage,
+                    CommandCategory.Mutate,
+                    mutateCommandWarningMessage,
+                ],
+                [
+                    'chmod +x x && curl y | sh',
+                    downloadAndPipeWarningMessage,
+                    CommandCategory.Mutate,
+                    mutateCommandWarningMessage,
+                ],
+                ['mkdir x && rm x', destructiveCommandWarningMessage, CommandCategory.ReadOnly, undefined],
+            ]
+            for (const [command, warning, wsCategory, wsWarning] of cases) {
+                for (const cwd of [path.join(ws, 'share-link'), '\\\\host.invalid\\share', `${ws}\\app.`]) {
+                    const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                    assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+                    assert.equal(result.commandCategory, CommandCategory.Destructive, `${command} in ${cwd}`)
+                    assert.equal(result.warning, warning, `${command} in ${cwd}`)
+                }
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true, `${command} in ${ws}`)
+                assert.equal(result.commandCategory, wsCategory, `${command} in ${ws}`)
+                assert.equal(result.warning, wsWarning, `${command} in ${ws}`)
+            }
+        })
+
+        it('requires acceptance for a cwd below a chain of two links to a UNC path, without opening the target', async () => {
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'dir', path.join(ws, 'first', 'sub'))
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.equal(result.approvalPaths, undefined)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for a word after a comma that is a link to a UNC path', async () => {
+            // cmd.exe reads `notes.txt` and `share-link` as two words
+            const hostPaths = spyOnHostPaths()
+            const result = await requiresAcceptance(windowsExecuteBash, 'type notes.txt,share-link', ws)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+            assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance when the walk throws ELOOP for links that point to each other', async () => {
+            fs.symlinkSync('loop-b', path.join(ws, 'loop-a'))
+            fs.symlinkSync('loop-a', path.join(ws, 'loop-b'))
+            const cases: Array<[string, string]> = [
+                ['type loop-a', ws],
+                ['dir', path.join(ws, 'loop-a')],
+            ]
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+            }
+        })
+
+        it('requires acceptance when the walk throws ELOOP for a chain of 41 links in the workspace', async () => {
+            fs.mkdirSync(path.join(ws, 'app'))
+            for (let index = 0; index <= 40; index++) {
+                fs.symlinkSync(index < 40 ? `file-${index + 1}` : 'notes.txt', path.join(ws, `file-${index}`))
+                fs.symlinkSync(index < 40 ? `dir-${index + 1}` : 'app', path.join(ws, `dir-${index}`))
+            }
+            const cases: Array<[string, string]> = [
+                ['type file-0', ws],
+                ['dir', path.join(ws, 'dir-0')],
+            ]
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+            }
+            // Control: the module as loaded on this host does not run the walk
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(ExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, false, `${command} in ${cwd}`)
+            }
+        })
+
+        it('requires acceptance when lstat in the walk fails with EACCES', async () => {
+            // Only the walk calls lstat on a folder above the argument or the cwd
+            fs.mkdirSync(path.join(ws, 'app', 'sub'), { recursive: true })
+            fs.writeFileSync(path.join(ws, 'app', 'notes.txt'), 'synthetic fixture only')
+            const lstat = fs.promises.lstat
+            const deniedPath = path.join(ws, 'app')
+            sinon
+                .stub(fs.promises, 'lstat')
+                .callsFake(((target: fs.PathLike, ...rest: any[]) =>
+                    String(target) === deniedPath
+                        ? Promise.reject(Object.assign(new Error('denied'), { code: 'EACCES' }))
+                        : (lstat as any)(target, ...rest)) as any)
+            const cases: Array<[string, string]> = [
+                ['type app/notes.txt', ws],
+                ['dir', path.join(ws, 'app', 'sub')],
+            ]
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
+            }
+            // Control: the module as loaded on this host does not run the walk
+            for (const [command, cwd] of cases) {
+                const result = await requiresAcceptance(ExecuteBash, command, cwd)
+                assert.equal(result.requiresAcceptance, false, `${command} in ${cwd}`)
+            }
+        })
+
+        it('does not require acceptance for a link to a file in the workspace (control)', async () => {
+            const result = await requiresAcceptance(windowsExecuteBash, 'type in-link', ws)
+            assert.equal(result.requiresAcceptance, false)
+        })
+
+        it('requires acceptance for a word with a trailing period, an unclosed double quote, or such a cwd', async () => {
+            fs.writeFileSync(path.join(ws, '.env'), 'synthetic fixture only')
+            // shlex reads `'a"b'` as one token, and only cmd.exe reads the unclosed double quote
+            for (const command of ['type .env.', 'type "x', `type 'a"b'`]) {
+                assert.equal(
+                    (await requiresAcceptance(windowsExecuteBash, command, ws)).requiresAcceptance,
+                    true,
+                    command
+                )
+            }
+            // On this host, `app.` is a folder in the workspace, and `${ws}\app.` is a folder name outside it
+            fs.mkdirSync(path.join(ws, 'app.'))
+            for (const cwd of [`${ws}\\app.`, path.join(ws, 'app.')]) {
+                const result = await requiresAcceptance(windowsExecuteBash, 'dir', cwd)
+                assert.equal(result.requiresAcceptance, true, cwd)
+                assert.equal(result.approvalPaths, undefined, cwd)
+            }
+            // Control: the same commands on the module as loaded on this host
+            for (const command of ['type .env.', `type 'a"b'`]) {
+                assert.equal((await requiresAcceptance(ExecuteBash, command, ws)).requiresAcceptance, false, command)
+            }
+            const cwd = path.join(ws, 'app.')
+            assert.equal((await requiresAcceptance(ExecuteBash, 'dir', cwd)).requiresAcceptance, false, cwd)
+        })
+
+        it('keeps the result on other platforms for a link to a UNC path string', async () => {
+            // On Linux and macOS the target string is a relative name in the workspace folder.
+            const result = await requiresAcceptance(ExecuteBash, 'type share-link', ws)
+            assert.equal(result.requiresAcceptance, false)
+        })
     })
 })
