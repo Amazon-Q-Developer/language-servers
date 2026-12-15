@@ -967,6 +967,80 @@ describe('McpEventHandler error handling', () => {
             })
         })
 
+        describe('an edit Save of a server from an mcp.json that is no longer valid JSON', () => {
+            let tmpDir: string
+            let mcpPath: string
+            let mgr: McpManager
+            let addServer: sinon.SinonStub
+
+            beforeEach(async () => {
+                tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcpEditInvalidMcpJson-'))
+                const home = path.join(tmpDir, 'home')
+                features.workspace = {
+                    fs: {
+                        exists: (p: string) => Promise.resolve(fs.existsSync(p)),
+                        readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
+                        writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
+                        mkdir: (d: string, opts: any) =>
+                            Promise.resolve(fs.mkdirSync(d, { recursive: opts?.recursive })),
+                        getUserHomeDir: () => home,
+                    },
+                    getAllWorkspaceFolders: () => [],
+                }
+                mcpPath = mcpUtils.getGlobalMcpConfigPath(home)
+                sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
+                sinon.stub(McpManager.prototype as any, 'initOneServer').callsFake(async function (
+                    this: any,
+                    name: any
+                ) {
+                    this.setState(name, McpServerStatus.ENABLED, 0)
+                })
+                mgr = await McpManager.init([], features)
+                // Written after the init, as a server that the manager loaded from the global mcp.json
+                fs.mkdirSync(path.dirname(mcpPath), { recursive: true })
+                fs.writeFileSync(mcpPath, JSON.stringify({ mcpServers: { a: { command: 'npx', args: ['a'] } } }))
+                ;(mgr as any).mcpServers.set('a', { command: 'npx', args: ['a'], __configPath__: mcpPath })
+                ;(mgr as any).serverNameMapping.set('a', 'a')
+                ;(mgr as any).setState('a', McpServerStatus.ENABLED, 0)
+                addServer = sinon.stub(mgr, 'addServer').callThrough()
+                await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
+            })
+
+            afterEach(() => {
+                fs.rmSync(tmpDir, { recursive: true, force: true })
+            })
+
+            it('shows and logs the error with no text from the file', async () => {
+                const invalid = '{"mcpServers":{"a":{"env":{"API_KEY":sk-live-ABCDEF123456}}}}'
+                fs.writeFileSync(mcpPath, invalid)
+
+                const result: any = await eventHandler.onMcpServerClick({
+                    id: 'save-mcp',
+                    optionsValues: {
+                        name: 'a',
+                        transport: 'stdio',
+                        command: 'node',
+                        args: [],
+                        env_variables: [],
+                        timeout: '60',
+                        scope: 'global',
+                    },
+                } as any)
+
+                expect(result.id).to.equal('edit-mcp')
+                expect(result.header.status.title).to.equal(
+                    `The MCP config ${JSON.stringify(mcpPath)} is not valid JSON`
+                )
+                sinon.assert.notCalled(addServer)
+                const logged = ['log', 'info', 'warn', 'error', 'debug'].flatMap(level =>
+                    features.logging[level].getCalls().map((call: sinon.SinonSpyCall) => String(call.args[0]))
+                )
+                expect(logged.filter(line => line.includes('is not valid JSON'))).to.not.be.empty
+                expect(logged.join('\n')).to.not.include('sk-live')
+                expect(fs.readFileSync(mcpPath, 'utf8')).to.equal(invalid)
+            })
+        })
+
         describe('a registry edit Save that cannot be saved, with the agent configs on disk', () => {
             let tmpDir: string
             let globalAgentPath: string
