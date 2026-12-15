@@ -1255,9 +1255,12 @@ describe('toolShared', () => {
             try {
                 await fs.promises.symlink(path.join(folder, 'b'), path.join(folder, 'a'), 'file')
                 await fs.promises.symlink(path.join(folder, 'a'), path.join(folder, 'b'), 'file')
-            } catch {
+            } catch (e) {
                 // A file link on Windows needs a privilege that the test may not have
-                this.skip()
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
             }
 
             assert.deepStrictEqual(await resolveStrictlyInsideFolders([folder], path.join(folder, 'a')), {
