@@ -109,9 +109,11 @@ const HIDDEN_CHARACTERS =
     /(?! )[\p{Cc}\p{Cf}\p{Zs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Co}\p{Cn}\p{Cs}\u2800]/gu
 
 /**
- * `text` with the characters that a person cannot see or tell apart written as \u escapes, for plain text that a
- * person reads, such as a prompt. A line break or a bidirectional override in a value can then not change how the
- * rest of the text reads.
+ * `text` with the characters in HIDDEN_CHARACTERS written as \u escapes: controls, format characters, spaces other
+ * than U+0020, line and paragraph separators, default-ignorable, private-use, unassigned and lone surrogate code
+ * points, and U+2800. Look-alike letters, and combining marks outside these classes, are not escaped. It is for plain
+ * text that a person reads, such as a prompt: a line break or a bidirectional override in a value can then not
+ * change how the rest of the text reads.
  */
 export function showHiddenCharacters(text: string): string {
     return text.replace(HIDDEN_CHARACTERS, unicodeEscapes)

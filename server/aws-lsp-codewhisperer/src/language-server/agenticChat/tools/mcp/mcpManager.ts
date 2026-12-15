@@ -102,8 +102,8 @@ const BUILT_IN_SERVER_NAME = 'builtIn'
 /** The server name that the MCP permissions UI uses for the built-in tools */
 const BUILT_IN_TOOLS_UI_SERVER_NAME = 'Built-in'
 
-// A registry consent prompt has no "View full configuration" action, so it shows its values in full (truncate
-// false). A workspace prompt can be truncated because it offers that action.
+// A value is cut only when the file that the prompt's "View full configuration" action opens holds it: the
+// workspace prompt of a server that is not a registry server. Other prompts show values in full (truncate false).
 function formatConsentPreview(value: string, truncate: boolean = true): string {
     const truncated = truncate && value.length > MCP_CONSENT_PREVIEW_MAX_LENGTH
     // A line break or a bidirectional override in a value must not change how the rest of the prompt reads
@@ -227,7 +227,11 @@ function hideUrlCredentials(text: string): ConsentPreview {
     return { text: hidden, hidesCredential, hidesAuthority: false }
 }
 
-/** A URL with its user name and password replaced by a marker, or a placeholder when the text is not a URL */
+/**
+ * A URL with its user name and password replaced by a marker. A URL that the prompt cannot show exactly is shown
+ * without its authority. The text is '(not a URL)' when the URL parser rejects it, or when it cannot be shown
+ * exactly and does not begin with a scheme and '://'.
+ */
 function urlWithoutCredentials(text: string): ConsentPreview {
     const written = URL_AUTHORITY.exec(text)
     // A URL parser drops a tab or line break from inside a URL and strips C0 controls and spaces from its ends, and
@@ -301,7 +305,9 @@ export class McpManager {
     private registryUrlProvided: boolean = false
     private isPeriodicSync: boolean = false
     private sessionDeniedConsent = new Set<string>()
-    // Configurations that the user allowed in this session, by the same key; their caller records the approval
+    // Configurations that the user allowed in this session, by the same key. Their caller records the approval,
+    // except after an Allow given when the server had changed, or a late Allow to a timed-out sync prompt: such an
+    // Allow is only kept here, and a later consent check of that configuration in this session records it.
     private sessionApprovedConsent = new Set<string>()
     // The tool grants that the user approved for each workspace-scoped server, with the fingerprint of that approval:
     // in its consent check, or by changing the permissions of the approved server. requiresApproval honors no other
@@ -1256,10 +1262,10 @@ export class McpManager {
         // the command or the environment of a registry server, which come from the registry.
         const truncate = isWorkspaceScoped && cfg.__registryServer__ !== true
         const cmdLine = formatConsentPreview(commandPreview.text, truncate)
-        // Surface the environment variables and headers the server will actually be
-        // launched with. Names only, never values: a config may legitimately hold
-        // tokens, and this string is shown in a dialog and written to logs. Values are
-        // covered by the fingerprint, so any value change re-prompts.
+        // Surface the environment variables and headers the server will actually be launched with. These lines show
+        // names only, never values, because a config may hold tokens; values are covered by the fingerprint, so any
+        // value change re-prompts. The command line shows the command and its arguments, values included (such as
+        // -e KEY=value), with only the user name and password of a URL hidden.
         const env = effectiveEnv(cfg)
         const envKeys = Object.keys(env)
         const headerNames = Object.keys(effectiveHeaders(cfg))
@@ -1323,7 +1329,7 @@ export class McpManager {
               (isNotOneUrl
                   ? `A package index above holds a control character such as a tab or line break, begins or ends ` +
                     `with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it ` +
-                    `without its user name, password, host and port, or as '(not a URL)'. `
+                    `without the user name, password, host and port at its start, or as '(not a URL)'. `
                   : '') +
               `The command that runs would therefore differ from the command above, so this server cannot be ` +
               `allowed here.\n` +
@@ -1384,7 +1390,7 @@ export class McpManager {
                         `Variables such as NODE_OPTIONS can cause additional code to run. `
                       : `Starting this server connects Amazon Q to the above URL, with the headers listed above. `) +
                   `Only allow if you expect this server and this configuration from your MCP registry.\n\n` +
-                  `If you allow, you are asked again when this configuration changes, for example when you save the server in the MCP view.`
+                  `If you allow, you are asked again when this configuration changes or when you save the server in the MCP view.`
                 : `Amazon Q — Untrusted MCP Server\n\n` +
                   `A workspace configuration file wants to start an MCP server.\n` +
                   `Server: ${showHiddenCharacters(serverName)}\n` +

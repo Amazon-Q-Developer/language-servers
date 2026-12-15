@@ -1014,7 +1014,8 @@ export class McpEventHandler {
                 const isLegacyMcpServer = serverConfig?.__configPath__?.endsWith('mcp.json') ?? false
                 const configPath = isLegacyMcpServer ? await this.#getMcpConfigPath(isGlobal) : agentPath
                 try {
-                    // The edited server must be savable where it goes before the old one is removed
+                    // Before the old server is removed: an mcp.json where the edited server goes is write-checked;
+                    // the agent config is write-checked, read and parsed
                     if (isLegacyMcpServer) {
                         await checkMcpConfigWrite(this.#features.workspace, this.#features.logging, configPath)
                     }
@@ -1956,8 +1957,8 @@ export class McpEventHandler {
     }
 
     /**
-     * Tells the user why a delete, enable or disable did not change the server, with the text that Save shows on its
-     * form for any error
+     * Tells the user why a delete, enable, disable, permission save or install did not change the server, with the
+     * text that Save shows on its form for any error
      */
     async #showChangeError(error: unknown): Promise<void> {
         try {

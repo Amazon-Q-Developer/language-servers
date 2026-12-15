@@ -4418,7 +4418,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         })
 
         const notOneUrlSentence =
-            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it without its user name, password, host and port, or as '(not a URL)'. "
+            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it without the user name, password, host and port at its start, or as '(not a URL)'. "
         const setToUrl =
             'Set each package index in the configuration file to a URL with no control character and no whitespace at its ends, or to a list of such URLs where the variable holds a list, and save it again. Write a local folder as a file:// URL. '
 
@@ -5375,7 +5375,7 @@ describe('consent gate for MCP registry servers', () => {
 
         const message = showMessageStub.firstCall.args[0].message as string
         expect(message).to.match(
-            /If you allow, you are asked again when this configuration changes, for example when you save the server in the MCP view\.$/
+            /If you allow, you are asked again when this configuration changes or when you save the server in the MCP view\.$/
         )
     })
 
@@ -5490,7 +5490,7 @@ describe('consent gate for MCP registry servers', () => {
 
     describe('a package index that is not one URL', () => {
         const notOneUrlSentence =
-            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it without its user name, password, host and port, or as '(not a URL)'. "
+            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it without the user name, password, host and port at its start, or as '(not a URL)'. "
         const promptFor = async (env: Record<string, string>) => {
             const mgr = await buildMgr()
             showMessageStub.resolves({ title: 'Deny' })
