@@ -296,6 +296,50 @@ describe('OAuthClient token requests', function () {
         sinon.assert.notCalled(write)
         sinon.assert.notCalled(showDocument)
     })
+
+    describe('resource parameter', () => {
+        const cases = [
+            ['https://alice:s3cret@mcp.example.com/mcp?tenant=t1#frag', 'https://mcp.example.com/mcp?tenant=t1'],
+            ['https://:s3cret@mcp.example.com/mcp#', 'https://mcp.example.com/mcp'],
+            ['https://mcp.example.com/mcp?tenant=t1', 'https://mcp.example.com/mcp?tenant=t1'],
+            ['https://mcp.example.com', 'https://mcp.example.com/'],
+        ]
+
+        beforeEach(() => {
+            // The MCP server is on this computer, so the client may use the local token endpoint
+            sinon.stub(OAuthClient as any, 'checkedServerAddress').resolves('127.0.0.1')
+        })
+
+        function grant(kind: 'refresh' | 'authorization_code', resource: URL) {
+            const meta = { authorization_endpoint: 'https://auth.example.com/authorize', token_endpoint: endpointUrl }
+            const reg = { client_id: 'test-client', redirect_uri: 'http://localhost:12345/oauth/callback' }
+            return kind === 'refresh'
+                ? (OAuthClient as any).refreshGrant(meta, reg, resource, 'test-refresh-token')
+                : (OAuthClient as any).pkceGrant(meta, reg, resource, [], reg.redirect_uri, callback)
+        }
+
+        for (const [mcpUrl, expected] of cases) {
+            it(`is ${expected} in the authorization URL and the code exchange for ${mcpUrl}`, async () => {
+                const resource = new URL(mcpUrl)
+                const token = await grant('authorization_code', resource)
+                assert.equal(token.access_token, 'test-access-token')
+                sinon.assert.calledOnce(showDocument)
+                assert.equal(new URL(showDocument.firstCall.args[0].uri).searchParams.get('resource'), expected)
+                assert.equal(requests.length, 1)
+                assert.equal(requests[0].body.get('resource'), expected)
+                assert.equal(resource.href, new URL(mcpUrl).href)
+            })
+
+            it(`is ${expected} in the refresh request for ${mcpUrl}`, async () => {
+                const resource = new URL(mcpUrl)
+                const token = await grant('refresh', resource)
+                assert.equal(token.access_token, 'test-access-token')
+                assert.equal(requests.length, 1)
+                assert.equal(requests[0].body.get('resource'), expected)
+                assert.equal(resource.href, new URL(mcpUrl).href)
+            })
+        }
+    })
 })
 
 describe('OAuthClient request connections', function () {
