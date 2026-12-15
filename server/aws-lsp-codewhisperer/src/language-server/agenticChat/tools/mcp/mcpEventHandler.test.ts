@@ -1504,6 +1504,28 @@ describe('McpEventHandler error handling', () => {
                     expect(failed.id).to.equal('add-new-mcp')
                     sinon.assert.calledTwice(addServer)
                 })
+
+                it('is refused under the name of a failed add after another config file loaded a failed server of that name', async () => {
+                    const configs = new Map<string, MCPServerConfig>()
+                    await setupServers(configs, {})
+                    const mgr = McpManager.instance
+                    sinon.stub(mcpUtils, 'checkAgentConfigWrite').resolves()
+                    sinon.stub(mgr, 'removeServerFromConfigFile').resolves()
+                    const failedState = { status: McpServerStatus.FAILED, toolsCount: 0, lastError: 'spawn npx ENOENT' }
+                    const addServer = sinon.stub(mgr, 'addServer').callsFake(async () => {
+                        configs.set('a', { ...serverA })
+                        mgr.getAllServerStates().set('a', failedState)
+                    })
+                    await addAs('a')
+                    // A workspace config file then loads its own server "a", which also fails to start
+                    configs.set('a', { ...serverA, __configPath__: '/fake/workspace/.amazonq/agents/default.json' })
+                    mgr.getAllServerStates().set('a', failedState)
+
+                    const result: any = await addAs('a')
+
+                    expect(result.header.status.title).to.equal('Server name "a" already exists')
+                    sinon.assert.calledOnce(addServer)
+                })
             })
 
             it('then saves nothing under that name, and removes nothing', async () => {
