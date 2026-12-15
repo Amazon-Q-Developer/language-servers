@@ -25,6 +25,7 @@ import {
     saveServerSpecificAgentConfig,
     checkAgentConfigWrite,
     checkMcpConfigWrite,
+    configFileForLog,
     ConfigWriteRefusedError,
     setConfigPathsOfLoadedServers,
     isEmptyEnv,
@@ -2160,6 +2161,19 @@ describe('loadAgentConfig with registry support', () => {
     })
 })
 
+describe('configFileForLog', () => {
+    it('names the requested path when the write check returned it or did not return yet', () => {
+        expect(configFileForLog('/ws/a.json', '/ws/a.json')).to.equal('/ws/a.json')
+        expect(configFileForLog('/ws/a.json', undefined)).to.equal('/ws/a.json')
+    })
+
+    it('names the file that is read and written, and the requested path, when they differ', () => {
+        expect(configFileForLog('/ws/link/a.json', '/ws/real/a.json')).to.equal(
+            '/ws/real/a.json (requested as /ws/link/a.json)'
+        )
+    })
+})
+
 describe('saveServerSpecificAgentConfig', () => {
     let tmpDir: string
     let workspace: any
@@ -2602,7 +2616,7 @@ describe('saveServerSpecificAgentConfig', () => {
         expect(fs.readFileSync(outsideFile, 'utf-8')).to.equal(original)
     })
 
-    it('checks a path that differs from the global agent config only in letter case on macOS as another file, as the loader does', async () => {
+    it('refuses the write to a path that differs from the global agent config only in letter case on macOS', async () => {
         const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
         Object.defineProperty(process, 'platform', { value: 'darwin' })
         try {
@@ -2675,6 +2689,7 @@ describe('saveServerSpecificAgentConfig', () => {
     })
 
     it('writes through an agents link that stays inside the workspace folder', async function () {
+        const info = sinon.spy(logger, 'info')
         const wsDir = path.join(tmpDir, 'repo')
         const shared = path.join(wsDir, 'shared-agents')
         fs.mkdirSync(path.join(wsDir, '.amazonq'), { recursive: true })
@@ -2705,6 +2720,11 @@ describe('saveServerSpecificAgentConfig', () => {
 
         // The write landed in the link target, which is inside the workspace folder
         expect(fs.existsSync(path.join(shared, 'default.json'))).to.be.true
+        // The log names the file that was written, and the path that was asked for
+        sinon.assert.calledWith(
+            info,
+            `Saved server-specific agent config for testServer to ${path.join(fs.realpathSync.native(shared), 'default.json')} (requested as ${configPath})`
+        )
     })
 
     it('reads and writes the resolved path that it checked, not the path through the link', async function () {
@@ -3199,7 +3219,7 @@ describe('loadAgentConfig permission entries from a workspace agent config', () 
 
         const { errors } = await load()
 
-        // The count and the fixed text of the error for one entry, with no entry listed, so it does not grow with them
+        // The error text is fixed except for the count, and lists no entry, so it does not grow with them
         expect(errors.get(wsAgentPath)).to.equal(ignoredPermissionsError('2000 permission entries'))
     })
 

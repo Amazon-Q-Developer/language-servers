@@ -1096,6 +1096,38 @@ describe('mutateConfigFile()', () => {
         expect(writtenContent.mcpServers).to.have.property('newServer')
     })
 
+    it('logs the file that it reads and writes, and the requested path when the write check resolved another', async () => {
+        const requested = path.join('ws', '.amazonq', 'mcp.json')
+        const resolved = path.join('real', 'mcp.json')
+        checkMcpConfigWriteStub.resolves(resolved)
+        const info: sinon.SinonSpy = sinon.spy(fakeLogging, 'info')
+        const debug: sinon.SinonSpy = sinon.spy(fakeLogging, 'debug')
+        const mutateConfigFile = (mgr as any).mutateConfigFile.bind(mgr)
+
+        await mutateConfigFile(requested, () => {})
+
+        sinon.assert.calledWith(readFileStub, resolved)
+        sinon.assert.calledWith(writeFileStub, resolved)
+        sinon.assert.calledWith(info, `Updating MCP config file: ${resolved} (requested as ${requested})`)
+        sinon.assert.calledWith(debug, `MCP config file write complete: ${resolved} (requested as ${requested})`)
+    })
+
+    it('logs a failed update with the file and the requested path', async () => {
+        const requested = path.join('ws', '.amazonq', 'mcp.json')
+        const resolved = path.join('real', 'mcp.json')
+        checkMcpConfigWriteStub.resolves(resolved)
+        writeFileStub.rejects(new Error('disk full'))
+        const error: sinon.SinonSpy = sinon.spy(fakeLogging, 'error')
+        const mutateConfigFile = (mgr as any).mutateConfigFile.bind(mgr)
+
+        await mutateConfigFile(requested, () => {}).catch(() => undefined)
+
+        sinon.assert.calledWith(
+            error,
+            `MCP: failed to update config at ${resolved} (requested as ${requested}): disk full`
+        )
+    })
+
     it('reads and writes nothing when the MCP config may not be written', async () => {
         const refusal = new mcpUtils.ConfigWriteRefusedError('The MCP config was not saved because it is outside')
         checkMcpConfigWriteStub.rejects(refusal)
@@ -4335,7 +4367,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         })
 
         it('names an authority with a backslash, and says to remove the backslash', async () => {
-            const message = await messageFor({ env: { PIP_INDEX_URL: 'https://trusted.example\\evil.example/simple' } })
+            const message = await messageFor({ env: { PIP_INDEX_URL: 'https://a.example\\b.example/simple' } })
 
             expect(message).to.include('Package index: https://***/simple\n')
             expect(message).to.include('\n' + authoritySentence + cannotAllow + removeBackslash + sameCheck)
@@ -4360,7 +4392,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         it('names both when one URL hides a credential and another an authority with a backslash', async () => {
             const message = await messageFor({
                 args: ['--default-index=https://$(id)@pypi.example.com/simple'],
-                env: { PIP_INDEX_URL: 'https://trusted.example\\evil.example/simple' },
+                env: { PIP_INDEX_URL: 'https://a.example\\b.example/simple' },
             })
 
             expect(message).to.include(
@@ -5231,10 +5263,10 @@ describe('consent gate for MCP registry servers', () => {
     it('offers no way to allow a package index whose authority holds a backslash', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
-        // pip reads the host after the backslash; a WHATWG URL parser ends the host at it
+        // The prompt cannot show the host of a URL with a backslash in its authority exactly, so it offers no Allow
         const cfg: MCPServerConfig = {
             ...localCfg(),
-            env: { PIP_INDEX_URL: 'https://x@trusted.example\\@evil.example/simple' },
+            env: { PIP_INDEX_URL: 'https://x@a.example\\@b.example/simple' },
         }
 
         await (mgr as any).initOneServerInternal('docs-server', cfg)
@@ -5248,7 +5280,7 @@ describe('consent gate for MCP registry servers', () => {
                 'This value comes from your MCP registry, so it cannot be corrected from here. '
         )
         expect(request.message).to.not.include('holds text in place')
-        expect(request.message).to.not.match(/trusted\.example|evil\.example/)
+        expect(request.message).to.not.match(/a\.example|b\.example/)
     })
 
     it('still offers to allow a package index with a backslash only in its path', async () => {
@@ -6013,7 +6045,7 @@ describe('registry sync of a new version of an installed registry server', () =>
         expect(approvals.size).to.equal(1)
     })
 
-    it('does not time out an interactive (non-periodic) consent prompt', async () => {
+    it('does not time out the consent prompt of a non-periodic sync', async () => {
         const mgr = await buildMgr()
         ;(mgr as any).isPeriodicSync = false
         showMessageStub.returns(new Promise(() => {}))
@@ -6025,7 +6057,7 @@ describe('registry sync of a new version of an installed registry server', () =>
                 settled = true
             })
             await clock.tickAsync(120_000)
-            // The interactive path waits for a real answer; the timeout only applies to a background sync
+            // A non-periodic sync waits for a real answer; the timeout only applies to a periodic sync
             sinon.assert.calledOnce(showMessageStub)
             expect(settled).to.be.false
         } finally {
