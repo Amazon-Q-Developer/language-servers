@@ -94,6 +94,17 @@ function trackSettled(promise: Promise<unknown>): () => boolean {
     return () => settled
 }
 
+/** Runs fn with process.platform set to platform, and restores process.platform after it */
+async function withPlatform<T>(platform: NodeJS.Platform, fn: () => Promise<T>): Promise<T> {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { ...original, value: platform })
+    try {
+        return await fn()
+    } finally {
+        Object.defineProperty(process, 'platform', original)
+    }
+}
+
 function stubInitOneServer(): sinon.SinonStub {
     return sinon.stub(McpManager.prototype as any, 'initOneServer' as keyof McpManager).callsFake(async function (
         this: any,
@@ -4467,15 +4478,18 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         const removeBackslash =
             'Remove the backslash from the user name, password, host or port of the URL in the configuration file and save it again. '
         const sameCheck = 'A package index set through an environment variable is checked the same way.\n'
+        // On linux, so that the credential sentence does not name the Windows syntax
         const messageFor = async (cfg: Partial<MCPServerConfig>): Promise<string> => {
             const mgr = await buildMgr()
             showMessageStub.resolves({ title: 'Deny' })
             try {
-                await (mgr as any).initOneServerInternal('svc', {
-                    command: 'uvx',
-                    ...cfg,
-                    __configPath__: workspaceMcp,
-                })
+                await withPlatform('linux', () =>
+                    (mgr as any).initOneServerInternal('svc', {
+                        command: 'uvx',
+                        ...cfg,
+                        __configPath__: workspaceMcp,
+                    })
+                )
             } catch {}
             const request = showMessageStub.firstCall.args[0]
             expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal([
@@ -5413,7 +5427,7 @@ describe('consent gate for MCP registry servers', () => {
         ['an encoded at sign', 'user%40corp.com:token'],
         ['a comma and an asterisk', 'index-user:a,b*c'],
     ]) {
-        it(`hides a user name and password holding ${description}, and still offers to allow`, async () => {
+        it(`hides a user name and password holding ${description} on linux, and still offers to allow`, async () => {
             const mgr = await buildMgr()
             showMessageStub.resolves({ title: 'Deny' })
             const cfg: MCPServerConfig = {
@@ -5423,7 +5437,7 @@ describe('consent gate for MCP registry servers', () => {
                 __registryServer__: true,
             }
 
-            await (mgr as any).initOneServerInternal('docs-server', cfg)
+            await withPlatform('linux', () => (mgr as any).initOneServerInternal('docs-server', cfg))
 
             const request = showMessageStub.firstCall.args[0]
             expect(request.message).to.include('Command: uvx --default-index=https://***@pypi.example.com/simple\n')
@@ -5435,6 +5449,74 @@ describe('consent gate for MCP registry servers', () => {
             ])
         })
     }
+
+    describe('a command URL credential with % or !', () => {
+        const promptFor = async (platform: NodeJS.Platform, indexUrl: string) => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = {
+                command: 'cmd',
+                args: ['/c', 'pip', 'install', '--index-url', indexUrl, 'docs-server'],
+                env: { C3: 'x' },
+                __configPath__: globalAgent,
+                __registryServer__: true,
+            }
+            await withPlatform(platform, () => (mgr as any).initOneServerInternal('docs-server', cfg))
+            const request = showMessageStub.firstCall.args[0]
+            return {
+                message: request.message as string,
+                titles: request.actions.map((a: { title: string }) => a.title),
+            }
+        }
+
+        for (const credentials of ['%C3%A9', 'p%40ss', 'a!b']) {
+            it(`gives no Allow on win32 to a credential ${JSON.stringify(credentials)}`, async () => {
+                const { message, titles } = await promptFor('win32', `https://${credentials}@pypi.org/simple`)
+
+                expect(titles).to.deep.equal(['Deny'])
+                expect(message).to.include(
+                    'Command: cmd /c pip install --index-url https://***@pypi.org/simple docs-server\n'
+                )
+                expect(message).to.include(
+                    "\nA URL above holds text in place of its user name and password that this prompt cannot show, such as the shell syntax '$(…)', '${…}', '%…%', '!…!' or a quoted word. "
+                )
+                expect(message).to.not.include(credentials)
+                expect(recordApprovalStub.called).to.be.false
+            })
+        }
+
+        it('still offers Allow on win32 to a credential with no % or !', async () => {
+            const { message, titles } = await promptFor('win32', 'https://user:pass@pypi.org/simple')
+
+            expect(titles).to.deep.equal(['Allow for this server', 'Deny'])
+            expect(message).to.include(
+                'Command: cmd /c pip install --index-url https://***@pypi.org/simple docs-server\n'
+            )
+            expect(message).to.not.include('cannot be allowed here')
+        })
+
+        it('still offers Allow on linux to a credential with a percent escape', async () => {
+            const { message, titles } = await promptFor('linux', 'https://p%40ss@pypi.org/simple')
+
+            expect(titles).to.deep.equal(['Allow for this server', 'Deny'])
+            expect(message).to.not.include('cannot be allowed here')
+        })
+
+        it('still offers Allow on win32 to a package index credential with a percent escape', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = { ...localCfg(), env: { PIP_INDEX_URL: 'https://p%40ss@pypi.org/simple' } }
+
+            await withPlatform('win32', () => (mgr as any).initOneServerInternal('docs-server', cfg))
+
+            const request = showMessageStub.firstCall.args[0]
+            expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal([
+                'Allow for this server',
+                'Deny',
+            ])
+            expect(request.message).to.include('Package index: https://***@pypi.org/simple\n')
+        })
+    })
 
     it('does not tell the user to edit a registry configuration that they cannot edit', async () => {
         const mgr = await buildMgr()
