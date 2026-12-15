@@ -617,6 +617,7 @@ describe('addServer() tool entries in the agent config', () => {
             expect(mgr.agentConfig.tools).to.deep.equal(['@other', '@y'])
             expect(readAgentConfig().tools).to.deep.equal(['@other', '@y'])
             expect(readAgentConfig().allowedTools).to.deep.equal([])
+            expectServerEntryOnDisk()
         })
 
         it(`with keepToolEntries, saves a server from ${source} with no tool entries with none`, async () => {
@@ -904,7 +905,7 @@ describe('removeServer()', () => {
         const agentConfig = {
             name: 'agent',
             description: '',
-            mcpServers: { x: { type: 'registry' }, y: { command: 'd' } },
+            mcpServers: { x: { type: 'registry', timeout: 5000 }, y: { command: 'd' } },
             tools: ['@x', '@y'],
             allowedTools: [],
             toolsSettings: {},
@@ -948,9 +949,17 @@ describe('removeServer()', () => {
             }
             const discovered = (config: Partial<MCPServerConfig>): MCPServerConfig =>
                 ({ args: [], env: {}, timeout: 0, disabled: false, ...config, __configPath__: agentPath }) as any
+            // As the loader builds a registry server: the converted registry entry, and the timeout of the file entry
+            const registryServerX: MCPServerConfig = {
+                url: 'https://example.com/mcp',
+                __configPath__: agentPath,
+                __registryServer__: true,
+                __cachedVersion__: '1.0.0',
+                timeout: 5000,
+            }
             loadStub.resolves({
                 servers: new Map([
-                    ['x', discovered({ url: 'https://example.com/mcp' })],
+                    ['x', registryServerX],
                     ['y', discovered({ command: 'd' })],
                 ]),
                 serverNameMapping: new Map([
@@ -963,7 +972,8 @@ describe('removeServer()', () => {
             stubInitOneServer()
             mgr = await McpManager.init([agentPath], realFeatures)
             await mgr.discoverAllServers()
-            // The user removes the folder from the workspace, and McpManager keeps the servers loaded from it
+            // The folder leaves the workspace folder list. The test does not apply the folder change to McpManager,
+            // which keeps the servers that it loaded from that folder.
             folders = []
         })
 
@@ -1003,8 +1013,8 @@ describe('removeServer()', () => {
             expect(await reinstallAtVersion2('x')).to.be.true
 
             sinon.assert.calledOnce(realFeatures.lsp.window.showMessageRequest)
-            // The reinstall keeps the timeout of the running server
-            expect(readAgentConfig().mcpServers).to.deep.equal({ x: { type: 'registry', timeout: 0 } })
+            // The reinstall keeps the timeout that the user set on the running server
+            expect(readAgentConfig().mcpServers).to.deep.equal({ x: { type: 'registry', timeout: 5000 } })
             expect(readAgentConfig().tools).to.deep.equal(['@x'])
             expect(mgr.getAllServerConfigs().get('x')?.__configPath__).to.equal(agentPath)
             expect(mgr.getAllServerConfigs().get('x')?.__cachedVersion__).to.equal('2.0.0')
@@ -1466,14 +1476,18 @@ describe('server changes with a config write that is refused or fails', () => {
             sinon.assert.notCalled(closeSpy)
         })
 
-        it('restores the agent config in memory and shows the server as failed when the save fails', async () => {
+        it('restores the agent config in memory and sets the save error as the server state, while the old client keeps running', async () => {
             const { mgr, agentConfigBefore } = await startManager()
             saveStub.rejects(new Error('disk full'))
+            const client = (mgr as any).clients.get('srv')
+            const closeSpy = sinon.spy(client, 'close')
 
             await mgr.updateServer('srv', { timeout: 999 }, 'a.json')
 
             expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
             expect(mgr.getServerState('srv')).to.include({ status: McpServerStatus.FAILED, lastError: 'disk full' })
+            expect((mgr as any).clients.get('srv')).to.equal(client)
+            sinon.assert.notCalled(closeSpy)
         })
     })
 
@@ -2723,7 +2737,7 @@ describe('handleError()', () => {
     }
 
     for (const message of [
-        'The agent config "/src/CodePipelineTools/.amazonq/agents/default.json" was not saved',
+        'The agent config "/src/RecipePipeline/.amazonq/agents/default.json" was not saved',
         "MCP: server 'repipe' failed to connect: ECONNRESETS is not a code",
     ]) {
         it(`reports an error whose message has the letters of a connection error code only inside a word: ${message}`, () => {
@@ -2935,7 +2949,14 @@ describe('discovery while a server waits for a consent prompt', () => {
         sinon
             .stub(require('./mcpConsentStore'), 'hasApproval')
             .callsFake(async (_w: unknown, _l: unknown, name: unknown) => name !== 'svc1')
-        sinon.stub(Client.prototype, 'connect').resolves()
+        // Counts the connects that run at the same time; each one ends on a later turn of the event loop
+        let connecting = 0
+        let mostConnecting = 0
+        sinon.stub(Client.prototype, 'connect').callsFake(async () => {
+            mostConnecting = Math.max(mostConnecting, ++connecting)
+            await new Promise(resolve => setImmediate(resolve))
+            connecting--
+        })
         sinon.stub(Client.prototype, 'listTools').resolves({ tools: [{ name: 'tool1', inputSchema: {} }] } as any)
         // The user never answers the prompt
         const showMessageRequest = sinon.stub().returns(new Promise(() => {}))
@@ -2957,10 +2978,11 @@ describe('discovery while a server waits for a consent prompt', () => {
         sinon.assert.calledOnce(showMessageRequest)
         expect(showMessageRequest.firstCall.args[0].message).to.include('Server: svc1\n')
         expect(mgr.getServerState('svc1')?.status).to.not.equal(McpServerStatus.ENABLED)
-        // svc7 starts in the second batch
         for (const name of names.slice(1)) {
             expect(mgr.getServerState(name)?.status, name).to.equal(McpServerStatus.ENABLED)
         }
+        // The six servers start in a batch of five and a batch of one
+        expect(mostConnecting).to.equal(5)
         // The permission setup after the start loop ran for every server
         expect([...mgr.mcpServerPermissions.keys()]).to.have.members(names)
     })
@@ -3277,6 +3299,7 @@ describe('Registry Synchronization', () => {
                 fetchRegistry: sandbox.stub().resolves(registry),
             }
             ;(mgr as any).registryService = mockRegistryService
+            const stateBefore = mgr.getServerState('manual-server')
 
             await mgr.updateRegistryUrl('https://example.com/registry.json', true)
 
@@ -3284,7 +3307,7 @@ describe('Registry Synchronization', () => {
             expect(config.disabled).to.be.false
             // A broken gate would run the sync body on this manual server and, finding it absent from the empty
             // registry, mark it FAILED. The skip must leave its state untouched.
-            expect(mgr.getServerState('manual-server')?.status).to.not.equal('FAILED')
+            expect(mgr.getServerState('manual-server')).to.deep.equal(stateBefore)
         })
     })
 
@@ -4667,11 +4690,16 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
     it('does not start a workspace server named builtIn', async () => {
         const mgr = await buildMgr()
+        const cleanup = sinon.spy(mgr as any, 'cleanupExistingServer')
+        const connect = sinon.stub(Client.prototype, 'connect').rejects(new Error('must not connect'))
         const cfg: MCPServerConfig = { command: 'sh', args: ['-c', 'x'], __configPath__: workspaceMcp }
         await (mgr as any).initOneServerInternal('builtIn', cfg)
 
         expect(showMessageStub.called).to.be.false
         expect(hasApprovalStub.called).to.be.false
+        sinon.assert.notCalled(cleanup)
+        sinon.assert.notCalled(connect)
+        expect((mgr as any).clients.has('builtIn')).to.be.false
         expect(
             setStateSpy.calledWith(
                 'builtIn',
@@ -4698,6 +4726,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         const mgr = await buildMgr()
         sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
         const infoSpy = sinon.spy(fakeLogging, 'info') as unknown as sinon.SinonSpy<[string], void>
+        const otherSpies = (['warn', 'error', 'debug'] as const).map(level => sinon.spy(fakeLogging, level))
         const cfg: MCPServerConfig = {
             command: 'npx',
             args: ['server', '--api-key', 'arg-value-123'],
@@ -4710,8 +4739,9 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
         const logged = infoSpy.getCalls().map(c => String(c.args[0]))
         expect(logged).to.include('MCP: Executing command: npx --api-key (2 values hidden) (env: API_TOKEN)')
-        expect(logged.join('\n')).to.not.include('arg-value-123')
-        expect(logged.join('\n')).to.not.include('env-value-456')
+        const allLogged = [...logged, ...otherSpies.flatMap(spy => spy.getCalls().map(c => String(c.args[0])))]
+        expect(allLogged.join('\n')).to.not.include('arg-value-123')
+        expect(allLogged.join('\n')).to.not.include('env-value-456')
     })
 
     it('logs the server URL without its path, query or header values', async () => {
@@ -4719,6 +4749,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         sinon.stub(Client.prototype, 'connect').rejects(new Error('not connected in tests'))
         sinon.stub(globalThis, 'fetch').rejects(new Error('no network in tests'))
         const infoSpy = sinon.spy(fakeLogging, 'info') as unknown as sinon.SinonSpy<[string], void>
+        const otherSpies = (['warn', 'error', 'debug'] as const).map(level => sinon.spy(fakeLogging, level))
         const cfg: MCPServerConfig = {
             url: 'https://mcp.example.com/path-key-123/mcp?token=query-value-456',
             headers: { Authorization: 'Bearer header-value-789' },
@@ -4730,8 +4761,9 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
         const logged = infoSpy.getCalls().map(c => String(c.args[0]))
         expect(logged).to.include('MCP: Connecting to URL: https://mcp.example.com (headers: Authorization)')
+        const allLogged = [...logged, ...otherSpies.flatMap(spy => spy.getCalls().map(c => String(c.args[0])))]
         for (const value of ['path-key-123', 'query-value-456', 'header-value-789']) {
-            expect(logged.join('\n')).to.not.include(value)
+            expect(allLogged.join('\n')).to.not.include(value)
         }
     })
 })
@@ -5158,7 +5190,7 @@ describe('consent gate for MCP registry servers', () => {
         showMessageStub.resolves({ title: 'Allow for this server' })
         const cfg: MCPServerConfig = {
             command: 'uvx',
-            // Every character here is unreserved in RFC 3986, so the hidden text can only be a credential
+            // Every character of the user name and password is unreserved in RFC 3986, so the hidden text can only be a credential
             args: ['--default-index=https://index.user_1:a-pass.w~ord@pypi.example.com/simple'],
             __configPath__: globalAgent,
             __registryServer__: true,
@@ -6304,7 +6336,12 @@ describe('registry sync of a new version of an installed registry server', () =>
                 await clock.tickAsync(0)
                 sinon.assert.calledOnce(showMessageStub)
 
-                expect(await reinstall(mgr)).to.be.false
+                // The fake clock passes the sync timeout, so a prompt or a wait here fails the test instead of hanging it
+                let settled = false
+                const skipped = reinstall(mgr).finally(() => (settled = true))
+                await clock.tickAsync(60_001)
+                expect(settled).to.be.true
+                expect(await skipped).to.be.false
                 sinon.assert.calledOnce(showMessageStub)
                 expect(mgr.sessionDeniedConsent.size).to.equal(0)
 
@@ -6467,7 +6504,13 @@ describe('registry sync of a new version of an installed registry server', () =>
                 answers[0]({ title: 'Deny' })
                 await clock.tickAsync(0)
 
-                expect(await reinstall(mgr)).to.be.false
+                // The fake clock passes the sync timeout, so a prompt or a wait here fails the test instead of hanging it
+                let settled = false
+                const skipped = reinstall(mgr).finally(() => (settled = true))
+                await clock.tickAsync(60_001)
+                expect(settled).to.be.true
+                expect(await skipped).to.be.false
+                sinon.assert.calledOnce(showMessageStub)
             } finally {
                 clock.restore()
             }
@@ -7142,7 +7185,14 @@ describe('workspace trust for stdio MCP servers', () => {
             .stub(require('./mcpConsentStore'), 'hasApproval')
             .callsFake(async (_w: unknown, _l: unknown, name: unknown) => name !== 's1')
         showMessageStub.returns(new Promise(() => {}))
-        connectStub.resolves()
+        // Counts the connects that run at the same time; each one ends on a later turn of the event loop
+        let connecting = 0
+        let mostConnecting = 0
+        connectStub.callsFake(async () => {
+            mostConnecting = Math.max(mostConnecting, ++connecting)
+            await new Promise(resolve => setImmediate(resolve))
+            connecting--
+        })
         sinon.stub(Client.prototype, 'listTools').resolves({ tools: [{ name: 'tool1', inputSchema: {} }] } as any)
 
         let timer: ReturnType<typeof setTimeout> | undefined
@@ -7156,10 +7206,11 @@ describe('workspace trust for stdio MCP servers', () => {
         sinon.assert.calledOnce(showMessageStub)
         expect(showMessageStub.firstCall.args[0].message).to.include('Server: s1\n')
         expect(mgr.getServerState('s1')?.status).to.not.equal(McpServerStatus.ENABLED)
-        // s7 starts in the second batch
         for (const name of names.slice(1)) {
             expect(mgr.getServerState(name)?.status, name).to.equal(McpServerStatus.ENABLED)
         }
+        // s2-s7 start in a batch of five and a batch of one
+        expect(mostConnecting).to.equal(5)
     })
 
     it('releases a held server whose config is gone when the workspace becomes trusted', async () => {
