@@ -1764,7 +1764,7 @@ describe('hasWindowsRootedPath (Windows root-relative backslash detection)', () 
         'type \\Users\\alice\\notes.txt', // type \Users\alice\notes.txt
         'dir \\Windows\\System32', // dir \Windows\System32
         '\\server\\share\\file', // rooted path as the first token
-        'dir \\\\host\\share', // UNC is a superset of a leading backslash
+        'dir \\\\host\\share', // a UNC path also starts with a backslash
         'type "\\Users\\alice\\secrets.txt"', // quoted rooted path
     ]
     for (const command of rootedCommands) {
@@ -1813,6 +1813,25 @@ describe('windowsCommandWords (the words that cmd.exe reads)', () => {
     it('returns undefined for a double quote that is not closed', () => {
         assert.equal(windowsCommandWords('type "app\\.env'), undefined)
     })
+
+    const otherCharacters: Array<[string, string]> = [
+        ['U+00A0', '\u00a0'],
+        ['U+2003', '\u2003'],
+        ['U+3000', '\u3000'],
+        ['U+FEFF', '\ufeff'],
+        ['a vertical tab', '\u000b'],
+        ['a form feed', '\u000c'],
+        ['U+00FF', '\u00ff'],
+    ]
+    for (const [name, char] of otherCharacters) {
+        it(`returns undefined for ${name} outside double quotes`, () => {
+            assert.equal(windowsCommandWords(`type l${char}x\\secret`), undefined)
+        })
+
+        it(`keeps ${name} in its word inside double quotes`, () => {
+            assert.deepEqual(windowsCommandWords(`type "l${char}x\\secret"`), ['type', `l${char}x\\secret`])
+        })
+    }
 })
 
 describe('hasWindowsTrailingDotOrSpace (path segments that Windows can change when it opens them)', () => {
@@ -1873,7 +1892,7 @@ describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
     // IS_WINDOWS_PLATFORM is read when executeBash loads, and this suite uses the module as loaded, so
     // it is skipped on other hosts. The detection functions are covered on every platform by the
     // suites above, and the link checks by the suite below. Each case calls
-    // requiresAcceptance only, and no command runs. The workspace is a real temporary folder and the
+    // requiresAcceptance or linksToRemoteWindowsPath, and no command runs. The workspace is a real temporary folder and the
     // cwd is the workspace, so the control cases run without approval: a prompt in another case
     // comes from its path, not from a workspace or cwd that the check cannot find.
     let features: TestFeatures
@@ -2081,7 +2100,7 @@ describe('requiresAcceptance on Windows path forms (real filesystem)', () => {
     })
 })
 
-describe('links to UNC and device paths on Windows (real filesystem)', () => {
+describe('links to Windows UNC and device paths (real filesystem, on hosts other than Windows)', () => {
     // The links are real symbolic links whose target is a Windows path string. Creating a symbolic link
     // needs a privilege on Windows, so this suite runs on other hosts. No test opens the target: the
     // spies list every path that the checks give to the file system.
@@ -2294,6 +2313,16 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             assert.equal(result.requiresAcceptance, true)
             assert.equal(result.warning, outOfWorkspaceWarningmessage)
             assert.deepStrictEqual(hostPaths(), [])
+        })
+
+        it('requires acceptance for a ReadOnly command with whitespace other than a space or a tab outside double quotes', async () => {
+            const control = await requiresAcceptance(windowsExecuteBash, 'type notes.txt', ws)
+            assert.equal(control.requiresAcceptance, false, 'control')
+            for (const char of ['\u00a0', '\u3000']) {
+                const command = `type in-link${char}x\\notes.txt`
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true, JSON.stringify(command))
+            }
         })
 
         it('gives the command category and its warning for a UNC cwd or a link to one (the out-of-workspace warning for ReadOnly) and for a cwd with a trailing period (no warning for ReadOnly)', async () => {
