@@ -359,7 +359,8 @@ export class McpManager {
     private static readonly configMutex = new Mutex()
     private static readonly personaMutex = new Mutex()
     private readonly serverInitMutexes = new Map<string, Mutex>()
-    // Consent prompts other than those of a user action in the MCP view are shown one at a time
+    // Consent prompts other than those of a user action in the MCP view wait in this queue. Each holds it until it is
+    // answered or for at most CONSENT_PROMPT_QUEUE_HOLD_MS, so a second prompt can open while the first is open.
     private readonly consentPromptQueue = new Mutex()
     // The open consent prompt of each configuration, by its session key, so a second ask waits for the same answer
     private readonly openConsentPrompts = new Map<string, Promise<ConsentPromptAnswer>>()
@@ -1032,7 +1033,8 @@ export class McpManager {
     /**
      * Start a server process, connect client, and register its tools.
      * Errors are logged but do not stop discovery of other servers.
-     * `fromUserAction` is set for a start by a user action in the MCP view, whose consent prompt shows at once.
+     * `fromUserAction` is set for a start by a user action in the MCP view, whose consent prompt does not wait in the
+     * consent prompt queue.
      */
     private async initOneServer(
         serverName: string,
@@ -1103,9 +1105,9 @@ export class McpManager {
      * be shown. `beforeAsking` runs when there is no approval, before a remembered denial or the prompt; `denied`
      * tells which of the two follows.
      *
-     * An `interactive` prompt (a user action in the MCP view) shows at once. Other prompts wait in the consent
-     * prompt queue, and each holds it until it is answered or for at most CONSENT_PROMPT_QUEUE_HOLD_MS. An ask for
-     * a configuration whose prompt is open waits for that prompt's answer.
+     * An `interactive` prompt (a user action in the MCP view) does not wait in the consent prompt queue. Other
+     * prompts wait in it, and each holds it until it is answered or for at most CONSENT_PROMPT_QUEUE_HOLD_MS. An ask
+     * for a configuration whose prompt is open waits for that prompt's answer.
      *
      * `isCurrent` tells whether the server that the caller checked is still loaded unchanged and not turned off. A
      * prompt that this ask opens does not ask again after an Allow when the tool grants changed and `isCurrent`
@@ -3950,7 +3952,7 @@ export class McpManager {
     /**
      * Reinstall server with new version. The new configuration needs approval before the running server is
      * removed, so that a denial keeps the server at the configuration that the user approved.
-     * @returns true when the server was reinstalled, false when it kept its configuration
+     * @returns true when the server was reinstalled, false when it did not reinstall the server
      */
     private async reinstallServer(
         sanitizedName: string,
@@ -3975,9 +3977,10 @@ export class McpManager {
         const configPath =
             running.__configPath__ || getGlobalAgentConfigPath(this.features.workspace.fs.getUserHomeDir())
 
-        // A registry version bump replaces only the package version. The user's own additions to the server must
-        // survive the reinstall: the extra environment variables and headers they configured (an API key, for
-        // example) and the tools they marked "always allow". Capture them before removeServer discards them.
+        // A registry version bump replaces the configuration with the one that the registry gives (command, args,
+        // env, URL and headers). The user's own additions to the server must survive the reinstall: the extra
+        // environment variables and headers they configured (an API key, for example) and the tools they marked
+        // "always allow". Capture them before removeServer discards them.
         // Filter out empty entries, matching how addRegistryServer builds the started configuration, so the
         // consent fingerprint of candidate equals what the server runs and a hand-edited empty value does not
         // force a second, un-timed prompt inside the reinstall.
@@ -4016,7 +4019,7 @@ export class McpManager {
         // The server that the prompt asks about is still the one that runs, and it is not turned off
         const isCurrent = () => this.mcpServers.get(sanitizedName) === running && !this.isServerDisabled(sanitizedName)
         // A periodic sync does not wait behind another prompt, and waits for its own for a bounded time (see
-        // askForSyncConsent), so an unanswered prompt does not stall the sync.
+        // askForSyncConsent), so its own unanswered prompt does not stall the sync.
         let consent: 'approved' | 'allowed' | 'denied' | 'failed'
         let approvedToolGrants: readonly string[] = []
         if (!scope) {
@@ -4071,7 +4074,8 @@ export class McpManager {
         await this.removeServer(sanitizedName)
 
         // removeServer also removes the approvals of the server. Record the new configuration, which the user
-        // approved before or allowed now, so that the server starts without a second prompt.
+        // approved before or allowed now, so that the server starts without a second prompt. A failed write of the
+        // approval store is only logged, and the start then asks again.
         if (scope) {
             await recordApproval(
                 this.features.workspace,

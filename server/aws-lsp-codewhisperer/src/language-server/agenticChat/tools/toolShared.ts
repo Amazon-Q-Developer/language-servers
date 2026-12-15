@@ -196,7 +196,7 @@ export type StrictlyInsideFoldersResult =
  * inside a folder: the folder itself is not inside it, and neither is a path whose first part inside the folder
  * starts with '..', such as '..notes.md', which workspaceUtils.isParentFolder reads as a step out of the folder. A
  * part of the path that does not exist yet is resolved as written. A path that cannot be resolved, for example
- * because of links that point at each other (ELOOP) or a folder that cannot be read (EACCES), is `unresolved`.
+ * because of links that point at each other (ELOOP) or a permission error (EACCES), is `unresolved`.
  */
 export async function resolveStrictlyInsideFolders(
     folderPaths: string[],
