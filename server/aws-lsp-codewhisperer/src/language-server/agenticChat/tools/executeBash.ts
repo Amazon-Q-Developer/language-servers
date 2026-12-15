@@ -229,7 +229,8 @@ export function windowsCommandWords(command: string): string[] | undefined {
 /**
  * The ReadOnly commands that are cmd.exe built-ins. requiresAcceptance checks their words as
  * {@link windowsCommandWords} splits them. The other ReadOnly commands are programs that split their own
- * command line: for example, the C runtime reads `\"` as a quote and does not split at a comma or `=`.
+ * command line: for example, the C runtime reads `\"` as a literal quote character in a word, and does not
+ * split at a comma or `=`.
  */
 const windowsBuiltinReadOnlyCommands = new Set(['dir', 'type'])
 
@@ -575,12 +576,14 @@ export class ExecuteBash {
 
             if (IS_WINDOWS_PLATFORM) {
                 // A prompt from the checks below also gives the out-of-workspace warning when the cwd needs approval
+                // or is not set
                 const cwdWarning =
                     cwdNeedingApproval || !params.cwd ? { warning: outOfWorkspaceWarningmessage } : undefined
                 // cmd.exe reads the command name as written. Ask unless the line starts with the name that shlex
-                // read, followed by a space, a tab, a comma, a semicolon, an equals sign or the end: a quote or a
-                // backslash in the name (for example `"type"` or `ty\pe`) can make cmd.exe run a program from the
-                // cwd, and cmd.exe /c can remove the first and the last quote of a line that starts with one.
+                // read, followed by a space, a tab, a comma, a semicolon, an equals sign or the end: with a quote or
+                // a backslash in or before the name (for example `"type"` or `ty\pe`), cmd.exe can read another
+                // name than shlex, and cmd.exe /c can remove the first and the last quote of a line that starts
+                // with one.
                 const line = params.command.replace(/^[ \t]+/, '')
                 const name = allCommands[0]?.[0] ?? ''
                 const startsWithName =
