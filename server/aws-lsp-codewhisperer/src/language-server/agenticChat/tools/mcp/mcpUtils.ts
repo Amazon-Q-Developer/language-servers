@@ -86,7 +86,7 @@ export async function loadMcpServerConfigs(
         try {
             json = JSON.parse(rawText)
         } catch (e: any) {
-            const errorMsg = `Invalid JSON in MCP config at ${fsPath}: ${e.message}`
+            const errorMsg = jsonParseErrorMessage(`Invalid JSON in MCP config at ${fsPath}`, e, rawText)
             logging.warn(errorMsg)
             configErrors.set(`${fsPath}`, errorMsg)
             continue
@@ -392,7 +392,7 @@ export async function loadAgentConfig(
         try {
             json = JSON.parse(rawText)
         } catch (e: any) {
-            const errorMsg = `Invalid JSON in agent config at ${fsPath}: ${e.message}`
+            const errorMsg = jsonParseErrorMessage(`Invalid JSON in agent config at ${fsPath}`, e, rawText)
             logging.warn(errorMsg)
             configErrors.set(fsPath, errorMsg)
             continue
@@ -1308,6 +1308,28 @@ async function agentConfigMigrationTarget(
 }
 
 /**
+ * `lead`, followed by the line and column of a JSON parse error of `text` when the parser's message gives a position,
+ * or by "the file ends early" for an unexpected end. A parser message can quote text around the error, which can be
+ * part of a token, so the result holds no text of the parser message or of `text`.
+ */
+export function jsonParseErrorMessage(lead: string, error: unknown, text: string): string {
+    const message = error instanceof Error ? error.message : ''
+    // Matched at the end of the message: a message that quotes the file ends with "is not valid JSON" instead
+    const position = /in JSON at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(message)
+    if (position) {
+        const offset = Math.min(Number(position[1]), text.length)
+        const before = text.slice(0, offset)
+        const line = before.split('\n').length
+        const column = offset - (before.lastIndexOf('\n') + 1) + 1
+        return `${lead}: line ${line}, column ${column}`
+    }
+    if (message === 'Unexpected end of JSON input') {
+        return `${lead}: the file ends early`
+    }
+    return lead
+}
+
+/**
  * The error of checkAgentConfigWrite and checkMcpConfigWrite: a config file may not be written there. A refused write
  * is not a failure of an MCP server, so a caller that catches it tells the user and leaves the server state as it is.
  */
@@ -1526,21 +1548,28 @@ export async function saveAgentConfig(
 
 /**
  * Reads the agent config at `configPath` as saveServerSpecificAgentConfig reads it before a change. Throws what that
- * save throws for the file: a read error other than a missing file, a parse error, or a file that is not a JSON
- * object. A missing file gives the default config.
+ * save throws for the file: a read error other than a missing file, a SyntaxError that names the file and holds no
+ * text from it (jsonParseErrorMessage), or an error for a file that is not a JSON object. A missing file gives the
+ * default config.
  */
 export async function readAgentConfigToChange(workspace: Workspace, configPath: string): Promise<AgentConfig> {
-    let existingConfig: AgentConfig
+    let raw: string | undefined
     try {
-        const raw = await workspace.fs.readFile(configPath)
-        existingConfig = JSON.parse(raw.toString())
+        raw = (await workspace.fs.readFile(configPath)).toString()
     } catch (err: any) {
-        // Only a missing file starts from the default config. Any other read or parse error fails the save,
-        // so the file is not replaced.
+        // Only a missing file starts from the default config. Any other read error, and a parse error below, fails
+        // the save, so the file is not replaced.
         if (err?.code !== 'ENOENT') {
             throw err
         }
-        existingConfig = JSON.parse(DEFAULT_AGENT_RAW)
+    }
+    let existingConfig: AgentConfig
+    try {
+        existingConfig = JSON.parse(raw ?? DEFAULT_AGENT_RAW)
+    } catch (err) {
+        throw new SyntaxError(
+            jsonParseErrorMessage(`The agent config ${JSON.stringify(configPath)} is not valid JSON`, err, raw ?? '')
+        )
     }
     // A file that is not a JSON object has no lists to change, and writing it would not keep the change
     if (!existingConfig || typeof existingConfig !== 'object' || Array.isArray(existingConfig)) {
