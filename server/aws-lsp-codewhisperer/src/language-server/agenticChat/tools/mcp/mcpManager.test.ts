@@ -4375,18 +4375,41 @@ describe('consent gate for workspace-scoped MCP servers', () => {
             expect(message).to.not.include('Remove the credential')
         })
 
+        const notOneUrlSentence =
+            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it without its user name, password, host and port, or as '(not a URL)'. "
+        const setToUrl =
+            'Set each package index in the configuration file to a URL with no control character and no whitespace at its ends, or to a list of such URLs where the variable holds a list, and save it again. Write a local folder as a file:// URL. '
+
         it('names a package index that is not one URL, and says to set it to a URL', async () => {
             const message = await messageFor({ env: { PIP_INDEX_URL: 'https://a.example\t@b.example/simple' } })
 
             expect(message).to.include('Package index: https://***/simple\n')
-            expect(message).to.include(
-                '\nA package index above holds a tab or line break inside a URL, or text that is not a URL, which this prompt cannot show exactly, so such a URL is shown without its user name, password, host and port. ' +
-                    cannotAllow +
-                    'Set each package index in the configuration file to a URL with no tab or line break, or to a list of such URLs where the variable holds a list, and save it again. ' +
-                    sameCheck
-            )
+            expect(message).to.include('\n' + notOneUrlSentence + cannotAllow + setToUrl + sameCheck)
+            expect(message).to.not.include('UV_EXTRA_INDEX_URL')
             expect(message).to.not.include('backslash')
             expect(message).to.not.include('Remove the credential')
+        })
+
+        it('says that the URLs of UV_EXTRA_INDEX_URL are separated by spaces when one of its parts is not a URL', async () => {
+            const message = await messageFor({
+                env: { UV_EXTRA_INDEX_URL: 'https://a.example/simple\thttps://b.example/simple' },
+            })
+
+            expect(message).to.include(
+                '\n' +
+                    notOneUrlSentence +
+                    cannotAllow +
+                    setToUrl +
+                    'Separate the URLs of UV_EXTRA_INDEX_URL with spaces. ' +
+                    sameCheck
+            )
+        })
+
+        it('names a local folder as a package index, which is not a URL', async () => {
+            const message = await messageFor({ env: { PIP_INDEX_URL: '/opt/mirror' } })
+
+            expect(message).to.include('Package index: (not a URL)\n')
+            expect(message).to.include('\n' + notOneUrlSentence + cannotAllow + setToUrl + sameCheck)
         })
 
         it('names both when one URL hides a credential and another an authority with a backslash', async () => {
@@ -5333,7 +5356,7 @@ describe('consent gate for MCP registry servers', () => {
 
     describe('a package index that is not one URL', () => {
         const notOneUrlSentence =
-            'A package index above holds a tab or line break inside a URL, or text that is not a URL, which this prompt cannot show exactly, so such a URL is shown without its user name, password, host and port. '
+            "A package index above holds a control character such as a tab or line break, begins or ends with whitespace, or is not a URL. This prompt cannot show such a value exactly, so it shows it without its user name, password, host and port, or as '(not a URL)'. "
         const promptFor = async (env: Record<string, string>) => {
             const mgr = await buildMgr()
             showMessageStub.resolves({ title: 'Deny' })
@@ -5386,6 +5409,90 @@ describe('consent gate for MCP registry servers', () => {
                 expect(message).to.not.include('cannot be allowed here')
             })
         }
+
+        for (const [separator, label] of [
+            ['\u001f', 'U+001F'],
+            ['\u0085', 'U+0085'],
+        ]) {
+            it(`splits PIP_EXTRA_INDEX_URL at ${label}, as pip does, and shows both URLs`, async () => {
+                const { message, titles } = await promptFor({
+                    PIP_EXTRA_INDEX_URL: `https://a.example/simple${separator}https://x@b.example/simple`,
+                })
+
+                expect(titles).to.deep.equal(['Allow for this server', 'Deny'])
+                expect(message).to.include('Package index: https://a.example/simple https://***@b.example/simple\n')
+            })
+        }
+
+        it('keeps U+FEFF inside one URL of PIP_EXTRA_INDEX_URL, as pip does', async () => {
+            const { message, titles } = await promptFor({
+                PIP_EXTRA_INDEX_URL: 'https://a.example/simple\ufeffhttps://b.example/simple',
+            })
+
+            expect(titles).to.deep.equal(['Allow for this server', 'Deny'])
+            expect(message).to.include('Package index: https://a.example/simple%EF%BB%BFhttps://b.example/simple\n')
+        })
+
+        for (const [control, label] of [
+            ['\u0001', 'U+0001'],
+            ['\u007f', 'U+007F'],
+            ['\u0085', 'U+0085'],
+            ['\u009f', 'U+009F'],
+        ]) {
+            it(`gives no Allow to a single package index URL with the control character ${label}`, async () => {
+                const { message, titles } = await promptFor({
+                    PIP_INDEX_URL: `https://a.example/sim${control}ple`,
+                })
+
+                expect(titles).to.deep.equal(['Deny'])
+                expect(message).to.include(notOneUrlSentence)
+                expect(message).to.not.include('a.example')
+            })
+        }
+
+        it('gives no Allow to a list part with a control character', async () => {
+            const { titles } = await promptFor({
+                PIP_EXTRA_INDEX_URL: 'https://a.example/simple https://b.example/sim\u0001ple',
+            })
+
+            expect(titles).to.deep.equal(['Deny'])
+        })
+
+        for (const [prefix, label] of [
+            [' ', 'a space'],
+            ['\u001f', 'U+001F'],
+        ]) {
+            it(`gives no Allow to a single package index URL that begins with ${label} and has a backslash in its authority`, async () => {
+                const { message, titles } = await promptFor({
+                    PIP_INDEX_URL: `${prefix}https://x@a.example\\@b.example/simple`,
+                })
+
+                expect(titles).to.deep.equal(['Deny'])
+                expect(message).to.include('Package index: (not a URL)\n')
+                expect(message).to.include(notOneUrlSentence)
+                expect(message).to.not.match(/a\.example|b\.example/)
+            })
+        }
+
+        for (const [suffix, label] of [
+            [' ', 'a space'],
+            ['\u00a0', 'U+00A0'],
+            ['\ufeff', 'U+FEFF'],
+        ]) {
+            it(`gives no Allow to a single package index URL that ends with ${label}`, async () => {
+                const { message, titles } = await promptFor({ UV_DEFAULT_INDEX: `https://a.example/simple${suffix}` })
+
+                expect(titles).to.deep.equal(['Deny'])
+                expect(message).to.include(notOneUrlSentence)
+            })
+        }
+
+        it('offers Allow to a local folder written as a file:// URL', async () => {
+            const { message, titles } = await promptFor({ PIP_INDEX_URL: 'file:///opt/mirror' })
+
+            expect(titles).to.deep.equal(['Allow for this server', 'Deny'])
+            expect(message).to.include('Package index: file:///opt/mirror\n')
+        })
 
         it('gives no Allow to a list whose part is not a URL', async () => {
             const { message, titles } = await promptFor({
