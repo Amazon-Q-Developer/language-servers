@@ -31,6 +31,7 @@ import {
     migrateToAgentConfig,
     checkAgentConfigWrite,
     checkMcpConfigWrite,
+    configFileForLog,
     ConfigWriteRefusedError,
     setConfigPathsOfLoadedServers,
     saveAgentConfig,
@@ -1988,7 +1989,10 @@ export class McpManager {
 
     /**
      * Add a registry server: persist config, register in memory, and initialize.
-     * @throws ConfigWriteRefusedError if the agent config at `configPath` may not be written, before anything changes
+     * @throws an Error "already exists" if an enabled server has this name, and ConfigWriteRefusedError if the agent
+     * config at `configPath` may not be written, both before anything changes; the read, parse or write error of the
+     * agent config save, after the agent config in memory is restored; an error that the start of the added server
+     * throws, which initOneServer rethrows
      */
     public async addRegistryServer(
         serverName: string,
@@ -3067,14 +3071,14 @@ export class McpManager {
         return this.features.agent?.getBuiltInToolNames() || []
     }
 
-    /**
-     * get server's tool permission
-     */
     /** The name of a server in its config file, which can differ from the sanitized name that it is stored under */
     public getConfiguredServerName(serverName: string): string {
         return this.serverNameMapping.get(serverName) ?? serverName
     }
 
+    /**
+     * get server's tool permission
+     */
     public getMcpServerPermissions(serverName: string): MCPServerPermission | undefined {
         return this.mcpServerPermissions.get(serverName)
     }
@@ -3177,14 +3181,16 @@ export class McpManager {
         // The file that is checked. Only a file URI is parsed as a URI: a plain path parsed as one names another file
         // if it has a '#', '?', or '%' in it, for example in a folder named C#.
         const filePath = path.normalize(normalizePathFromUri(configPath, this.features.logging))
+        let target: string | undefined
         return McpManager.configMutex
             .runExclusive(async () => {
                 // The one file that is read and written: the checked file at its resolved path
-                const target = await checkMcpConfigWrite(this.features.workspace, this.features.logging, filePath)
+                const checked = await checkMcpConfigWrite(this.features.workspace, this.features.logging, filePath)
+                target = checked
                 let json: any = { mcpServers: {} }
                 try {
-                    const raw = await this.features.workspace.fs.readFile(target)
-                    this.features.logging.info(`Updating MCP config file: ${configPath}`)
+                    const raw = await this.features.workspace.fs.readFile(checked)
+                    this.features.logging.info(`Updating MCP config file: ${configFileForLog(configPath, checked)}`)
                     const existing = JSON.parse(raw.toString())
                     json = { mcpServers: {}, ...existing }
                 } catch (err: any) {
@@ -3193,13 +3199,15 @@ export class McpManager {
                 }
                 mutator(json)
 
-                await this.features.workspace.fs.mkdir(path.dirname(target), { recursive: true })
+                await this.features.workspace.fs.mkdir(path.dirname(checked), { recursive: true })
 
-                await this.features.workspace.fs.writeFile(target, JSON.stringify(json, null, 2))
-                this.features.logging.debug(`MCP config file write complete: ${configPath}`)
+                await this.features.workspace.fs.writeFile(checked, JSON.stringify(json, null, 2))
+                this.features.logging.debug(`MCP config file write complete: ${configFileForLog(configPath, checked)}`)
             })
             .catch((e: any) => {
-                this.features.logging.error(`MCP: failed to update config at ${configPath}: ${e.message}`)
+                this.features.logging.error(
+                    `MCP: failed to update config at ${configFileForLog(configPath, target)}: ${e.message}`
+                )
                 throw e
             })
     }

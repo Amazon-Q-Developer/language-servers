@@ -77,7 +77,7 @@ export class McpEventHandler {
     #lastProgrammaticState: boolean = false
     /**
      * A rename on the edit form that is not saved yet: the name that the server is stored under, and the name on the
-     * form. Nothing is renamed until Save. The edit form of another server forgets it.
+     * form. Nothing is renamed until Save. An edit form for any name other than the new name forgets it.
      */
     #renameInEdit: { from: string; to: string } | undefined
     #converter: McpServerConfigConverter = new McpServerConfigConverter()
@@ -1393,7 +1393,7 @@ export class McpEventHandler {
         const serverName = params.title
         if (!serverName) return { id: params.id }
         if (serverName !== this.#renameInEdit?.to) {
-            // The edit form of another server: a rename belongs to the edit it was made in
+            // An edit form for a name other than the new name: a rename belongs to the edit it was made in
             this.#renameInEdit = undefined
         }
 

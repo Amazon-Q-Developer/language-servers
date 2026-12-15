@@ -1482,11 +1482,21 @@ async function migrateConfigToAgent(
     // Save agent config, at the path that was checked
     try {
         await saveAgentConfig(workspace, logging, agentConfig, target)
-        logging.info(`Successfully created agent config at ${agentPath}`)
+        logging.info(`Successfully created agent config at ${configFileForLog(agentPath, target)}`)
     } catch (err) {
-        logging.error(`Failed to save agent config to ${agentPath}: ${err}`)
+        logging.error(`Failed to save agent config to ${configFileForLog(agentPath, target)}: ${err}`)
         throw err
     }
+}
+
+/**
+ * A config file for a log line: the file that is read and written, and the requested path too when it differs.
+ * Before the write check returns that file, the requested path.
+ */
+export function configFileForLog(requestedPath: string, target: string | undefined): string {
+    return target === undefined || target === requestedPath
+        ? requestedPath
+        : `${target} (requested as ${requestedPath})`
 }
 
 export async function saveAgentConfig(
@@ -1495,16 +1505,17 @@ export async function saveAgentConfig(
     config: AgentConfig,
     configPath: string
 ): Promise<void> {
+    let target: string | undefined
     try {
-        const target = await checkAgentConfigWrite(workspace, logging, configPath)
+        target = await checkAgentConfigWrite(workspace, logging, configPath)
         await workspace.fs.mkdir(path.dirname(target), { recursive: true })
         // Save the whole config
         await workspace.fs.writeFile(target, JSON.stringify(config, null, 2))
-        logging.info(`Saved agent config to ${configPath}`)
+        logging.info(`Saved agent config to ${configFileForLog(configPath, target)}`)
     } catch (err: any) {
         // checkConfigWrite logs a refusal as a warning
         if (!(err instanceof ConfigWriteRefusedError)) {
-            logging.error(`Failed to save agent config to ${configPath}: ${err.message}`)
+            logging.error(`Failed to save agent config to ${configFileForLog(configPath, target)}: ${err.message}`)
         }
         throw err
     }
@@ -1549,8 +1560,9 @@ export async function saveServerSpecificAgentConfig(
     isLegacyMcpServer: boolean = false,
     skipMcpServerConfig: boolean = false
 ): Promise<void> {
+    let target: string | undefined
     try {
-        const target = await checkAgentConfigWrite(workspace, logging, configPath)
+        target = await checkAgentConfigWrite(workspace, logging, configPath)
         await workspace.fs.mkdir(path.dirname(target), { recursive: true })
 
         const existingConfig = await readAgentConfigToChange(workspace, target)
@@ -1582,11 +1594,13 @@ export async function saveServerSpecificAgentConfig(
         existingConfig.allowedTools.push(...serverAllowedTools)
 
         await workspace.fs.writeFile(target, JSON.stringify(existingConfig, null, 2))
-        logging.info(`Saved server-specific agent config for ${serverName} to ${configPath}`)
+        logging.info(`Saved server-specific agent config for ${serverName} to ${configFileForLog(configPath, target)}`)
     } catch (err: any) {
         // checkConfigWrite logs a refusal as a warning
         if (!(err instanceof ConfigWriteRefusedError)) {
-            logging.error(`Failed to save server-specific agent config to ${configPath}: ${err.message}`)
+            logging.error(
+                `Failed to save server-specific agent config to ${configFileForLog(configPath, target)}: ${err.message}`
+            )
         }
         throw err
     }
