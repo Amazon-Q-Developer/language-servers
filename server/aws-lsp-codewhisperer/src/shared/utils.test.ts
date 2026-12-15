@@ -1494,6 +1494,7 @@ describe('createLineRestorer', () => {
         const restoreMixed = createLineRestorer('a\u200Bb\nplain\n')
 
         assert.deepStrictEqual(restoreMixed('plain\r\nab\r\nab\r\nx').restoredLines, [2, 3])
+        assert.deepStrictEqual(restoreMixed('ab\rplain\rab\n').restoredLines, [1, 3])
         assert.deepStrictEqual(restoreMixed('plain\nx').restoredLines, [])
         assert.deepStrictEqual(restore(output, [output.indexOf('word')]).restoredLines, [1])
     })
