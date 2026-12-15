@@ -1502,8 +1502,8 @@ export class McpManager {
 
         // Consent gate for workspace-scoped MCP configs and for registry servers (see consentScope)
         const consentScope = this.consentScope(cfg)
+        const isCurrent = () => this.mcpServers.get(serverName) === cfg && !this.isServerDisabled(serverName)
         if (consentScope) {
-            const isCurrent = () => this.mcpServers.get(serverName) === cfg && !this.isServerDisabled(serverName)
             const { outcome, toolGrants } = await this.askForServerConsent(serverName, cfg, consentScope, {
                 beforeAsking: async denied => {
                     // An instance that an earlier start left running must not run while the user decides
@@ -1583,6 +1583,13 @@ export class McpManager {
         if (isStdio && this.trustGeneration !== checkedGeneration) {
             await this.holdServerUntilTrusted(serverName, 'restarting')
             void this.startServersAwaitingTrust()
+            return
+        }
+        // The steps after the consent check await, so the server can change or be turned off meanwhile
+        if (consentScope && !isCurrent()) {
+            this.features.logging.info(
+                `MCP: server '${serverName}' changed or was turned off after its consent check; not starting it`
+            )
             return
         }
 

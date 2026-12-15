@@ -4599,6 +4599,47 @@ describe('consent gate for workspace-scoped MCP servers', () => {
             })
         }
 
+        for (const step of ['recordApproval', 'cleanupExistingServer'] as const) {
+            it(`starts nothing when the server is deleted after an Allow, while ${step} runs`, async () => {
+                const mgr = await buildMgr()
+                const connect = sinon.stub(Client.prototype, 'connect').rejects(new Error('PASSED_THE_GATE'))
+                const deleteServer = async () => {
+                    ;(mgr as any).mcpServers.delete('svc')
+                    ;(mgr as any).mcpServerStates.delete('svc')
+                }
+                if (step === 'recordApproval') {
+                    recordApprovalStub.callsFake(deleteServer)
+                } else {
+                    sinon.stub(mgr as any, 'cleanupExistingServer').callsFake(deleteServer)
+                }
+                const cfg = startedCfg()
+                ;(mgr as any).mcpServers.set('svc', cfg)
+                showMessageStub.resolves({ title: 'Allow for this server' })
+
+                await (mgr as any).initOneServer('svc', cfg)
+
+                sinon.assert.calledOnce(showMessageStub)
+                sinon.assert.notCalled(connect)
+                expect((mgr as any).mcpServerStates.has('svc')).to.be.false
+                expect((mgr as any).clients.has('svc')).to.be.false
+                expect(mgr.getAllTools().filter((tool: { serverName: string }) => tool.serverName === 'svc')).to.be
+                    .empty
+            })
+        }
+
+        it('connects the server when nothing changed after an Allow', async () => {
+            const mgr = await buildMgr()
+            const connect = sinon.stub(Client.prototype, 'connect').rejects(new Error('PASSED_THE_GATE'))
+            const cfg = startedCfg()
+            ;(mgr as any).mcpServers.set('svc', cfg)
+            showMessageStub.resolves({ title: 'Allow for this server' })
+
+            await (mgr as any).initOneServer('svc', cfg).catch(() => undefined)
+
+            sinon.assert.calledOnce(recordApprovalStub)
+            sinon.assert.called(connect)
+        })
+
         it('starts the server and records the approval when nothing changed while the prompt was open', async () => {
             const mgr = await buildMgr()
             const start = sinon.stub(mgr as any, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
