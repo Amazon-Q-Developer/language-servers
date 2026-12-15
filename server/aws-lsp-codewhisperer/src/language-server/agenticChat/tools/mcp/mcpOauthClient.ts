@@ -1251,7 +1251,7 @@ export class OAuthClient {
             await this.assertAllowedTarget(current, rs, label)
             const response = await this.fetchCompat(current.toString(), { ...init, redirect: 'manual' }, rs, label)
             const status = typeof response?.status === 'number' ? response.status : 0
-            const location = status >= 300 && status < 400 ? response.headers?.get?.('location') : undefined
+            const location = REDIRECT_STATUSES.has(status) ? response.headers?.get?.('location') : undefined
             if (!location) {
                 return response
             }

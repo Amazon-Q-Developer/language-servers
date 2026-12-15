@@ -1972,6 +1972,39 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             expect(cancel.callCount).to.equal(6)
         })
 
+        for (const status of [300, 304]) {
+            it(`returns a ${status} response with a location header without following it`, async () => {
+                const response = { ...redirectTo('https://auth.example.com/next'), status }
+                const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat').resolves(response)
+
+                const result = await (OAuthClient as any).discoveryFetch(
+                    'https://auth.example.com/',
+                    publicServer,
+                    'authorization server'
+                )
+
+                expect(result).to.equal(response)
+                sinon.assert.calledOnce(fetchStub)
+            })
+        }
+
+        for (const status of [301, 303, 307, 308]) {
+            it(`follows a ${status} redirect`, async () => {
+                const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
+                fetchStub.onFirstCall().resolves({ ...redirectTo('/next'), status })
+                fetchStub.onSecondCall().resolves(done)
+
+                const result = await (OAuthClient as any).discoveryFetch(
+                    'https://auth.example.com/',
+                    publicServer,
+                    'authorization server'
+                )
+
+                expect(result).to.equal(done)
+                expect(fetchStub.secondCall.args[0]).to.equal('https://auth.example.com/next')
+            })
+        }
+
         it('releases the body of a redirect response before it follows the redirect', async () => {
             const cancel = sinon.stub().resolves()
             const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
