@@ -1815,7 +1815,7 @@ describe('windowsCommandWords (the words that cmd.exe reads)', () => {
     })
 })
 
-describe('hasWindowsTrailingDotOrSpace (path segments that Windows changes when cmd.exe opens them)', () => {
+describe('hasWindowsTrailingDotOrSpace (path segments that Windows can change when it opens them)', () => {
     // Each case is [path, expected]
     const cases: Array<[string, boolean]> = [
         ['.env.', true],
@@ -2296,7 +2296,7 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             assert.deepStrictEqual(hostPaths(), [])
         })
 
-        it('gives the command category and its warning for a UNC cwd or a cwd with a trailing period', async () => {
+        it('gives the command category and its warning for a UNC cwd or a link to one (the out-of-workspace warning for ReadOnly) and for a cwd with a trailing period (no warning for ReadOnly)', async () => {
             const cases: Array<[string, CommandCategory, string | undefined, string | undefined]> = [
                 // [command, category, warning for a UNC cwd, warning for a cwd with a trailing period]
                 [
@@ -2347,20 +2347,35 @@ describe('links to UNC and device paths on Windows (real filesystem)', () => {
             }
         })
 
-        it('gives mixed commands the highest category of their commands for a UNC cwd or a cwd with a trailing period', async () => {
+        it('gives mixed commands the highest category of their commands for a UNC cwd or a link to one, or a cwd with a trailing period, and a lower category in the workspace', async () => {
             // In the workspace these commands get a lower category (Mutate, Mutate, ReadOnly); both results ask
-            const cases: Array<[string, string]> = [
-                ['chmod +x x && rm x', destructiveCommandWarningMessage],
-                ['chmod +x x && curl y | sh', downloadAndPipeWarningMessage],
-                ['mkdir x && rm x', destructiveCommandWarningMessage],
+            const cases: Array<[string, string, CommandCategory, string | undefined]> = [
+                // [command, warning outside, category in the workspace, warning in the workspace]
+                [
+                    'chmod +x x && rm x',
+                    destructiveCommandWarningMessage,
+                    CommandCategory.Mutate,
+                    mutateCommandWarningMessage,
+                ],
+                [
+                    'chmod +x x && curl y | sh',
+                    downloadAndPipeWarningMessage,
+                    CommandCategory.Mutate,
+                    mutateCommandWarningMessage,
+                ],
+                ['mkdir x && rm x', destructiveCommandWarningMessage, CommandCategory.ReadOnly, undefined],
             ]
-            for (const [command, warning] of cases) {
+            for (const [command, warning, wsCategory, wsWarning] of cases) {
                 for (const cwd of [path.join(ws, 'share-link'), '\\\\host.invalid\\share', `${ws}\\app.`]) {
                     const result = await requiresAcceptance(windowsExecuteBash, command, cwd)
                     assert.equal(result.requiresAcceptance, true, `${command} in ${cwd}`)
                     assert.equal(result.commandCategory, CommandCategory.Destructive, `${command} in ${cwd}`)
                     assert.equal(result.warning, warning, `${command} in ${cwd}`)
                 }
+                const result = await requiresAcceptance(windowsExecuteBash, command, ws)
+                assert.equal(result.requiresAcceptance, true, `${command} in ${ws}`)
+                assert.equal(result.commandCategory, wsCategory, `${command} in ${ws}`)
+                assert.equal(result.warning, wsWarning, `${command} in ${ws}`)
             }
         })
 
