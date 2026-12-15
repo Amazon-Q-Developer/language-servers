@@ -2369,6 +2369,12 @@ describe('links to Windows UNC and device paths (real filesystem, on hosts other
             assert.equal(result.requiresAcceptance, true)
         })
 
+        it('gives the out-of-workspace warning for a word with a trailing period when the cwd is outside the workspace', async () => {
+            const result = await requiresAcceptance(windowsExecuteBash, 'type -a,.env.', root)
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.warning, outOfWorkspaceWarningmessage)
+        })
+
         it('gives the out-of-workspace warning for a command that is not plain when the cwd is outside the workspace or not set', async () => {
             for (const cwd of [root, undefined]) {
                 const result = await requiresAcceptance(windowsExecuteBash, 'ls "-a"', cwd)
