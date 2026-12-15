@@ -1157,6 +1157,36 @@ describe('mutateConfigFile()', () => {
         )
     })
 
+    for (const [kind, text, detail] of [
+        ['an unquoted value', '{"mcpServers":{"a":{"env":{"API_KEY":sk-live-ABCDEF123456}}}}', ''],
+        ['a missing comma', '{\n  "mcpServers": {}\n  "env": "sk-live-ABCDEF123456"\n}', ': line 3, column 3'],
+    ]) {
+        it(`throws and logs an mcp.json with ${kind} as a SyntaxError that names the file, with no text from it`, async () => {
+            const requested = path.join('ws', '.amazonq', 'mcp.json')
+            const resolved = path.join('real', 'mcp.json')
+            checkMcpConfigWriteStub.resolves(resolved)
+            readFileStub.resolves(Buffer.from(text))
+            const error: sinon.SinonSpy = sinon.spy(fakeLogging, 'error')
+            const mutator = sinon.spy()
+            const mutateConfigFile = (mgr as any).mutateConfigFile.bind(mgr)
+
+            const thrown = await mutateConfigFile(requested, mutator).then(
+                () => undefined,
+                (e: unknown) => e
+            )
+
+            const message = `The MCP config ${JSON.stringify(resolved)} is not valid JSON${detail}`
+            expect(thrown).to.be.instanceOf(SyntaxError)
+            expect((thrown as Error).message).to.equal(message)
+            sinon.assert.notCalled(mutator)
+            sinon.assert.notCalled(writeFileStub)
+            sinon.assert.calledOnceWithExactly(
+                error,
+                `MCP: failed to update config at ${resolved} (requested as ${requested}): ${message}`
+            )
+        })
+    }
+
     it('logs a failed undo of an mcp.json entry with the file and the requested path', async () => {
         const requested = path.join('ws', '.amazonq', 'mcp.json')
         const resolved = path.join('real', 'mcp.json')

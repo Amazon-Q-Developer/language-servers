@@ -49,6 +49,7 @@ import {
     normalizePathFromUri,
     DEFAULT_TOOL_EXEC_TIMEOUT_MS,
     isUsableToolExecTimeout,
+    jsonParseErrorMessage,
     resolveMcpRequestTimeoutMs,
 } from './mcpUtils'
 import { AgenticChatError } from '../../errors'
@@ -3251,14 +3252,30 @@ export class McpManager {
                 target = checked
                 resolved.target = checked
                 let json: any = { mcpServers: {} }
+                let raw: string | undefined
                 try {
-                    const raw = await this.features.workspace.fs.readFile(checked)
-                    this.features.logging.info(`Updating MCP config file: ${configFileForLog(configPath, checked)}`)
-                    const existing = JSON.parse(raw.toString())
-                    json = { mcpServers: {}, ...existing }
+                    raw = (await this.features.workspace.fs.readFile(checked)).toString()
                 } catch (err: any) {
                     // ignore fire not exist error
                     if (err?.code !== 'ENOENT') throw err
+                }
+                if (raw !== undefined) {
+                    this.features.logging.info(`Updating MCP config file: ${configFileForLog(configPath, checked)}`)
+                    let existing: any
+                    try {
+                        existing = JSON.parse(raw)
+                    } catch (err) {
+                        // The parser's message can quote text of the file, so this error names only the file and
+                        // the position
+                        throw new SyntaxError(
+                            jsonParseErrorMessage(
+                                `The MCP config ${JSON.stringify(checked)} is not valid JSON`,
+                                err,
+                                raw
+                            )
+                        )
+                    }
+                    json = { mcpServers: {}, ...existing }
                 }
                 mutator(json)
 
