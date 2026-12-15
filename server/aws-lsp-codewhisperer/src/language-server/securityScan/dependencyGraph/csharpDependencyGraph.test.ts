@@ -3,7 +3,7 @@ import * as assert from 'assert'
 import * as path from 'path'
 import * as Sinon from 'sinon'
 import { StubbedInstance, stubInterface } from 'ts-sinon'
-import { CsharpDependencyGraph } from './csharpDependencyGraph'
+import { CsharpDependencyGraph, importRegex } from './csharpDependencyGraph'
 
 describe('Test CsharpDependencyGraph', () => {
     let csharpDependencyGraph: CsharpDependencyGraph
@@ -418,6 +418,16 @@ namespace Amazon.Toolkit.Demo {
         it('should treat the dot between names as a literal dot', () => {
             const content = ['using Foo Bar;', 'using Foo,Bar;', 'using Foo-Bar;', 'using Foo.Bar;'].join('\n')
             assert.deepStrictEqual(csharpDependencyGraph.readImports(content), ['Foo.Bar'])
+        })
+        it('should return every import whatever the lastIndex of the exported regex is', () => {
+            const content = ['using Foo.One;', 'using Foo.Two;', 'using Foo.Three;'].join('\n')
+            const lastIndex = importRegex.lastIndex
+            try {
+                importRegex.lastIndex = content.indexOf('using Foo.Two')
+                assert.deepStrictEqual(csharpDependencyGraph.readImports(content), ['Foo.One', 'Foo.Two', 'Foo.Three'])
+            } finally {
+                importRegex.lastIndex = lastIndex
+            }
         })
 
         // Each line takes well under a millisecond. The 500 ms limit fails a slowdown that still finishes; a match with

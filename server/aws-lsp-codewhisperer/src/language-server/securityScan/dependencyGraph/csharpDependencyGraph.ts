@@ -115,7 +115,8 @@ export class CsharpDependencyGraph extends DependencyGraph {
         const lineBreakRegex = new RegExp('\\r?\\n', 'g')
         this._totalLines += content.split(lineBreakRegex).length
         const imports: string[] = []
-        for (const matchedStr of content.matchAll(importRegex)) {
+        // A copy, so that the lastIndex of the exported regex does not change where matching starts
+        for (const matchedStr of content.matchAll(new RegExp(importRegex.source, importRegex.flags))) {
             imports.push(matchedStr[5])
         }
         return imports
