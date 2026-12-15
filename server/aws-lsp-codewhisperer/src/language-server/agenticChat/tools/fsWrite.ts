@@ -156,7 +156,6 @@ export class FsWrite {
                 existing => {
                     readDone = true
                     if (!readExisting) {
-                        restoredLines = []
                         return content
                     }
                     const restored = createLineRestorer(existing)(content)

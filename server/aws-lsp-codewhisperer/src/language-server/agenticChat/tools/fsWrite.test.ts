@@ -296,6 +296,7 @@ describe('FsWrite Tool', function () {
             ) {
                 const filePath = path.join(tempFolder.path, 'gone.txt')
                 let error: NodeJS.ErrnoException | undefined
+                let output: unknown
                 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
                 Object.defineProperty(process, 'platform', { value: 'win32' })
                 try {
@@ -306,24 +307,26 @@ describe('FsWrite Tool', function () {
                             fs: { ...features.workspace.fs, exists: sinon.stub().resolves(true), readFile, writeFile },
                         },
                     } as unknown as TestFeatures)
-                    await fsWrite.invoke(
+                    const result = await fsWrite.invoke(
                         { command: 'create', fileText: modelView, path: filePath },
                         { path: filePath, state: 'unverified' }
                     )
+                    output = result.output.content
                 } catch (e) {
                     error = e as NodeJS.ErrnoException
                 } finally {
                     Object.defineProperty(process, 'platform', platform)
                 }
-                return { error, writeFile, filePath }
+                return { error, writeFile, filePath, output }
             }
 
             it('creates the file as given when it is gone', async function () {
-                const { error, writeFile, filePath } = await createOnWin32(sinon.stub().rejects(enoent()))
+                const { error, writeFile, filePath, output } = await createOnWin32(sinon.stub().rejects(enoent()))
 
                 assert.strictEqual(error, undefined)
                 sinon.assert.calledOnceWithExactly(writeFile, filePath, modelView)
                 assert.strictEqual(await fs.readFile(filePath, 'utf-8'), modelView)
+                assert.strictEqual(output, 'File created successfully')
             })
 
             it('fails and writes nothing for an EACCES read error', async function () {
