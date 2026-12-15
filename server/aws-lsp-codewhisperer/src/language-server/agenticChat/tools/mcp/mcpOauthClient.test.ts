@@ -2133,7 +2133,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
         expect(fetchStub.called).to.be.false
     })
 
-    it('does not send the refresh token to a token endpoint on a private address', async () => {
+    it('does not send the refresh token to a token endpoint on a private address for a public MCP server', async () => {
         const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
         try {
             await (OAuthClient as any).refreshGrant(
@@ -2261,7 +2261,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
         })
     })
 
-    it('does not open the browser when the token endpoint is on a loopback address of a public MCP server', async () => {
+    it('does not open the browser when the token endpoint of a public MCP server is on a loopback address', async () => {
         const showDocument = sinon.stub().resolves({ success: true })
         OAuthClient.initialize(fakeWorkspace, fakeLogger as any, { window: { showDocument } } as any)
         const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')

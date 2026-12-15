@@ -50,7 +50,8 @@ interface Registration {
 
 /**
  * Where an address is, for the check of the URLs that an MCP server supplies during an OAuth sign-in (see
- * OAuthClient.assertAllowedTarget). 'blocked' covers addresses that no MCP server may send the client to.
+ * OAuthClient.assertAllowedTarget). 'blocked' covers addresses that an MCP server may not send the client to on a
+ * host other than its own.
  */
 type AddressScope = 'public' | 'private' | 'loopback' | 'blocked'
 
@@ -737,7 +738,8 @@ export class OAuthClient {
         if (!meta.registration_endpoint) {
             throw new Error('OAuth: AS does not support dynamic registration')
         }
-        // The registration endpoint is server-supplied via discovery; require a secure transport.
+        // The registration endpoint is server-supplied via discovery; require a secure transport and refuse a user
+        // name or password in it.
         this.assertSignInEndpoint(meta.registration_endpoint, 'registration endpoint')
 
         // Let the server decide token_endpoint_auth_method and scope
@@ -1255,7 +1257,8 @@ export class OAuthClient {
     /**
      * Sends a GET or HEAD discovery request for the MCP server at `rs`. Follows up to MAX_DISCOVERY_REDIRECTS
      * redirects itself, so that every URL passes assertAllowedTarget, a redirect does not switch from https to
-     * http, and a redirect to another host over http needs a loopback address, as assertSecureEndpoint requires.
+     * http, and a redirect over http to another host, or to another port of the same host, needs a loopback address,
+     * as assertSecureEndpoint requires.
      */
     private static async discoveryFetch(
         url: string,
