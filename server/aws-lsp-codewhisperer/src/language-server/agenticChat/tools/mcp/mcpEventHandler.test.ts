@@ -495,9 +495,7 @@ describe('McpEventHandler error handling', () => {
                     check,
                     sinon.match.any,
                     sinon.match.any,
-                    mcpUtils.getAgentConfigPathForMcpConfig(
-                        mcpUtils.getGlobalMcpConfigPath(features.workspace.fs.getUserHomeDir())
-                    )
+                    path.join('/fake/home', '.aws', 'amazonq', 'agents', 'default.json')
                 )
                 sinon.assert.notCalled(removeServer)
             })
@@ -783,12 +781,31 @@ describe('McpEventHandler error handling', () => {
                 }
             })
 
-            it('leaves the server under its old name after Cancel', async () => {
+            it('forgets the rename on Cancel, so a later Save of the server keeps its old name', async () => {
                 await eventHandler.onListMcpServers({})
 
+                // The new name no longer stands for the server
+                const renamedForm: any = await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'b' })
+                expect(renamedForm.header.status.title).to.equal('Server "b" not found')
+                const form: any = await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'a' })
+                const name = form.filterOptions.find((option: any) => option.id === 'name').value
+                await eventHandler.onMcpServerClick({
+                    id: 'save-mcp',
+                    optionsValues: {
+                        name,
+                        transport: 'stdio',
+                        command: 'npx',
+                        args: [],
+                        env_variables: [],
+                        timeout: '60',
+                        scope: 'global',
+                    },
+                } as any)
+
+                expect(name).to.equal('a')
                 expect([...mgr.getAllServerConfigs().keys()]).to.deep.equal(['a'])
                 expect(Object.keys((mgr as any).agentConfig.mcpServers)).to.deep.equal(['a'])
-                sinon.assert.notCalled(save)
+                expect(save.getCalls().map(call => call.args[2])).to.deep.equal(['a', 'a'])
             })
         })
 
@@ -876,11 +893,13 @@ describe('McpEventHandler error handling', () => {
                 expect(result.id).to.equal('edit-mcp')
                 expect(result.header.status.title).to.equal('MCP: server is busy')
                 sinon.assert.calledTwice(addServer)
-                expect((mgr as any).agentConfig.tools).to.have.members(tools)
-                expect((mgr as any).agentConfig.allowedTools).to.have.members(allowedTools)
+                // The entries go back at their positions
+                expect((mgr as any).agentConfig.tools).to.deep.equal(tools)
+                expect((mgr as any).agentConfig.allowedTools).to.deep.equal(allowedTools)
                 const saved = readAgentConfig()
-                expect(saved.tools).to.have.members(tools)
-                expect(saved.allowedTools).to.have.members(allowedTools)
+                // A save writes the server's entries after the entries of the other servers
+                expect(saved.tools).to.deep.equal(['@other', '@a/t1', '@a/t3'])
+                expect(saved.allowedTools).to.deep.equal(allowedTools)
                 expect(saved.mcpServers.a).to.include({ command: 'npx' })
                 expect(mgr.getAllServerConfigs().get('a')).to.include({ command: 'npx' })
             })
@@ -2168,7 +2187,7 @@ describe('McpEventHandler error handling', () => {
             sinon.assert.calledWith(features.workspace.fs.readFile, agentPath)
         })
 
-        it('does not install the server when its approval cannot be recorded', async () => {
+        it('does not install the server when recording its approval fails', async () => {
             recordApproval.rejects(new Error('store write failed'))
             await preview('docs-server 1.2.3')
 
@@ -2303,7 +2322,7 @@ describe('McpEventHandler error handling', () => {
         for (const [leave, action] of leaveActions) {
             it(`does not install a server after the user leaves its preview with ${leave}`, async () => {
                 await preview('docs-server 1.2.3')
-                await action().catch(() => undefined)
+                await action()
                 const view = await confirm('docs-server')
 
                 sinon.assert.notCalled(addRegistryServer)

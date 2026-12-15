@@ -600,6 +600,14 @@ describe('addServer() tool entries in the agent config', () => {
     for (const legacy of [false, true]) {
         const configPath = () => (legacy ? mcpJsonPath : agentPath)
         const source = legacy ? 'an mcp.json' : 'an agent config'
+        // The server's own entry is in its mcp.json for a legacy server, and in the agent config otherwise
+        const expectServerEntryOnDisk = () => {
+            const mcpServers = JSON.parse(fs.readFileSync(configPath(), 'utf8')).mcpServers
+            expect(mcpServers.y).to.include({ command: 'uvx' })
+            if (legacy) {
+                expect(readAgentConfig().mcpServers?.y).to.be.undefined
+            }
+        }
 
         it(`adds the whole-server tools entry for a server from ${source} with no tools entry`, async () => {
             const mgr = await startManager(['@other'], [])
@@ -621,6 +629,7 @@ describe('addServer() tool entries in the agent config', () => {
             expect(readAgentConfig().tools).to.deep.equal(['@other'])
             expect(readAgentConfig().allowedTools).to.deep.equal([])
             expect(mgr.getAllServerConfigs().get('y')).to.include({ command: 'uvx' })
+            expectServerEntryOnDisk()
         })
 
         it(`with keepToolEntries, saves the tool entries of a server from ${source} as they are`, async () => {
@@ -632,6 +641,7 @@ describe('addServer() tool entries in the agent config', () => {
             expect(mgr.agentConfig.allowedTools).to.deep.equal(['@y/t1'])
             expect(readAgentConfig().tools).to.deep.equal(['@other', '@y/t1', '@y/t3'])
             expect(readAgentConfig().allowedTools).to.deep.equal(['@y/t1'])
+            expectServerEntryOnDisk()
         })
     }
 })
@@ -1460,6 +1470,11 @@ describe('server changes with a config write that is refused or fails', () => {
 
             await mgr.removeServerFromConfigFile('srv')
 
+            // The write check of the server's file refused
+            sinon.assert.calledOnceWithExactly(checkAgentConfigWriteStub, sinon.match.any, sinon.match.any, 'x.json')
+            expect(await checkAgentConfigWriteStub.firstCall.returnValue.catch((e: Error) => e)).to.be.instanceOf(
+                mcpUtils.ConfigWriteRefusedError
+            )
             expect((mgr as any).agentConfig).to.deep.equal(agentConfigBefore)
             expect(mgr.getAllServerConfigs().get('srv')).to.equal(cfg)
             expect(mgr.getServerState('srv')?.status).to.equal(McpServerStatus.ENABLED)
@@ -5405,10 +5420,13 @@ describe('consent gate for MCP registry servers', () => {
                 return best
             }
 
-            const ratio = (await timeFor(400000)) / (await timeFor(200000))
+            // A warm-up run first, so that no timed run is the first run of the code, then the smaller input
+            await timeFor(1000)
+            const smaller = await timeFor(200000)
+            const ratio = (await timeFor(400000)) / smaller
 
             expect(ratio).to.be.lessThan(3)
-            expect(showMessageStub.callCount).to.equal(6)
+            expect(showMessageStub.callCount).to.equal(9)
         })
     }
 
@@ -8280,6 +8298,8 @@ describe('changes of a server from an mcp.json whose agent config is invalid or 
             expect(error?.message).to.equal('disk full')
             expect(JSON.parse(fs.readFileSync(mcpJsonPath, 'utf8'))).to.deep.equal(JSON.parse(mcpJsonBefore))
             expect(mgr.getAllServerConfigs().has('y')).to.be.false
+            expect(mgr.agentConfig.tools).to.deep.equal(['@x', '@other'])
+            expect(mgr.agentConfig.mcpServers).to.not.have.property('y')
         })
 
         it("restores only the failed server's entries and keeps a change of another server made meanwhile", async () => {
@@ -8290,8 +8310,9 @@ describe('changes of a server from an mcp.json whose agent config is invalid or 
                 throw new Error('disk full')
             })
 
-            await rejectionOf(mgr.addServer('y', { command: 'uvx', args: [] }, agentPath))
+            const error = await rejectionOf(mgr.addServer('y', { command: 'uvx', args: [] }, agentPath))
 
+            expect(error?.message).to.equal('disk full')
             expect(mgr.agentConfig.allowedTools).to.deep.equal(['@x/tool', '@other/tool'])
             expect(mgr.agentConfig.tools).to.deep.equal(['@x', '@other'])
             expect(mgr.agentConfig.mcpServers).to.not.have.property('y')
