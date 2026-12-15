@@ -1052,7 +1052,8 @@ export class OAuthClient {
      * host refuses only blocked addresses, and for a localhost name also addresses that are not loopback
      * (connectLookup). Over HTTP, a URL on that host with another port must pass assertSecureEndpoint (HTTPS or a
      * loopback address), so a same-host redirect over HTTP keeps the port. Over HTTPS, any port of that host is
-     * allowed, under the certificate check.
+     * allowed, under Node's default certificate check, which NODE_TLS_REJECT_UNAUTHORIZED=0 turns off for these
+     * requests.
      */
     private static async assertAllowedTarget(target: URL, rs: URL, label: string): Promise<void> {
         if (target.hostname === rs.hostname) {
@@ -1298,8 +1299,8 @@ export class OAuthClient {
     /**
      * Sends one HTTP or HTTPS request for the MCP server at `rs`, on a new connection, and never follows a redirect.
      * The connection resolves a host name through connectLookup; an IP address is used as it is. TLS checks the
-     * certificate against the host name of the URL. Like the global fetch, it refuses a URL with a user name or
-     * password before it connects.
+     * certificate against the host name of the URL, with Node's default check, which NODE_TLS_REJECT_UNAUTHORIZED=0
+     * turns off. Like the global fetch, it refuses a URL with a user name or password before it connects.
      */
     private static fetchCompat(url: string, init: HttpRequest, rs: URL, label: string): Promise<HttpResponse> {
         const target = new URL(url)
