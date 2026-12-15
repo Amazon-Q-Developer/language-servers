@@ -179,15 +179,15 @@ export class MemoryBankController {
             const normalizedWorkspacePath = normalizePathFromUri(workspaceFolderUri, this.features.logging)
             const memoryBankPath = `${normalizedWorkspacePath}/${MEMORY_BANK_DIRECTORY}`
 
-            // Remove and create files only where the memory bank folder really is, at the path that was checked.
-            // If a symbolic link takes it out of the workspace folder, or the path cannot be resolved (for example
-            // links that point at each other), leave it alone; the agent's later file writes go through the file
-            // tools' own checks.
+            // Remove the files and create the folder only where the memory bank folder really is, at the path that
+            // was checked. If it does not resolve to a path strictly inside the workspace folder (for example through
+            // a symbolic link), or the path cannot be resolved (for example links that point at each other), leave
+            // it alone; the agent's later file writes go through the file tools' own checks.
             const memoryBank = await resolveStrictlyInsideFolders([normalizedWorkspacePath], memoryBankPath)
             if (memoryBank.kind !== 'inside') {
                 const reason =
                     memoryBank.kind === 'outside'
-                        ? 'it resolves to a location outside that folder'
+                        ? 'it does not resolve to a location strictly inside that folder'
                         : `its location could not be resolved${memoryBank.errorCode ? ` (${memoryBank.errorCode})` : ''}`
                 this.features.logging.warn(
                     `Memory Bank: did not clean ${MEMORY_BANK_DIRECTORY} in the workspace folder ${JSON.stringify(normalizedWorkspacePath)} because ${reason}`

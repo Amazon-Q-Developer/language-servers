@@ -511,7 +511,7 @@ describe('MemoryBankController', () => {
                 // The warning names the workspace folder, which a workspace with several folders needs
                 sinon.assert.calledOnceWithExactly(
                     mockLogging.warn,
-                    `Memory Bank: did not clean .amazonq/rules/memory-bank in the workspace folder ${JSON.stringify(workspacePath)} because it resolves to a location outside that folder`
+                    `Memory Bank: did not clean .amazonq/rules/memory-bank in the workspace folder ${JSON.stringify(workspacePath)} because it does not resolve to a location strictly inside that folder`
                 )
             })
         }
