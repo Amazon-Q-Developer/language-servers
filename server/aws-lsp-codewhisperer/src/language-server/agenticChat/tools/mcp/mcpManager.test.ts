@@ -6230,8 +6230,10 @@ describe('consent gate for MCP registry servers', () => {
         const mgr = await buildMgr()
         const cfg = localCfg()
 
+        const { URI } = require('vscode-uri')
+
         // The server starts under its sanitized name, from the config file path that the file URI names
-        await mgr.recordRegistryServerApproval('docs.server', cfg, pathToFileURL(globalAgent).href)
+        await mgr.recordRegistryServerApproval('docs.server', cfg, URI.file(globalAgent).toString())
 
         sinon.assert.calledOnce(recordApprovalStub)
         sinon.assert.calledWith(recordApprovalStub, sinon.match.any, sinon.match.any, 'docsserver', cfg, globalAgent)
