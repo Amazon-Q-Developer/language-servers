@@ -825,7 +825,7 @@ describe('checkMcpConfigWrite', () => {
             fs.symlinkSync(path.join(wsDir, 'loop'), path.join(wsDir, '.amazonq'), 'dir')
             fs.symlinkSync(path.join(wsDir, '.amazonq'), path.join(wsDir, 'loop'), 'dir')
         } catch (e) {
-            // A directory link on Windows needs a privilege that the test may not have
+            // A directory link on Windows can need a privilege that the test may not have
             if (process.platform === 'win32') {
                 this.skip()
             }
@@ -1820,7 +1820,7 @@ describe('migrateToAgentConfig', () => {
                 )
             })
 
-            it('names the file that the CLI format update failed to read, and the requested path', async () => {
+            it('names the file that the CLI format update read but could not parse, and the requested path', async () => {
                 fs.writeFileSync(realAgentPath, '{ not json')
 
                 await migrateAgentConfigToCLIFormat(workspace, logger, agentPath, {
@@ -1899,7 +1899,7 @@ describe('migrateToAgentConfig', () => {
             try {
                 fs.symlinkSync(target, path.join(wsDir, '.amazonq', 'agents', 'default.json'), 'file')
             } catch (e) {
-                // A file link on Windows needs a privilege that the test may not have
+                // A file link on Windows can need a privilege that the test may not have
                 if (process.platform === 'win32') {
                     this.skip()
                 }
@@ -1921,7 +1921,7 @@ describe('migrateToAgentConfig', () => {
                 fs.symlinkSync(path.join(agentsDir, 'loop.json'), path.join(agentsDir, 'default.json'), 'file')
                 fs.symlinkSync(path.join(agentsDir, 'default.json'), path.join(agentsDir, 'loop.json'), 'file')
             } catch (e) {
-                // A file link on Windows needs a privilege that the test may not have
+                // A file link on Windows can need a privilege that the test may not have
                 if (process.platform === 'win32') {
                     this.skip()
                 }
@@ -2091,7 +2091,7 @@ describe('migrateToAgentConfig', () => {
             try {
                 fs.symlinkSync(target, path.join(wsDir, '.amazonq', 'agents', 'default.json'), 'file')
             } catch (e) {
-                // A file link on Windows needs a privilege that the test may not have
+                // A file link on Windows can need a privilege that the test may not have
                 if (process.platform === 'win32') {
                     this.skip()
                 }
@@ -3101,7 +3101,7 @@ describe('saveServerSpecificAgentConfig', () => {
         try {
             fs.symlinkSync(path.join(folderA, '.vscode', 'settings.json'), configPath, 'file')
         } catch (e) {
-            // A file link on Windows needs a privilege that the test may not have
+            // A file link on Windows can need a privilege that the test may not have
             if (process.platform === 'win32') {
                 this.skip()
             }

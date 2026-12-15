@@ -71,7 +71,7 @@ function stubAgentConfig(): sinon.SinonStub {
     })
 }
 
-/** A stub of a config write check that allows the write at the path it is given, as the check does for a path with no links */
+/** A stub of a config write check that allows the write and returns the path that it is given */
 async function returnCheckedPath(_workspace: unknown, _logging: unknown, configPath: string): Promise<string> {
     return configPath
 }
@@ -526,7 +526,7 @@ describe('addServer() of a legacy server', () => {
             try {
                 fs.symlinkSync(target, mcpPath, 'file')
             } catch (e) {
-                // A file link on Windows needs a privilege that the test may not have
+                // A file link on Windows can need a privilege that the test may not have
                 if (process.platform === 'win32') {
                     this.skip()
                 }
@@ -883,7 +883,7 @@ describe('removeServer()', () => {
             try {
                 fs.symlinkSync(target, path.join(workspaceDir, '.amazonq', 'mcp.json'), 'file')
             } catch (e) {
-                // A file link on Windows needs a privilege that the test may not have
+                // A file link on Windows can need a privilege that the test may not have
                 if (process.platform === 'win32') {
                     this.skip()
                 }
@@ -1172,7 +1172,7 @@ describe('mutateConfigFile()', () => {
         ['an unquoted value', '{"mcpServers":{"a":{"env":{"API_KEY":sk-live-ABCDEF123456}}}}', ''],
         ['a missing comma', '{\n  "mcpServers": {}\n  "env": "sk-live-ABCDEF123456"\n}', ': line 3, column 3'],
     ]) {
-        it(`throws and logs an mcp.json with ${kind} as a SyntaxError that names the file, with no text from it`, async () => {
+        it(`throws and logs a SyntaxError for an mcp.json with ${kind}, which names the file and holds no text from it`, async () => {
             const requested = path.join('ws', '.amazonq', 'mcp.json')
             const resolved = path.join('real', 'mcp.json')
             checkMcpConfigWriteStub.resolves(resolved)
@@ -4982,7 +4982,7 @@ describe('consent gate for MCP registry servers', () => {
         expect(request.message).to.include('Environment variables: DOCS_REGION\n')
         expect(request.message).to.include('Running this server executes the above command')
         expect(request.message).to.not.include('hidden-env-value')
-        // The command of a registry server comes from the registry, not from its agent config file
+        // A prompt that is not workspace-scoped has no View full configuration action
         expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Allow for this server', 'Deny'])
         sinon.assert.calledWith(hasApprovalStub, sinon.match.any, sinon.match.any, 'docs-server', cfg, globalAgent)
         expect(setStateSpy.calledWith('docs-server', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
@@ -5053,7 +5053,7 @@ describe('consent gate for MCP registry servers', () => {
         })
     }
 
-    it('shows a package index set through a variable other than the npm and PyPI ones', async () => {
+    it("shows a package index set through a variable other than the registry's package index constants", async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
         const cfg: MCPServerConfig = {
@@ -5562,7 +5562,7 @@ describe('consent gate for MCP registry servers', () => {
         )
     })
 
-    it('shows the full command and environment of a registry server from a workspace agent config', async () => {
+    it('shows the full command and environment variable names of a registry server from a workspace agent config', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
         const longArg = 'x'.repeat(300)
