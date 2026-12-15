@@ -214,7 +214,9 @@ describe('OAuthClient token requests', function () {
             for (const status of [301, 302, 303, 307, 308]) {
                 it(`rejects HTTP ${status} during ${grant} with ${authMethod}`, async () => {
                     responseStatus = status
-                    await assert.rejects(exchange(grant, authMethod))
+                    await assert.rejects(exchange(grant, authMethod), {
+                        message: 'OAuth: the token endpoint answered with a redirect, which is not followed',
+                    })
                     assert.equal(requests.length, 1)
                     assert.equal(requests[0].method, 'POST')
                     assert.equal(destinationRequests, 0)
@@ -587,7 +589,7 @@ describe('OAuthClient request connections', function () {
         })
     }
 
-    it('checks the TLS certificate against the host name of the URL', async () => {
+    it('leaves the TLS server name and certificate check of the URL host to Node defaults', async () => {
         let captured: { url: URL; options: https.RequestOptions } | undefined
         sinon.stub(https, 'request').callsFake(((url: URL, options: https.RequestOptions) => {
             captured = { url, options }
@@ -606,13 +608,19 @@ describe('OAuthClient request connections', function () {
             /not sent/
         )
         assert.equal(captured?.url.hostname, 'auth.example.com')
-        // Without servername or host options, TLS uses the host name of the URL; only the lookup is replaced
-        assert.equal(captured?.options.servername, undefined)
-        assert.equal(captured?.options.host, undefined)
+        // The request sets only these options, so TLS uses the host name of the URL and Node's default checks
+        assert.deepEqual(Object.keys(captured?.options ?? {}).sort(), [
+            'agent',
+            'headers',
+            'lookup',
+            'method',
+            'timeout',
+        ])
         assert.equal(typeof captured?.options.lookup, 'function')
         assert.equal(captured?.options.agent, false)
-        // Not set, so the request keeps Node's default certificate check
-        assert.equal(captured?.options.rejectUnauthorized, undefined)
+        for (const name of ['servername', 'host', 'checkServerIdentity', 'ca', 'rejectUnauthorized'] as const) {
+            assert.equal(captured?.options[name], undefined, name)
+        }
     })
 
     describe('connectLookup()', () => {
