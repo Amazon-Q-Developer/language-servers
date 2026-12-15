@@ -5627,13 +5627,13 @@ describe('consent gate for MCP registry servers', () => {
     })
 
     describe('the user name and password of a second URL in a package index', () => {
-        const promptFor = async (value: string) => {
+        const promptFor = async (value: string, name: string = 'PIP_INDEX_URL') => {
             const mgr = await buildMgr()
             showMessageStub.resolves({ title: 'Deny' })
             const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(level =>
                 sinon.spy(fakeLogging, level)
             )
-            await (mgr as any).initOneServerInternal('docs-server', { ...localCfg(), env: { PIP_INDEX_URL: value } })
+            await (mgr as any).initOneServerInternal('docs-server', { ...localCfg(), env: { [name]: value } })
             const request = showMessageStub.firstCall.args[0]
             const message = request.message as string
             return {
@@ -5681,6 +5681,45 @@ describe('consent gate for MCP registry servers', () => {
                 expect(result.titles).to.deep.equal(titles)
             })
         }
+
+        // The first URL has nothing after its host. In one part, the shown text then holds the second URL's scheme in
+        // the first URL's authority, and the second URL's user name and password after a '//' with no scheme before it
+        const allow = ['Allow for this server', 'Deny']
+        for (const [name, separator, shown, titles] of [
+            ['PIP_INDEX_URL', '\t', 'https://***//***@b.example/simple', ['Deny']],
+            ['PIP_INDEX_URL', '\n', 'https://***//***@b.example/simple', ['Deny']],
+            ['PIP_INDEX_URL', ',', 'https://a.example,https//***@b.example/simple', allow],
+            ['PIP_INDEX_URL', ';', 'https://a.example;https//***@b.example/simple', allow],
+            ['PIP_EXTRA_INDEX_URL', '\t', 'https://a.example/ https://***@b.example/simple', allow],
+            ['PIP_EXTRA_INDEX_URL', '\n', 'https://a.example/ https://***@b.example/simple', allow],
+            ['PIP_EXTRA_INDEX_URL', ',', 'https://a.example,https//***@b.example/simple', allow],
+            ['PIP_EXTRA_INDEX_URL', ';', 'https://a.example;https//***@b.example/simple', allow],
+            ['UV_EXTRA_INDEX_URL', '\t', 'https://***//***@b.example/simple', ['Deny']],
+            ['UV_EXTRA_INDEX_URL', '\n', 'https://***//***@b.example/simple', ['Deny']],
+            ['UV_EXTRA_INDEX_URL', ',', 'https://a.example,https//***@b.example/simple', allow],
+            ['UV_EXTRA_INDEX_URL', ';', 'https://a.example;https//***@b.example/simple', allow],
+        ] as const) {
+            const offers = titles.length > 1 ? 'still offers' : 'offers no'
+            it(`hides the user name and password of a URL that follows a URL with no path and ${JSON.stringify(separator)} in ${name}, and ${offers} Allow`, async () => {
+                const result = await promptFor(`https://a.example${separator}https://u:tok@b.example/simple`, name)
+
+                expect(result.indexLine).to.equal(`Package index: ${shown}`)
+                expect(result.indexLine).to.not.include('tok')
+                expect(result.indexLine).to.not.include('u:')
+                expect(result.message).to.not.include('u:tok')
+                expect(result.logged).to.not.include('u:tok')
+                expect(result.titles).to.deep.equal(titles)
+            })
+        }
+
+        it('offers no way to allow a URL after a URL with no path and "," whose hidden text "$(id)" is not a plain credential', async () => {
+            const result = await promptFor('https://a.example,https://$(id)@b.example/simple', 'PIP_EXTRA_INDEX_URL')
+
+            expect(result.indexLine).to.equal('Package index: https://a.example,https//***@b.example/simple')
+            expect(result.titles).to.deep.equal(['Deny'])
+            expect(result.message).to.include('A URL above holds text in place of its user name and password')
+            expect(result.message).to.not.include('$(id)')
+        })
 
         for (const credentials of ['$(id)', 'u\\tok']) {
             it(`offers no way to allow a second URL whose hidden text ${JSON.stringify(credentials)} is not a plain credential`, async () => {
