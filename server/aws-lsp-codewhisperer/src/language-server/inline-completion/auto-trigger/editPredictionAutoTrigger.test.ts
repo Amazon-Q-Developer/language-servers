@@ -843,4 +843,74 @@ LIMIT 10;`
             assert.strictEqual(actual, '0.4031')
         })
     })
+
+    describe('logging of the features', function () {
+        it('logs lengths in place of the text of the current line and of the recent edits', function () {
+            const marker = 'LOGGED_TEXT_MARKER'
+            const currentLine = `    String line = "${marker}-line"`
+            const document = TextDocument.create(
+                'file:///test.java',
+                'java',
+                1,
+                `class A {\n    String key = "${marker}-left";\n${currentLine} + x;\n    String other = "${marker}-right";\n}`
+            )
+            const fileContext = new ClientFileContextClss({
+                textDocument: document,
+                position: Position.create(2, currentLine.length),
+                inferredLanguageId: 'java',
+                workspaceFolder: undefined,
+            })
+            const newestEdit = `--- file:///test.java\n+++ file:///test.java\n@@ -2 +2 @@\n-    String key;\n+    String key = "${marker}-newest-edit";`
+            const oldestEdit = `--- file:///test.java\n+++ file:///test.java\n@@ -3 +3 @@\n-    String line;\n+    String line = "${marker}-oldest-edit";`
+            const logging = {
+                error: sinon.stub(),
+                warn: sinon.stub(),
+                info: sinon.stub(),
+                log: sinon.stub(),
+                debug: sinon.stub(),
+            }
+
+            new EditClassifier(
+                {
+                    fileContext,
+                    triggerChar: '"',
+                    recentEdits: {
+                        isUtg: false,
+                        isProcessTimeout: false,
+                        supplementalContextItems: [
+                            { filePath: 'file:///test.java', content: newestEdit },
+                            { filePath: 'file:///test.java', content: oldestEdit },
+                        ],
+                        contentsLength: 0,
+                        latency: 0,
+                        strategy: 'recentEdits',
+                    },
+                    recentDecisions: ['Accept', 'Reject'],
+                },
+                logging
+            )
+
+            assert.strictEqual(fileContext.leftContextAtCurLine, currentLine)
+            const loggedLines = Object.values(logging).flatMap(stub =>
+                stub.getCalls().map(call => call.args.map(String).join(' '))
+            )
+            assert.strictEqual(loggedLines.length, 1)
+            for (const line of loggedLines) {
+                assert.ok(!line.includes(marker), `A log line holds file text: ${line}`)
+            }
+            const [featuresLine] = loggedLines
+            const editNumbers = EditClassifier.processEditHistory(oldestEdit)
+            for (const expected of [
+                `lastLineFileContextLength: ${currentLine.length}\n`,
+                `\n${JSON.stringify(['Accept', 'Reject'])}\n`,
+                `recent edits: 2\n`,
+                `@@raw oldest edit length@@\n${oldestEdit.length}\n`,
+                `@@raw numbers@@\n${JSON.stringify(editNumbers, undefined, 2)}\n`,
+                `@@normalized numbers@@\n${JSON.stringify(EditClassifier.normalizedRecentEdit(editNumbers), undefined, 2)}\n`,
+                `@@edit lengths@@\n${newestEdit.length},${oldestEdit.length}`,
+            ]) {
+                assert.ok(featuresLine.includes(expected), `The log line does not hold ${JSON.stringify(expected)}`)
+            }
+        })
+    })
 })

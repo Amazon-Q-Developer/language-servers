@@ -343,19 +343,19 @@ ${JSON.stringify(
         const editHistory = oldest ? EditClassifier.processEditHistory(oldest.content) : undefined
         const normalizedEditHistory = editHistory ? EditClassifier.normalizedRecentEdit(editHistory) : undefined
 
-        this.logging.log(`lastLineFileContext: 
-${params.fileContext.leftContextAtCurLine}
+        // The current line and the edits hold text of the user's file, so only their lengths are logged
+        this.logging.log(`lastLineFileContextLength: ${params.fileContext.leftContextAtCurLine.length}
 recent decisions: 
 ${JSON.stringify(params.recentDecisions)}
-recent edits:
-@@raw oldest edit@@
-${oldest.content}
+recent edits: ${params.recentEdits.supplementalContextItems.length}
+@@raw oldest edit length@@
+${oldest.content.length}
 @@raw numbers@@
 ${JSON.stringify(editHistory, undefined, 2)}
 @@normalized numbers@@
 ${JSON.stringify(normalizedEditHistory, undefined, 2)}
-@@edits array@@
-${params.recentEdits.supplementalContextItems.map(it => it.content)}`)
+@@edit lengths@@
+${params.recentEdits.supplementalContextItems.map(it => it.content.length)}`)
 
         // 6. Language
         const lang = params.fileContext.programmingLanguage
