@@ -90,7 +90,7 @@ describe('errors', () => {
             assert.ok(hidden instanceof FileDiffersOnlyByHiddenCharactersError)
             assert.strictEqual(
                 hidden.message,
-                'The file differs from fileText only by characters that are not shown, so fsWrite made no change. fsWrite puts them back only on a line of fileText that is not blank and that equals the shown form of exactly one distinct line of the file. To remove them, use fsReplace with an oldStr that includes them, or a shell command.'
+                'The file differs from fileText only by characters that are not shown, so fsWrite made no change. fsWrite puts them back only on a line of fileText that is not blank and that equals the shown form of exactly one distinct line of the file. You cannot see these characters. To remove them, use a shell command, or fsReplace with an oldStr that includes them.'
             )
             assert.strictEqual(
                 hidden.customerMessage,
