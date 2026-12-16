@@ -38,6 +38,53 @@ describe('isAllowedSchemaUrl', function () {
         })
     }
 
+    // Shared host: the default schema is under one owner's path, like raw.githubusercontent.com/<owner>/<repo>/.
+    const SHARED_DEFAULT = 'https://raw.githubusercontent.com/aws/serverless-application-model/main/schema.json'
+    for (const [url, expected] of [
+        ['https://raw.githubusercontent.com/aws/serverless-application-model/main/other.json', true],
+        ['https://raw.githubusercontent.com/attacker/repo/main/s.json', false],
+        ['https://raw.githubusercontent.com/aws/serverless-application-model/main/%2e%2e/%2e%2e/x.json', false],
+        ['https://raw.githubusercontent.com@evil.example.net/aws/serverless-application-model/main/s.json', false],
+        ['https://user:pw@raw.githubusercontent.com/aws/serverless-application-model/main/s.json', false],
+    ] as const) {
+        it(`on a shared host ${expected ? 'allows' : 'refuses'} ${url}`, function () {
+            assert.strictEqual(isAllowedSchemaUrl(url, SHARED_DEFAULT), expected)
+        })
+    }
+
+    describe('allowedSchemaHosts', function () {
+        const hosts = ['json.example.org', 'Schemas.Example.com']
+        for (const [url, expected] of [
+            ['https://json.example.org/draft-07/schema', true],
+            ['https://schemas.example.com/anything/x.json', true],
+            ['https://json.example.org:443/x.json', true],
+            ['https://json.example.org:8443/x.json', false],
+            ['http://json.example.org/x.json', false],
+            ['https://sub.json.example.org/x.json', false],
+            ['https://example.org/x.json', false],
+            ['https://json.example.org.evil.net/x.json', false],
+            ['https://json.example.org@evil.net/x.json', false],
+            ['https://user@json.example.org/x.json', false],
+            ['file:///json.example.org/x.json', false],
+        ] as const) {
+            it(`with default '' ${expected ? 'allows' : 'refuses'} ${url}`, function () {
+                assert.strictEqual(isAllowedSchemaUrl(url, '', hosts), expected)
+            })
+        }
+
+        it('ignores empty entries and wildcards', function () {
+            assert.strictEqual(
+                isAllowedSchemaUrl('https://a.example.org/x.json', '', ['', '*', '*.example.org']),
+                false
+            )
+        })
+
+        it('keeps the default schema folder rule next to the hosts', function () {
+            assert.strictEqual(isAllowedSchemaUrl(DEFAULT_SCHEMA_URI, DEFAULT_SCHEMA_URI, hosts), true)
+            assert.strictEqual(isAllowedSchemaUrl('https://other.example.net/x.json', DEFAULT_SCHEMA_URI, hosts), false)
+        })
+    })
+
     for (const defaultSchemaUri of [undefined, '', 'ecs-schema', 'http://schemas.example.com/schema.json']) {
         it(`refuses every URL when the default schema is ${JSON.stringify(defaultSchemaUri)}`, function () {
             assert.strictEqual(isAllowedSchemaUrl('https://schemas.example.com/schema.json', defaultSchemaUri), false)
@@ -48,9 +95,11 @@ describe('isAllowedSchemaUrl', function () {
 describe('fetchAllowedSchema', function () {
     const realFetch = globalThis.fetch
     let fetchStub: sinon.SinonStub
+    let warnStub: sinon.SinonStub
 
     beforeEach(function () {
         fetchStub = sinon.stub(globalThis, 'fetch')
+        warnStub = sinon.stub(console, 'warn')
     })
 
     afterEach(function () {
@@ -93,6 +142,44 @@ describe('fetchAllowedSchema', function () {
             SchemaUrlNotAllowedError
         )
         assert.strictEqual(fetchStub.callCount, 0)
+    })
+
+    it('tells the developer once per default schema how to load other schemas', async function () {
+        // The warning is logged once per default schema for the whole process, so use one no other test uses.
+        const defaultSchemaUri = 'https://schemas.example.com/warn-once/schema.json'
+
+        await assert.rejects(fetchAllowedSchema('https://other.example.net/a.json\nforged', defaultSchemaUri))
+        await assert.rejects(fetchAllowedSchema('https://other.example.net/b.json', defaultSchemaUri))
+        await fetchAllowedSchema(defaultSchemaUri, defaultSchemaUri).catch(() => {})
+
+        assert.strictEqual(warnStub.callCount, 1)
+        const message: string = warnStub.firstCall.args[0]
+        assert.ok(message.includes('"https://other.example.net/a.json\\nforged"'), message)
+        assert.ok(!message.includes('\n'), message)
+        assert.ok(message.includes(`default schema (${defaultSchemaUri})`), message)
+        assert.ok(message.includes('Pass a uriResolver'), message)
+    })
+
+    it('tells the developer when the default schema is not an https URL', async function () {
+        await assert.rejects(fetchAllowedSchema('https://other.example.net/a.json', undefined))
+        await assert.rejects(fetchAllowedSchema('https://other.example.net/a.json', 'ecs-schema'))
+
+        assert.strictEqual(warnStub.callCount, 2)
+        assert.ok(String(warnStub.firstCall.args[0]).includes('loads nothing, because the default schema (not set)'))
+        assert.ok(
+            String(warnStub.secondCall.args[0]).includes('loads nothing, because the default schema (ecs-schema)')
+        )
+    })
+
+    it('loads from an allowed host when the default schema is empty, and refuses other hosts', async function () {
+        fetchStub.resolves(new Response('{}'))
+
+        await fetchAllowedSchema('https://json.example.org/s.json', '', ['json.example.org'])
+        await assert.rejects(
+            fetchAllowedSchema('https://other.example.net/s.json', '', ['json.example.org']),
+            SchemaUrlNotAllowedError
+        )
+        assert.strictEqual(fetchStub.callCount, 1)
     })
 
     it('rejects a schema larger than 64 MiB', async function () {

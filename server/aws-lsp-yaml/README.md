@@ -15,3 +15,15 @@ The script applies 2 patches:
 The patch file is applied during the installation process using the `postinstall` script in the `package.json` file. This script runs the `patchYamlPackage.js` script, which searches path to the `yaml-language-server` package and applies the patches once.
 
 ### Note: This is a temporary solution, and we plan to remove the custom patching once the yaml-language-server package is updated. The features from PRs above should be merged to yaml-language-server package. After features are merged we need to update the version and enable skipSchemaValidation setting.
+
+## Loading schemas
+
+Without a `uriResolver`, the built-in loader fetches only https URLs. It allows the default schema and files in the
+default schema's folder. A `$schema` or `$ref` in a document that points anywhere else is refused (a warning is logged
+once) and redirects are not followed.
+
+- `defaultSchemaUri` that is `''` or not https: nothing is loaded. This is the secure default.
+- `allowedSchemaHosts` (optional last argument, or a props field): https host names, exact match, no wildcards, default
+  port only. Every https URL on those hosts may be loaded. Use it to keep remote `$schema` working with `''` and no
+  resolver. Do not list a shared host such as `raw.githubusercontent.com`.
+- `uriResolver`: you load every URL yourself; `allowedSchemaHosts` is ignored.

@@ -13,6 +13,12 @@ import { YamlFormattingOptions } from './formattingOptions'
 export type YamlLanguageServiceProps = {
     displayName: string
     defaultSchemaUri: string
+    /**
+     * https host names (exact match, no wildcards) whose files the built-in loader may fetch, in addition to the
+     * default schema and its folder. Ignored when `uriResolver` is set. With `defaultSchemaUri` '' and no hosts,
+     * every `$schema` URL is refused.
+     */
+    allowedSchemaHosts?: string[]
     uriResolver?: UriResolver
 }
 
@@ -106,7 +112,11 @@ export class YamlLanguageService implements AwsLanguageService {
     }
 
     private async fetchSchema(url: string): Promise<string> {
-        const { ok, content } = await fetchAllowedSchema(url, this.props.defaultSchemaUri)
+        const { ok, content } = await fetchAllowedSchema(
+            url,
+            this.props.defaultSchemaUri,
+            this.props.allowedSchemaHosts
+        )
         if (!ok) {
             this.schemaLoadFailed = true
         }

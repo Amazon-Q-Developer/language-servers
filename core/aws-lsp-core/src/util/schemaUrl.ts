@@ -3,6 +3,13 @@
  * restriction on their own resolver. A schema URL is loaded only if it is the default schema itself or an https
  * file under the default schema's folder, so a `$schema` or `$ref` written in an edited document cannot make
  * requests to other hosts or to other files on a shared host.
+ *
+ * Only https is ever loaded. A default schema that is not https (http:, file:, a name, or '') allows nothing.
+ * That is deliberate and is not widened: a host that needs it passes a `uriResolver`.
+ * A host can also pass `allowedSchemaHosts` (https host names, exact match, no wildcards, default port only) to
+ * allow every https URL on those hosts. This is the way to keep remote `$schema` working when the default schema
+ * is '' (nothing is loaded without it). Name only hosts that serve schemas of one owner: a shared host such as
+ * raw.githubusercontent.com lets anyone publish a schema.
  */
 
 const MAX_SCHEMA_BYTES = 64 * 1024 * 1024
@@ -18,10 +25,21 @@ export class SchemaUrlNotAllowedError extends Error {
     }
 }
 
-export function isAllowedSchemaUrl(url: string, defaultSchemaUri: string | undefined): boolean {
-    const allowed = parseHttps(defaultSchemaUri)
+export function isAllowedSchemaUrl(
+    url: string,
+    defaultSchemaUri: string | undefined,
+    allowedSchemaHosts?: string[]
+): boolean {
     const requested = parseHttps(url)
-    if (!allowed || !requested || requested.origin !== allowed.origin) {
+    // A user name or password in a URL is a way to fake a host in front of the real one.
+    if (!requested || requested.username || requested.password) {
+        return false
+    }
+    if (isAllowedHost(requested, allowedSchemaHosts)) {
+        return true
+    }
+    const allowed = parseHttps(defaultSchemaUri)
+    if (!allowed || requested.origin !== allowed.origin) {
         return false
     }
     // Some hosts, raw.githubusercontent.com among them, decode these and resolve the path again.
@@ -32,9 +50,44 @@ export function isAllowedSchemaUrl(url: string, defaultSchemaUri: string | undef
     return requested.pathname === allowed.pathname || requested.pathname.startsWith(folder)
 }
 
+function isAllowedHost(requested: URL, allowedSchemaHosts: string[] | undefined): boolean {
+    // new URL lower-cases the host, so compare lower-case. A non-default port is not a listed host.
+    return (
+        requested.port === '' &&
+        (allowedSchemaHosts ?? []).some(
+            host => typeof host === 'string' && host !== '' && host.toLowerCase() === requested.hostname
+        )
+    )
+}
+
 export interface SchemaFetchResult {
     ok: boolean
     content: string
+}
+
+// Default schemas whose refusal has been logged, so a document edited key by key logs once, not per keystroke.
+const warnedDefaultSchemas = new Set<string>()
+
+function warnRefusedSchema(
+    url: string,
+    defaultSchemaUri: string | undefined,
+    allowedSchemaHosts: string[] | undefined
+): void {
+    const hosts = allowedSchemaHosts?.length ? ` and https files on ${allowedSchemaHosts.join(', ')}` : ''
+    const key = `${defaultSchemaUri ?? ''}\n${hosts}`
+    if (warnedDefaultSchemas.has(key)) {
+        return
+    }
+    warnedDefaultSchemas.add(key)
+    const rule = parseHttps(defaultSchemaUri)
+        ? `only loads the default schema (${defaultSchemaUri}) and https files in its folder${hosts}`
+        : `loads nothing${hosts ? ` except https files on ${allowedSchemaHosts!.join(', ')}` : ''}, because the default schema (${defaultSchemaUri || 'not set'}) is not an https URL`
+    // The URL comes from the edited document, so quote it to keep it on one log line.
+    console.warn(
+        `[@aws/lsp-json, @aws/lsp-yaml] Schema not loaded: ${JSON.stringify(url)}. Without a uriResolver, the built-in ` +
+            `schema loader ${rule}. Pass a uriResolver or allowedSchemaHosts to load schemas from other locations. ` +
+            'Later refusals for this default schema are not logged.'
+    )
 }
 
 /**
@@ -42,9 +95,11 @@ export interface SchemaFetchResult {
  */
 export async function fetchAllowedSchema(
     url: string,
-    defaultSchemaUri: string | undefined
+    defaultSchemaUri: string | undefined,
+    allowedSchemaHosts?: string[]
 ): Promise<SchemaFetchResult> {
-    if (!isAllowedSchemaUrl(url, defaultSchemaUri)) {
+    if (!isAllowedSchemaUrl(url, defaultSchemaUri, allowedSchemaHosts)) {
+        warnRefusedSchema(url, defaultSchemaUri, allowedSchemaHosts)
         throw new SchemaUrlNotAllowedError(url)
     }
     // AbortSignal.timeout fails on early Node 18 releases and is missing in older browsers, so use a timer instead.

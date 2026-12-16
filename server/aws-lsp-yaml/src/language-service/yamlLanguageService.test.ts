@@ -1,7 +1,7 @@
 import * as assert from 'assert'
 import sinon from 'ts-sinon'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import { YamlLanguageService } from './yamlLanguageService'
+import { YamlLanguageService, YamlLanguageServiceProps } from './yamlLanguageService'
 
 const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/aws/schema/default.json'
 
@@ -25,11 +25,19 @@ function createService(): YamlLanguageService {
     return new YamlLanguageService({ displayName: 'test', defaultSchemaUri: DEFAULT_SCHEMA_URI })
 }
 
+async function validateWithSchema(props: Partial<YamlLanguageServiceProps>, schemaUrl: string | undefined) {
+    const text = schemaUrl ? `# yaml-language-server: $schema=${schemaUrl}\na: 1\n` : 'a: 1\n'
+    const service = new YamlLanguageService({ displayName: 'test', defaultSchemaUri: '', ...props })
+    return service.doValidation(yamlDocument(text))
+}
+
 describe('YamlLanguageService schema loading', () => {
     let fetchStub: sinon.SinonStub
 
     beforeEach(() => {
         fetchStub = sinon.stub(globalThis, 'fetch').callsFake(async () => schemaResponse({ type: 'object' }))
+        // Refused URLs log a hint for developers; keep it out of the test output.
+        sinon.stub(console, 'warn')
     })
 
     afterEach(() => {
@@ -92,5 +100,61 @@ describe('YamlLanguageService schema loading', () => {
 
         assert.ok(requested.includes('https://other.example.net/schema.json'))
         assert.strictEqual(fetchStub.callCount, 0)
+    })
+
+    it('with an empty default schema refuses every document $schema', async () => {
+        await validateWithSchema({ defaultSchemaUri: '' }, 'https://json.example.org/schema.json')
+
+        assert.strictEqual(fetchStub.callCount, 0)
+    })
+
+    it('with an empty default schema loads a $schema from allowedSchemaHosts only', async () => {
+        const props = { defaultSchemaUri: '', allowedSchemaHosts: ['json.example.org'] }
+        await validateWithSchema(props, 'https://json.example.org/schema.json')
+        await validateWithSchema(props, 'https://other.example.net/schema.json')
+
+        assert.deepStrictEqual(fetchedUrls(fetchStub), ['https://json.example.org/schema.json'])
+    })
+
+    it('ignores allowedSchemaHosts when a host uriResolver is set', async () => {
+        const requested: string[] = []
+        const props = {
+            defaultSchemaUri: '',
+            allowedSchemaHosts: ['json.example.org'],
+            uriResolver: async (url: string) => {
+                requested.push(url)
+                return '{}'
+            },
+        }
+        await validateWithSchema(props, 'https://other.example.net/schema.json')
+
+        assert.deepStrictEqual(requested, ['https://other.example.net/schema.json'])
+        assert.strictEqual(fetchStub.callCount, 0)
+    })
+
+    it('loads nothing when the default schema is not https', async () => {
+        // The built-in loader is https only; a host with an http default schema passes a uriResolver.
+        await validateWithSchema({ defaultSchemaUri: 'http://schemas.example.com/default.json' }, undefined)
+
+        assert.strictEqual(fetchStub.callCount, 0)
+    })
+
+    it('refuses a redirect (fetch rejects) and does not use a body', async () => {
+        fetchStub.callsFake(async () => {
+            throw new TypeError('fetch failed: unexpected redirect')
+        })
+        await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, undefined)
+
+        assert.strictEqual(fetchStub.firstCall.args[1].redirect, 'error')
+    })
+
+    it('fetches the schema again after a failed response (404)', async () => {
+        fetchStub.callsFake(async () => new Response('not found', { status: 404 }))
+        const service = new YamlLanguageService({ displayName: 'test', defaultSchemaUri: DEFAULT_SCHEMA_URI })
+
+        await service.doValidation(yamlDocument('a: 1\n'))
+        await service.doValidation(yamlDocument('a: 1\n'))
+
+        assert.ok(fetchStub.callCount >= 2, `fetched ${fetchStub.callCount} time(s)`)
     })
 })

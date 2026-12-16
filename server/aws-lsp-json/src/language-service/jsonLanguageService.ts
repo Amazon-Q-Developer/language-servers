@@ -10,6 +10,12 @@ import { Position, TextDocument, TextEdit } from 'vscode-languageserver-textdocu
 
 export type JsonLanguageServiceProps = {
     defaultSchemaUri?: string
+    /**
+     * https host names (exact match, no wildcards) whose files the built-in loader may fetch, in addition to the
+     * default schema and its folder. Ignored when `uriResolver` is set. With `defaultSchemaUri` '' and no hosts,
+     * every `$schema` URL is refused.
+     */
+    allowedSchemaHosts?: string[]
     uriResolver?: UriResolver
     allowComments?: boolean
 }
@@ -22,7 +28,8 @@ export class JsonLanguageService implements AwsLanguageService {
     private jsonService: LanguageService
 
     constructor(private readonly props: JsonLanguageServiceProps) {
-        const resolveUri = props.uriResolver ?? ((url: string) => fetchSchema(url, props.defaultSchemaUri))
+        const resolveUri =
+            props.uriResolver ?? ((url: string) => fetchSchema(url, props.defaultSchemaUri, props.allowedSchemaHosts))
 
         this.jsonService = getLanguageService({
             schemaRequestService: resolveUri.bind(this),
@@ -71,8 +78,16 @@ export class JsonLanguageService implements AwsLanguageService {
     }
 }
 
-async function fetchSchema(url: string, defaultSchemaUri: string | undefined): Promise<string> {
-    return (await fetchAllowedSchema(url, defaultSchemaUri)).content
+async function fetchSchema(
+    url: string,
+    defaultSchemaUri: string | undefined,
+    allowedSchemaHosts: string[] | undefined
+): Promise<string> {
+    const { ok, content } = await fetchAllowedSchema(url, defaultSchemaUri, allowedSchemaHosts)
+    if (!ok) {
+        throw new Error(`Schema not loaded: ${url} (request failed)`)
+    }
+    return content
 }
 
 export function create(props: JsonLanguageServiceProps): AwsLanguageService {
