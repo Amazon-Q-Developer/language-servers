@@ -7,8 +7,8 @@ describe('GitIgnoreFilter', () => {
     const rootPath = path.resolve('gitignore-filter-root')
     const inRoot = (...segments: string[]) => path.join(rootPath, ...segments)
 
-    async function filter(gitIgnoreFiles: Record<string, string>, files: string[]): Promise<string[]> {
-        const workspace = {
+    function workspaceWith(gitIgnoreFiles: Record<string, string>): Workspace {
+        return {
             fs: {
                 readFile: async (filePath: string) => {
                     const content = gitIgnoreFiles[filePath]
@@ -19,6 +19,10 @@ describe('GitIgnoreFilter', () => {
                 },
             },
         } as unknown as Workspace
+    }
+
+    async function filter(gitIgnoreFiles: Record<string, string>, files: string[]): Promise<string[]> {
+        const workspace = workspaceWith(gitIgnoreFiles)
         const gitIgnoreFilter = await GitIgnoreFilter.build(rootPath, Object.keys(gitIgnoreFiles), workspace)
         return gitIgnoreFilter.filterFiles(files)
     }
@@ -80,5 +84,32 @@ describe('GitIgnoreFilter', () => {
         )
 
         assert.deepStrictEqual(kept, [inRoot('generated', 'a.cs'), inRoot('sub', 'a.cs')])
+    })
+
+    it('rejects a relative .gitignore path', async () => {
+        // The workspace can read the file, so only the path check can make build reject
+        const workspace = workspaceWith({ '.gitignore': '*.cs\n' })
+
+        await assert.rejects(GitIgnoreFilter.build(rootPath, ['.gitignore'], workspace), {
+            message: 'GitIgnoreFilter requires absolute .gitignore paths',
+        })
+    })
+
+    it('throws an error for a relative path to filter', async () => {
+        const workspace = workspaceWith({ [inRoot('.gitignore')]: '*.cs\n' })
+        const gitIgnoreFilter = await GitIgnoreFilter.build(rootPath, [inRoot('.gitignore')], workspace)
+
+        assert.throws(() => gitIgnoreFilter.filterFiles(['secret.cs']), {
+            message: 'GitIgnoreFilter requires absolute file paths',
+        })
+    })
+
+    it('applies a .gitignore file whose path has a .. segment to its normalized folder', async () => {
+        // Joined by hand, because path.join would remove the .. segment
+        const gitIgnoreFile = [rootPath, 'sub', '..', '.gitignore'].join(path.sep)
+
+        const kept = await filter({ [gitIgnoreFile]: 'secret.cs\n' }, [inRoot('secret.cs'), inRoot('public.cs')])
+
+        assert.deepStrictEqual(kept, [inRoot('public.cs')])
     })
 })
