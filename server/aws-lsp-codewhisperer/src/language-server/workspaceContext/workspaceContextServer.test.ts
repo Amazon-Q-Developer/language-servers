@@ -6,6 +6,7 @@ import * as os from 'os'
 import * as path from 'path'
 import sinon, { StubbedInstance, stubInterface } from 'ts-sinon'
 import { URI } from 'vscode-uri'
+import { ArtifactManager } from './artifactManager'
 import { DependencyEventBundler } from './dependency/dependencyEventBundler'
 import { FileUploadJobManager, FileUploadJobType } from './fileUploadJobManager'
 import { WorkspaceContextServer } from './workspaceContextServer'
@@ -281,6 +282,27 @@ describe('WorkspaceContext Server', () => {
                 assert.deepStrictEqual(
                     fileUploadJobManager.jobQueue.map(job => [job.eventType, job.file, job.fileMetadata.relativePath]),
                     [[FileUploadJobType.DID_CREATE_FILE, validFile, path.join('ws', 'src', 'valid.ts', 'files.zip')]]
+                )
+            })
+
+            it('processes a created directory whose name has no file extension', async () => {
+                fs.writeFileSync(path.join(ws, 'src', 'real.ts'), 'export const real = 1\n')
+                const addNewDirectories = sinon.spy(ArtifactManager.prototype, 'addNewDirectories')
+                const srcDirectory = { uri: URI.file(path.join(ws, 'src')).toString() }
+
+                await features.lsp.workspace.onDidCreateFiles.firstCall.args[0]({ files: [srcDirectory] })
+
+                sinon.assert.calledOnce(addNewDirectories)
+                const [directories, workspaceFolder] = addNewDirectories.firstCall.args
+                assert.deepStrictEqual(
+                    directories.map(directory => directory.toString()),
+                    [srcDirectory.uri]
+                )
+                // The folder that getWorkspaceFolder returned
+                assert.strictEqual(workspaceFolder, folder)
+                assert.deepStrictEqual(
+                    fileUploadJobManager.jobQueue.map(job => [job.eventType, job.file, job.fileMetadata.relativePath]),
+                    [[FileUploadJobType.DID_CREATE_FILE, srcDirectory, path.join('ws', 'src', 'files.zip')]]
                 )
             })
         })

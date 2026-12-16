@@ -423,8 +423,13 @@ export const WorkspaceContextServer = (): Server => features => {
                     continue
                 }
 
+                // The language is read from the end of the path, such as a .ts extension, so a directory such as src
+                // has none
                 const programmingLanguage = getCodeWhispererLanguageIdFromPath(file.uri)
-                if (!programmingLanguage || !SUPPORTED_WORKSPACE_CONTEXT_LANGUAGES.includes(programmingLanguage)) {
+                if (
+                    !isDir &&
+                    (!programmingLanguage || !SUPPORTED_WORKSPACE_CONTEXT_LANGUAGES.includes(programmingLanguage))
+                ) {
                     continue
                 }
 
