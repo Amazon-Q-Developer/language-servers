@@ -10,6 +10,16 @@
  * allow every https URL on those hosts. This is the way to keep remote `$schema` working when the default schema
  * is '' (nothing is loaded without it). Name only hosts that serve schemas of one owner: a shared host such as
  * raw.githubusercontent.com lets anyone publish a schema.
+ *
+ * A refused URL is not an error for the user: the services resolve it to an empty schema, so the document looks like
+ * one with no `$schema`. The reason goes to the console once (see warnRefusedSchema).
+ * Redirects are not followed (`redirect: 'error'`), so an allowed host that answers 3xx fails to load. List the final
+ * host of a redirect instead (json.schemastore.org answers 301 to www.schemastore.org).
+ * A default schema URL with no folder (`https://h.example/`) allows every path on its origin.
+ * The JSON language service serves the JSON Schema meta-schemas that vscode-json-languageservice ships (draft-04 and
+ * draft-07) with no request, under their http and https forms, with or without the trailing `#` (builtInMetaSchema).
+ * Draft 2019-09 and 2020-12 are not shipped, so they are refused like any other URL. The YAML service has no
+ * built-in meta-schemas, so there they are refused too.
  */
 
 const MAX_SCHEMA_BYTES = 64 * 1024 * 1024
@@ -50,13 +60,43 @@ export function isAllowedSchemaUrl(
     return requested.pathname === allowed.pathname || requested.pathname.startsWith(folder)
 }
 
+const META_SCHEMA_ALIASES: Record<string, string> = {
+    '/draft-04/schema': 'http://json-schema.org/draft-04/schema#',
+    '/draft-07/schema': 'http://json-schema.org/draft-07/schema#',
+}
+
+/**
+ * The content to use for a JSON Schema meta-schema URL that vscode-json-languageservice already has built in, or
+ * undefined for any other URL. The answer points at the built-in copy, so nothing is fetched. Use it only in a
+ * JSON service: a service without the built-in copy would ask for the same URL again.
+ */
+export function builtInMetaSchema(url: string): string | undefined {
+    let parsed: URL
+    try {
+        parsed = new URL(url)
+    } catch {
+        return undefined
+    }
+    if (
+        (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+        parsed.hostname !== 'json-schema.org' ||
+        parsed.port !== '' ||
+        parsed.username ||
+        parsed.password ||
+        parsed.search ||
+        (parsed.hash !== '' && parsed.hash !== '#')
+    ) {
+        return undefined
+    }
+    const target = META_SCHEMA_ALIASES[parsed.pathname]
+    return target ? JSON.stringify({ $ref: target }) : undefined
+}
+
 function isAllowedHost(requested: URL, allowedSchemaHosts: string[] | undefined): boolean {
     // new URL lower-cases the host, so compare lower-case. A non-default port is not a listed host.
     return (
         requested.port === '' &&
-        (allowedSchemaHosts ?? []).some(
-            host => typeof host === 'string' && host !== '' && host.toLowerCase() === requested.hostname
-        )
+        (allowedSchemaHosts ?? []).some(host => typeof host === 'string' && host.toLowerCase() === requested.hostname)
     )
 }
 

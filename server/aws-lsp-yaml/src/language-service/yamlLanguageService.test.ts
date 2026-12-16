@@ -157,4 +157,56 @@ describe('YamlLanguageService schema loading', () => {
 
         assert.ok(fetchStub.callCount >= 2, `fetched ${fetchStub.callCount} time(s)`)
     })
+
+    it('shows no warning for a refused $schema, the same as a document with no $schema', async () => {
+        const plain = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, undefined)
+        const refused = await validateWithSchema(
+            { defaultSchemaUri: DEFAULT_SCHEMA_URI },
+            'https://other.example.net/schema.json'
+        )
+
+        assert.deepStrictEqual(refused, plain)
+        assert.ok(!fetchedUrls(fetchStub).includes('https://other.example.net/schema.json'))
+    })
+
+    it('gives a clean document with no fetch when the default schema is empty', async () => {
+        const diagnostics = await validateWithSchema({ defaultSchemaUri: '' }, undefined)
+
+        assert.deepStrictEqual(diagnostics, [])
+        assert.strictEqual(fetchStub.callCount, 0)
+    })
+
+    it('still reports a syntax error when the default schema is empty', async () => {
+        const service = new YamlLanguageService({ displayName: 'test', defaultSchemaUri: '' })
+
+        const diagnostics = await service.doValidation(yamlDocument('a: [1\nb: 2\n'))
+
+        assert.ok(diagnostics.length > 0)
+        assert.strictEqual(fetchStub.callCount, 0)
+    })
+
+    it('still shows a load failure of an allowed URL (404)', async () => {
+        const schemaUrl = 'https://schemas.example.com/aws/schema/missing.json'
+        fetchStub.callsFake(async () => new Response('{"not": ', { status: 404 }))
+
+        const diagnostics = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, schemaUrl)
+
+        assert.ok(diagnostics.length > 0, JSON.stringify(diagnostics))
+    })
+
+    for (const metaSchemaUrl of [
+        'http://json-schema.org/draft-04/schema#',
+        'http://json-schema.org/draft-04/schema',
+        'https://json-schema.org/draft-04/schema#',
+        'http://json-schema.org/draft-07/schema#',
+        'http://json-schema.org/draft-07/schema',
+        'https://json-schema.org/draft-07/schema#',
+        'https://json-schema.org/draft-07/schema',
+    ]) {
+        it(`does not fetch the meta-schema ${metaSchemaUrl}`, async () => {
+            await validateWithSchema({ defaultSchemaUri: '' }, metaSchemaUrl)
+
+            assert.strictEqual(fetchStub.callCount, 0)
+        })
+    }
 })

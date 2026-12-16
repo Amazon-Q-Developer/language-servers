@@ -2,7 +2,7 @@ import * as assert from 'assert'
 import * as http from 'http'
 import { AddressInfo } from 'net'
 import sinon from 'ts-sinon'
-import { SchemaUrlNotAllowedError, fetchAllowedSchema, isAllowedSchemaUrl } from './schemaUrl'
+import { SchemaUrlNotAllowedError, builtInMetaSchema, fetchAllowedSchema, isAllowedSchemaUrl } from './schemaUrl'
 
 const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/aws/sam/schema/schema.json'
 
@@ -217,4 +217,37 @@ describe('fetchAllowedSchema', function () {
             server.close()
         }
     })
+})
+
+describe('builtInMetaSchema', function () {
+    for (const [url, target] of [
+        ['http://json-schema.org/draft-07/schema#', 'http://json-schema.org/draft-07/schema#'],
+        ['http://json-schema.org/draft-07/schema', 'http://json-schema.org/draft-07/schema#'],
+        ['https://json-schema.org/draft-07/schema#', 'http://json-schema.org/draft-07/schema#'],
+        ['https://json-schema.org/draft-07/schema', 'http://json-schema.org/draft-07/schema#'],
+        ['https://JSON-SCHEMA.org/draft-04/schema#', 'http://json-schema.org/draft-04/schema#'],
+        ['http://json-schema.org/draft-04/schema', 'http://json-schema.org/draft-04/schema#'],
+    ]) {
+        it(`serves ${url} from the built-in copy`, function () {
+            assert.deepStrictEqual(JSON.parse(builtInMetaSchema(url)!), { $ref: target })
+        })
+    }
+
+    for (const url of [
+        'https://json-schema.org/draft/2019-09/schema',
+        'https://json-schema.org/draft/2020-12/schema',
+        'https://json-schema.org/draft-07/schema?x=1',
+        'https://json-schema.org/draft-07/schema/extra',
+        'https://json-schema.org/draft-07/other',
+        'https://json-schema.org:8443/draft-07/schema',
+        'https://user@json-schema.org/draft-07/schema',
+        'https://json-schema.org.evil.net/draft-07/schema',
+        'https://evil.net/json-schema.org/draft-07/schema',
+        'file:///draft-07/schema',
+        'not a url',
+    ]) {
+        it(`does not treat ${url} as built in`, function () {
+            assert.strictEqual(builtInMetaSchema(url), undefined)
+        })
+    }
 })

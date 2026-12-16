@@ -1,0 +1,117 @@
+import * as assert from 'assert'
+import * as fs from 'fs'
+import * as http from 'http'
+import { AddressInfo } from 'net'
+import * as os from 'os'
+import * as path from 'path'
+import sinon from 'ts-sinon'
+import { NoRedirectHttpRequester } from '@aws/lsp-core'
+import { createJsonSchemaResolver } from './schemaResolver'
+
+const DEFAULT_URL = 'https://raw.githubusercontent.com/aws/serverless-application-model/main/schema/schema.json'
+
+describe('createJsonSchemaResolver', () => {
+    const realHome = process.env.HOME
+    let requestStub: sinon.SinonStub
+    let warnStub: sinon.SinonStub
+
+    beforeEach(() => {
+        // The content cache lives under the home directory.
+        process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cfn-resolver-test-'))
+        requestStub = sinon
+            .stub(NoRedirectHttpRequester.prototype, 'request')
+            .callsFake(async () => ({ responseText: '{"type":"object"}', headers: { etag: 'e1' } }) as any)
+        warnStub = sinon.stub(console, 'warn')
+    })
+
+    afterEach(() => {
+        sinon.restore()
+        process.env.HOME = realHome
+    })
+
+    const requestedUrls = () => requestStub.getCalls().map(call => String(call.args[0]))
+
+    it('loads the default schema and a file in its folder', async () => {
+        const resolve = createJsonSchemaResolver(DEFAULT_URL)
+
+        assert.strictEqual(await resolve(DEFAULT_URL), '{"type":"object"}')
+        assert.strictEqual(
+            await resolve('https://raw.githubusercontent.com/aws/serverless-application-model/main/schema/part.json'),
+            '{"type":"object"}'
+        )
+    })
+
+    it('serves a repeated request from the cache', async () => {
+        const resolve = createJsonSchemaResolver(DEFAULT_URL)
+        await resolve(DEFAULT_URL)
+        const afterFirst = requestStub.callCount
+
+        assert.strictEqual(await resolve(DEFAULT_URL), '{"type":"object"}')
+
+        // Only the ETag check goes to the network, not a second download.
+        const second = requestStub.getCalls().slice(afterFirst)
+        assert.ok(second.length > 0 && second.every(call => call.args[1]?.type === 'HEAD'))
+    })
+
+    for (const url of [
+        'file:///etc/hosts',
+        'http://raw.githubusercontent.com/aws/serverless-application-model/main/schema/schema.json',
+        'https://example.net/schema.json',
+        'https://raw.githubusercontent.com/attacker/repo/main/schema.json',
+        'https://raw.githubusercontent.com/aws/serverless-application-model/main/%2e%2e/%2e%2e/x.json',
+        'https://raw.githubusercontent.com@example.net/aws/serverless-application-model/main/schema/schema.json',
+    ]) {
+        it(`refuses ${url} quietly without a request`, async () => {
+            const resolve = createJsonSchemaResolver(DEFAULT_URL)
+
+            assert.strictEqual(await resolve(url), '{}')
+            assert.deepStrictEqual(requestedUrls(), [])
+            assert.strictEqual(warnStub.callCount, 1)
+        })
+    }
+
+    it('logs a refusal once', async () => {
+        const resolve = createJsonSchemaResolver(DEFAULT_URL)
+
+        await resolve('https://example.net/a.json')
+        await resolve('https://example.net/b.json')
+
+        assert.strictEqual(warnStub.callCount, 1)
+    })
+
+    it('does not serve a cached copy of a refused URL', async () => {
+        const resolve = createJsonSchemaResolver('https://example.net/s/schema.json')
+        await resolve('https://example.net/s/x.json')
+        const other = createJsonSchemaResolver(DEFAULT_URL)
+
+        assert.strictEqual(await other('https://example.net/s/x.json'), '{}')
+    })
+
+    it('loads every https URL on a host in allowedSchemaHosts', async () => {
+        const resolve = createJsonSchemaResolver(DEFAULT_URL, ['json.example.org'])
+
+        assert.strictEqual(await resolve('https://json.example.org/any/schema.json'), '{"type":"object"}')
+        assert.strictEqual(await resolve('https://other.example.net/schema.json'), '{}')
+    })
+
+    it('does not follow a redirect', async () => {
+        const hits: string[] = []
+        const server = http.createServer((req, res) => {
+            hits.push(req.url ?? '')
+            res.writeHead(req.url === '/start' ? 302 : 200, { Location: '/target' })
+            res.end('{"leaked":true}')
+        })
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+        try {
+            const port = (server.address() as AddressInfo).port
+            // The resolver only loads https, so use the requester the resolver uses against a local http server.
+            const requester = new (NoRedirectHttpRequester as any)()
+            requestStub.restore()
+
+            await assert.rejects(requester.request(`http://127.0.0.1:${port}/start`, {}))
+            assert.deepStrictEqual(hits, ['/start'])
+        } finally {
+            server.close()
+        }
+    })
+})

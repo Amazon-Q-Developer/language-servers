@@ -1,6 +1,8 @@
 import {
     AwsLanguageService,
     MutuallyExclusiveLanguageService,
+    SchemaUrlNotAllowedError,
+    builtInMetaSchema,
     UriResolver,
     fetchAllowedSchema,
 } from '@aws/lsp-core/out/base'
@@ -83,7 +85,21 @@ async function fetchSchema(
     defaultSchemaUri: string | undefined,
     allowedSchemaHosts: string[] | undefined
 ): Promise<string> {
-    const { ok, content } = await fetchAllowedSchema(url, defaultSchemaUri, allowedSchemaHosts)
+    const metaSchema = builtInMetaSchema(url)
+    if (metaSchema) {
+        return metaSchema
+    }
+    let result
+    try {
+        result = await fetchAllowedSchema(url, defaultSchemaUri, allowedSchemaHosts)
+    } catch (error) {
+        if (error instanceof SchemaUrlNotAllowedError) {
+            // A refused URL gives no schema, the same as a document without a `$schema`. The reason is in the console.
+            return '{}'
+        }
+        throw error
+    }
+    const { ok, content } = result
     if (!ok) {
         throw new Error(`Schema not loaded: ${url} (request failed)`)
     }

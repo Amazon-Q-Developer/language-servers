@@ -4,7 +4,8 @@
     "description": "CodeBuild CloudFormation Language Server Runtimes",
     "main": "out/index.js",
     "scripts": {
-        "compile": "tsc --build"
+        "compile": "tsc --build",
+        "test": "ts-mocha -b \"./src/**/*.test.ts\""
     },
     "dependencies": {
         "@aws/language-server-runtimes": "^0.3.14",

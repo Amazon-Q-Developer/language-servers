@@ -23,6 +23,15 @@ export class DefaultHttpRequester implements HttpRequester {
     }
 }
 
+/**
+ * Like DefaultHttpRequester, but a 3xx answer is an error: request-light would follow up to 5 redirects.
+ */
+export class NoRedirectHttpRequester extends DefaultHttpRequester {
+    constructor() {
+        super(options => xhr({ ...options, followRedirects: 0 }))
+    }
+}
+
 export function getETag(headers: HttpRequestHeaders): string {
     return (headers.eTag as string) ?? (headers.ETag as string) ?? (headers.etag as string)
 }
