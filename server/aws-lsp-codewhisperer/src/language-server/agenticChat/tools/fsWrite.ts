@@ -16,7 +16,7 @@ import {
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import { LocalProjectContextController } from '../../../shared/localProjectContextController'
 import { URI } from 'vscode-uri'
-import { createLineRestorer, sanitizeInput } from '../../../shared/utils'
+import { createLineRestorer, hasRemovedCharacters, sanitizeInput } from '../../../shared/utils'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -164,6 +164,11 @@ export class FsWrite {
                     const hadBom = existing.startsWith(BOM)
                     const withoutBom = hadBom ? existing.slice(1) : existing
                     const withBom = (text: string) => (hadBom && !text.startsWith(BOM) ? BOM + text : text)
+                    // Without characters that sanitizeInput removes, every line is its own shown form, so the
+                    // restorer would return fileText unchanged
+                    if (!hasRemovedCharacters(withoutBom)) {
+                        return withBom(content)
+                    }
                     const restored = createLineRestorer(withoutBom)(content)
                     restoredLines = restored.restoredLines
                     return withBom(restored.text)

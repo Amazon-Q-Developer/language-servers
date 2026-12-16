@@ -13,6 +13,7 @@ import { LocalProjectContextController } from '../../../shared/localProjectConte
 import { URI } from 'vscode-uri'
 import { withCheckedFileOperations } from './checkedFileFixtures.test'
 import { FileDiffersOnlyByHiddenCharactersError, FileExistsWithSameContentError } from '../errors'
+import * as utils from '../../../shared/utils'
 
 describe('FsWrite Tool', function () {
     let tempFolder: testFolder.TestFolder
@@ -439,6 +440,31 @@ describe('FsWrite Tool', function () {
                     assert.strictEqual(written, expected)
                 }
             })
+        })
+
+        it('builds the line restorer only for a file that has characters that are not shown', async function () {
+            const restorer = sinon.spy(utils, 'createLineRestorer')
+            try {
+                // The U+FE0F belongs to the emoji, so the model sees it. The restorer reads a file without its leading
+                // U+FEFF
+                for (const [fileContent, fileText, expected] of [
+                    ['n = 1\n', 'n = 2\n', 'n = 2\n'],
+                    ['ok = "\u26A0\uFE0F"\nn = 1\n', 'ok = "\u26A0\uFE0F"\nn = 2\n', 'ok = "\u26A0\uFE0F"\nn = 2\n'],
+                    ['\uFEFFn = 1\n', 'n = 2\n', '\uFEFFn = 2\n'],
+                ]) {
+                    assert.strictEqual(
+                        await create(fileText, await tempFolder.write('plain.txt', fileContent)),
+                        expected
+                    )
+                }
+                sinon.assert.notCalled(restorer)
+
+                const filePath = await tempFolder.write('zw.txt', 'zw = "a\u200Bb"\nn = 1\n')
+                assert.strictEqual(await create('zw = "ab"\nn = 2\n', filePath), 'zw = "a\u200Bb"\nn = 2\n')
+                sinon.assert.calledOnce(restorer)
+            } finally {
+                restorer.restore()
+            }
         })
     })
 
