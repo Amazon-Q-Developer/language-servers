@@ -434,7 +434,13 @@ export const WorkspaceContextServer = (): Server => features => {
                 } else if (isDir) {
                     filesMetadata = await artifactManager.addNewDirectories([URI.parse(file.uri)], workspaceFolder)
                 } else {
-                    filesMetadata = [await artifactManager.processNewFile(workspaceFolder, file.uri)]
+                    try {
+                        filesMetadata = [await artifactManager.processNewFile(workspaceFolder, file.uri)]
+                    } catch (error) {
+                        // No file metadata for a file that processNewFile rejects, such as a symbolic link; the loop
+                        // goes on with the next file of the event
+                        logging.warn(`Skipped created file ${file.uri}: ${error}`)
+                    }
                 }
 
                 for (const fileMetadata of filesMetadata) {

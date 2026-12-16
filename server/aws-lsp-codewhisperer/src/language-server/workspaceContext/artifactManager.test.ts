@@ -35,14 +35,15 @@ describe('ArtifactManager', () => {
     })
 
     /**
-     * Creates the workspace folder ws, with src/real.ts, and next to it the folder outside, with sub/secret.ts.
-     * ws/linkdir links to outside.
+     * Creates the workspace folder ws, with src/real.ts, and next to it the folder outside, with secret.ts and
+     * sub/secret.ts. ws/linkdir links to outside.
      */
     function createTreeWithLinkedDirectory(tempDir: string): { ws: string; folder: WorkspaceFolder } {
         const ws = path.join(tempDir, 'ws')
         fs.mkdirSync(path.join(ws, 'src'), { recursive: true })
         fs.writeFileSync(path.join(ws, 'src', 'real.ts'), 'export const real = 1\n')
         fs.mkdirSync(path.join(tempDir, 'outside', 'sub'), { recursive: true })
+        fs.writeFileSync(path.join(tempDir, 'outside', 'secret.ts'), 'export const secret = 1\n')
         fs.writeFileSync(path.join(tempDir, 'outside', 'sub', 'secret.ts'), 'export const subSecret = 1\n')
         fs.symlinkSync(path.join(tempDir, 'outside'), path.join(ws, 'linkdir'))
         return { ws, folder: { uri: URI.file(ws).toString(), name: 'ws' } }
@@ -267,6 +268,78 @@ describe('ArtifactManager', () => {
 
                     assert.deepStrictEqual(result, [])
                     assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                })
+
+                it('returns no file metadata for a file renamed to a link to a file outside the workspace folder', async () => {
+                    const { ws, folder } = createTreeWithLinkedDirectory(tempDir)
+                    fs.symlinkSync(path.join(tempDir, 'outside', 'secret.ts'), path.join(ws, 'src', 'renamed.ts'))
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    const result = await manager.handleRename(
+                        folder,
+                        URI.file(path.join(ws, 'src', 'old.ts')).toString(),
+                        URI.file(path.join(ws, 'src', 'renamed.ts')).toString()
+                    )
+
+                    assert.deepStrictEqual(result, [])
+                    assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                })
+
+                it('returns no file metadata for a file renamed to a link to a file of the workspace folder', async () => {
+                    const { ws, folder } = createTreeWithLinkedDirectory(tempDir)
+                    // The real path of the link is in the workspace folder, so only the link check leaves it out
+                    fs.symlinkSync(path.join(ws, 'src', 'real.ts'), path.join(ws, 'src', 'alias.ts'))
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    const result = await manager.handleRename(
+                        folder,
+                        URI.file(path.join(ws, 'src', 'old.ts')).toString(),
+                        URI.file(path.join(ws, 'src', 'alias.ts')).toString()
+                    )
+
+                    assert.deepStrictEqual(result, [])
+                    assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                })
+
+                it('returns no file metadata for a file renamed to a path below a linked directory', async () => {
+                    const { ws, folder } = createTreeWithLinkedDirectory(tempDir)
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    // ws/linkdir/secret.ts is the real file outside/secret.ts, so lstat does not report a symbolic link
+                    const result = await manager.handleRename(
+                        folder,
+                        URI.file(path.join(ws, 'src', 'old.ts')).toString(),
+                        URI.file(path.join(ws, 'linkdir', 'secret.ts')).toString()
+                    )
+
+                    assert.deepStrictEqual(result, [])
+                    assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                })
+
+                it('processes a file renamed in a workspace folder that is opened through a symbolic link', async () => {
+                    const { ws } = createTreeWithLinkedDirectory(tempDir)
+                    const wsLink = path.join(tempDir, 'ws-link')
+                    fs.symlinkSync(ws, wsLink)
+                    const linkedFolder: WorkspaceFolder = { uri: URI.file(wsLink).toString(), name: 'ws' }
+                    const manager = new ArtifactManager({} as Workspace, logging, [linkedFolder])
+
+                    const result = await manager.handleRename(
+                        linkedFolder,
+                        URI.file(path.join(wsLink, 'src', 'old.ts')).toString(),
+                        URI.file(path.join(wsLink, 'src', 'real.ts')).toString()
+                    )
+
+                    assert.deepStrictEqual(
+                        result.map(metadata => metadata.relativePath),
+                        [path.join('ws', 'src', 'real.ts', 'files.zip')]
+                    )
+                    assert.deepStrictEqual(
+                        manager
+                            .getLanguagesForWorkspaceFolder(linkedFolder)
+                            ?.get('typescript')
+                            ?.map(metadata => metadata.filePath),
+                        [path.join(wsLink, 'src', 'real.ts')]
+                    )
                 })
             })
         }

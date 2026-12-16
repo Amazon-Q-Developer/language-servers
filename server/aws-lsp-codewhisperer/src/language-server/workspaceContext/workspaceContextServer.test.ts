@@ -1,6 +1,13 @@
-import { InitializeParams, Server } from '@aws/language-server-runtimes/server-interface'
+import { InitializeParams, Server, WorkspaceFolder } from '@aws/language-server-runtimes/server-interface'
 import { TestFeatures } from '@aws/language-server-runtimes/testing'
-import sinon, { stubInterface } from 'ts-sinon'
+import * as assert from 'assert'
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
+import sinon, { StubbedInstance, stubInterface } from 'ts-sinon'
+import { URI } from 'vscode-uri'
+import { DependencyEventBundler } from './dependency/dependencyEventBundler'
+import { FileUploadJobManager, FileUploadJobType } from './fileUploadJobManager'
 import { WorkspaceContextServer } from './workspaceContextServer'
 import { WorkspaceFolderManager } from './workspaceFolderManager'
 import { AmazonQTokenServiceManager } from '../../shared/amazonQServiceManager/AmazonQTokenServiceManager'
@@ -197,4 +204,85 @@ describe('WorkspaceContext Server', () => {
             sinon.assert.calledWith(features.logging.log, sinon.match(/Workspace context server opt-in flag is: false/))
         })
     })
+
+    // Not run on Windows, where creating a symbolic link needs a privilege that a test run may not have
+    if (process.platform !== 'win32') {
+        describe('file events on a temporary directory tree', () => {
+            let tempDir: string
+            let ws: string
+            let folder: WorkspaceFolder
+            let workspaceFolderManager: StubbedInstance<WorkspaceFolderManager>
+            let fileUploadJobManager: FileUploadJobManager
+
+            beforeEach(async () => {
+                tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workspace-context-server-'))
+                ws = path.join(tempDir, 'ws')
+                fs.mkdirSync(path.join(ws, 'src'), { recursive: true })
+                folder = { uri: URI.file(ws).toString(), name: 'ws' }
+
+                // The file event handlers act only for an eligible user: opted in, signed in with a bearer token and
+                // in the A/B treatment, which the workflow reads in an interval of 5 seconds
+                const clock = sinon.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+                const serviceManager = stubInterface<AmazonQTokenServiceManager>()
+                serviceManager.getCodewhispererService.returns({
+                    listFeatureEvaluations: sinon.stub().resolves({
+                        featureEvaluations: [{ feature: 'BuilderIdServiceSideProjectContext', variation: 'TREATMENT' }],
+                    }),
+                } as any)
+                ;(AmazonQTokenServiceManager.getInstance as sinon.SinonStub).returns(serviceManager)
+                workspaceFolderManager = stubInterface<WorkspaceFolderManager>()
+                workspaceFolderManager.getWorkspaceFolder.returns(folder)
+                sinon.stub(WorkspaceFolderManager, 'createInstance').returns(workspaceFolderManager)
+                // The upload job consumer would empty the job queue that these tests check
+                const startFileUploadJobConsumer = sinon.stub(
+                    FileUploadJobManager.prototype,
+                    'startFileUploadJobConsumer'
+                )
+                sinon.stub(DependencyEventBundler.prototype, 'startDependencyEventBundler')
+                features.lsp.getClientInitializeParams.returns({
+                    initializationOptions: {
+                        aws: {
+                            clientInfo: {
+                                name: 'AmazonQ-For-VSCode',
+                                version: '0.0.1',
+                                extension: {
+                                    name: 'AmazonQ-For-VSCode',
+                                    version: '0.0.1',
+                                },
+                            },
+                        },
+                    },
+                } as InitializeParams)
+                features.lsp.workspace.getConfiguration.withArgs('amazonQ').resolves({
+                    'server-sideContext': true,
+                })
+                features.credentialsProvider.hasCredentials.returns(true)
+
+                await features.initialize(server)
+                await clock.tickAsync(5000)
+
+                sinon.assert.calledWith(features.logging.log, 'Workspace context workflow initialized')
+                fileUploadJobManager = startFileUploadJobConsumer.firstCall.thisValue
+            })
+
+            afterEach(() => {
+                fs.rmSync(tempDir, { recursive: true, force: true })
+            })
+
+            it('processes the next file of a create event after a file that is a symbolic link', async () => {
+                fs.writeFileSync(path.join(tempDir, 'secret.ts'), 'export const secret = 1\n')
+                fs.symlinkSync(path.join(tempDir, 'secret.ts'), path.join(ws, 'src', 'link.ts'))
+                fs.writeFileSync(path.join(ws, 'src', 'valid.ts'), 'export const valid = 1\n')
+                const linkFile = { uri: URI.file(path.join(ws, 'src', 'link.ts')).toString() }
+                const validFile = { uri: URI.file(path.join(ws, 'src', 'valid.ts')).toString() }
+
+                await features.lsp.workspace.onDidCreateFiles.firstCall.args[0]({ files: [linkFile, validFile] })
+
+                assert.deepStrictEqual(
+                    fileUploadJobManager.jobQueue.map(job => [job.eventType, job.file, job.fileMetadata.relativePath]),
+                    [[FileUploadJobType.DID_CREATE_FILE, validFile, path.join('ws', 'src', 'valid.ts', 'files.zip')]]
+                )
+            })
+        })
+    }
 })

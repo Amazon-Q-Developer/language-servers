@@ -248,6 +248,15 @@ export class ArtifactManager {
             return Promise.reject('unsupported language')
         }
 
+        // createFileMetadata would read the file that a link points to, which can be outside the workspace folder. The
+        // initial sync leaves file links out.
+        if (fs.lstatSync(fileUri.path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            return Promise.reject('symbolic link')
+        }
+        if (!this.isRealPathInWorkspaceFolder(workspaceUri.path, fileUri.path)) {
+            return Promise.reject('real path outside the workspace folder')
+        }
+
         const fileMetadata: FileMetadata = await this.createFileMetadata(
             fileUri.path,
             path.relative(workspaceUri.path, fileUri.path),
@@ -337,7 +346,12 @@ export class ArtifactManager {
                 filesMetadata = await this.addNewDirectories([URI.parse(newUri)], workspaceFolder)
             }
         } else {
-            filesMetadata = [await this.processNewFile(workspaceFolder, newUri)]
+            try {
+                filesMetadata = [await this.processNewFile(workspaceFolder, newUri)]
+            } catch (error) {
+                // No file metadata for a file that processNewFile rejects, such as a symbolic link
+                this.logging.warn(`Skipped renamed file ${newUri}: ${error}`)
+            }
         }
 
         return filesMetadata
