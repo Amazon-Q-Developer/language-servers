@@ -227,6 +227,7 @@ export abstract class DependencyGraph {
 
     /**
      * copy input file in temp dir (destDir) with same relative path of srcFile in destDir.
+     * A file is not copied, and a warning is logged, when its copy would be destDir itself or a path not below destDir.
      * @param srcFilePath file path to be copied
      * @param destDir destination directory path
      */
@@ -234,6 +235,10 @@ export abstract class DependencyGraph {
         const sourceWorkspacePath = await this.getProjectPath(srcFilePath)
         const fileRelativePath = path.relative(sourceWorkspacePath, srcFilePath)
         const destinationFileAbsolutePath = path.join(destDir, fileRelativePath)
+        if (!relativePathWithin(destDir, destinationFileAbsolutePath)) {
+            this.logging.warn('File not copied for the scan, as its copy would not be below the destination folder')
+            return
+        }
         await this.workspace.fs.copyFile(srcFilePath, destinationFileAbsolutePath, { ensureDir: true })
     }
 

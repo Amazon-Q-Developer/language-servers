@@ -923,5 +923,25 @@ bld/
 
             assert.deepStrictEqual(destinations, [path.join(rootDir, 'x.cs')])
         })
+
+        it('does not copy a file whose path relative to its workspace folder leaves the truncation folder', async () => {
+            // getWorkspaceFolder returns a workspace folder that does not hold the file
+            mockedGetWorkspaceFolder.returns({ uri: workspaceFolder, name: 'project' })
+
+            const { destinations } = await scanCopyDestinations(path.resolve('/work/project-other/x.cs'))
+
+            assert.deepStrictEqual(destinations, [])
+            assert.strictEqual(mockedLogging.warn.callCount, 1)
+        })
+
+        it('does not copy a file whose copy would be the truncation folder itself', async () => {
+            // isFile is false, so getProjectPath returns the scanned path itself
+            mockedFs.isFile.resolves(false)
+
+            const { destinations } = await scanCopyDestinations(path.resolve('/elsewhere/x.cs'))
+
+            assert.deepStrictEqual(destinations, [])
+            assert.strictEqual(mockedLogging.warn.callCount, 1)
+        })
     })
 })
