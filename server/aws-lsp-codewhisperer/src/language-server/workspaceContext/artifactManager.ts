@@ -287,12 +287,15 @@ export class ArtifactManager {
         }
 
         const deletedFilePath = URI.parse(fileUri).fsPath
+        // The deleted path itself and the paths below it, but not a sibling such as src2 when src is deleted
+        const isDeletedOrBelow = (filePath: string) => {
+            const relativePath = path.relative(deletedFilePath, filePath)
+            return relativePath !== '..' && !relativePath.startsWith('..' + path.sep) && !path.isAbsolute(relativePath)
+        }
 
         // Check and update the language maps
         for (const [language, files] of languagesMap.entries()) {
-            const affectedFiles = files.filter(
-                file => file.filePath.startsWith(deletedFilePath) || file.filePath === deletedFilePath
-            )
+            const affectedFiles = files.filter(file => isDeletedOrBelow(file.filePath))
 
             if (affectedFiles.length > 0) {
                 programmingLanguages.add(language)

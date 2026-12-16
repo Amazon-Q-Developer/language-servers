@@ -2,7 +2,7 @@ import * as sinon from 'sinon'
 import * as assert from 'assert'
 import { URI } from 'vscode-uri'
 import { Logging, Workspace, WorkspaceFolder } from '@aws/language-server-runtimes/server-interface'
-import { ArtifactManager } from './artifactManager'
+import { ArtifactManager, FileMetadata } from './artifactManager'
 import * as util from './util'
 
 describe('ArtifactManager', () => {
@@ -109,6 +109,56 @@ describe('ArtifactManager', () => {
                 sinon.match.object,
                 sinon.match.map,
                 'src'
+            )
+        })
+    })
+
+    describe('handleDeletedPathAndGetLanguages', () => {
+        const inSrc = { filePath: '/work/proj/src/a.ts', language: 'typescript' } as FileMetadata
+        const inSrc2 = { filePath: '/work/proj/src2/b.ts', language: 'typescript' } as FileMetadata
+        const nextToSrc = { filePath: '/work/proj/srcgen.ts', language: 'typescript' } as FileMetadata
+        const inSrcOld = { filePath: '/work/proj/src-old/x.py', language: 'python' } as FileMetadata
+
+        beforeEach(async () => {
+            // updateWorkspaceFiles is the step of processFilesByLanguage that stores files for later events
+            await (artifactManager as any).updateWorkspaceFiles(
+                proj,
+                new Map([
+                    ['typescript', [inSrc, inSrc2, nextToSrc]],
+                    ['python', [inSrcOld]],
+                ])
+            )
+        })
+
+        it('removes the files below a deleted folder, not those of a sibling whose name starts the same', () => {
+            const languages = artifactManager.handleDeletedPathAndGetLanguages(
+                URI.file('/work/proj/src').toString(),
+                proj
+            )
+
+            assert.deepStrictEqual(languages, ['typescript'])
+            assert.deepStrictEqual(
+                artifactManager.getLanguagesForWorkspaceFolder(proj),
+                new Map([
+                    ['typescript', [inSrc2, nextToSrc]],
+                    ['python', [inSrcOld]],
+                ])
+            )
+        })
+
+        it('removes only the deleted file when the deleted path is a file', () => {
+            const languages = artifactManager.handleDeletedPathAndGetLanguages(
+                URI.file('/work/proj/srcgen.ts').toString(),
+                proj
+            )
+
+            assert.deepStrictEqual(languages, ['typescript'])
+            assert.deepStrictEqual(
+                artifactManager.getLanguagesForWorkspaceFolder(proj),
+                new Map([
+                    ['typescript', [inSrc, inSrc2]],
+                    ['python', [inSrcOld]],
+                ])
             )
         })
     })
