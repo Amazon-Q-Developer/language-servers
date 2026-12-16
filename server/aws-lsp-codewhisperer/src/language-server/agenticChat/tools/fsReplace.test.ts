@@ -498,6 +498,22 @@ describe('FsReplace Tool', function () {
                 }
             })
 
+            it('keeps the characters of an unchanged line when newStr leaves out a U+FE0F that the model sees', async function () {
+                // The first line of the match starts with the U+FE0F of the warning sign before the match
+                const { output, keptLogs, content } = await replaceWithOutput('\u26A0\uFE0F\u200Babc\nx = a\u200Bb', [
+                    { oldStr: '\uFE0Fabc\nx = ab', newStr: 'abc\nx = ab' },
+                ])
+
+                assert.strictEqual(content, '\u26A0abc\nx = a\u200Bb')
+                assert.strictEqual(
+                    output,
+                    'File updated successfully. 1 line of the new text kept characters that are not shown.'
+                )
+                assert.deepStrictEqual(keptLogs, [
+                    'fsReplace: 1 line of the new text kept characters that are not shown',
+                ])
+            })
+
             it('keeps no character on a line that newStr moves to where that character would show', async function () {
                 // The moved line has a U+FE0F that is removed where it was; after the warning sign, or before the U+20E3,
                 // it would belong to an emoji
