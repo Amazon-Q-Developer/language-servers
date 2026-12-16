@@ -3,6 +3,7 @@ import {
     MutuallyExclusiveLanguageService,
     SchemaUrlNotAllowedError,
     builtInMetaSchema,
+    warnUnusableAllowedHosts,
     UriResolver,
     fetchAllowedSchema,
 } from '@aws/lsp-core/out/base'
@@ -30,6 +31,9 @@ export class JsonLanguageService implements AwsLanguageService {
     private jsonService: LanguageService
 
     constructor(private readonly props: JsonLanguageServiceProps) {
+        if (!props.uriResolver) {
+            warnUnusableAllowedHosts(props.allowedSchemaHosts)
+        }
         const resolveUri =
             props.uriResolver ?? ((url: string) => fetchSchema(url, props.defaultSchemaUri, props.allowedSchemaHosts))
 

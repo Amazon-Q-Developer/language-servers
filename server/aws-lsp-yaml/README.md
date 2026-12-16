@@ -38,9 +38,10 @@ the host that redirects does not help. Write the final URL in `$schema` or `defa
 `json.schemastore.org` answers 301 to `www.schemastore.org`, so use the `www.schemastore.org` URL.
 
 - `defaultSchemaUri` that is `''` or not https: the default is not loaded and no other URL is allowed, except the hosts in
-  `allowedSchemaHosts` and the built-in meta-schemas below.
+  `allowedSchemaHosts`.
 - `allowedSchemaHosts` (optional last argument, or a props field): https host names, exact match, no wildcards, default
-  port only. Every https URL on those hosts may be loaded. Use it to keep remote `$schema` working with `''` and no
+  port only. Write each entry as a plain lower-case host name (punycode for a Unicode name), with no port, scheme, path,
+  wildcard or trailing dot. An entry that cannot match is logged once and ignored. Every https URL on those hosts may be loaded. Use it to keep remote `$schema` working with `''` and no
   resolver. Do not list a shared host such as `raw.githubusercontent.com`.
 - `uriResolver`: you load every URL yourself; `allowedSchemaHosts` is ignored.
 - The YAML service has no built-in meta-schemas, so a `$schema` of `json-schema.org` is refused unless that host is in

@@ -9,5 +9,6 @@ export {
     canonicalSchemaUrl,
     fetchAllowedSchema,
     builtInMetaSchema,
+    warnUnusableAllowedHosts,
 } from '../util/schemaUrl'
 export type { SchemaFetchResult } from '../util/schemaUrl'

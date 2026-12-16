@@ -24,11 +24,12 @@ async function validateWithSchema(props: JsonLanguageServiceProps, schemaUrl: st
 
 describe('JsonLanguageService schema loading', () => {
     let fetchStub: sinon.SinonStub
+    let warnStub: sinon.SinonStub
 
     beforeEach(() => {
         fetchStub = sinon.stub(globalThis, 'fetch').callsFake(async () => schemaResponse({ type: 'object' }))
         // Refused URLs log a hint for developers; keep it out of the test output.
-        sinon.stub(console, 'warn')
+        warnStub = sinon.stub(console, 'warn')
     })
 
     afterEach(() => {
@@ -312,4 +313,16 @@ describe('JsonLanguageService schema loading', () => {
             assert.deepStrictEqual(diagnostics, [])
         })
     }
+
+    it('logs an allowedSchemaHosts entry that can never match, and matches nothing more', async () => {
+        const service = new JsonLanguageService({
+            defaultSchemaUri: '',
+            allowedSchemaHosts: ['json-svc.example.org:443'],
+        })
+
+        await service.doValidation(jsonDocument({ $schema: 'https://json-svc.example.org/s.json' }))
+
+        assert.ok(warnStub.getCalls().some(call => String(call.args[0]).includes('"json-svc.example.org:443"')))
+        assert.strictEqual(fetchStub.callCount, 0)
+    })
 })

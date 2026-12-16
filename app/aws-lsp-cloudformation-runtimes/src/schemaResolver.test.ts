@@ -171,4 +171,59 @@ describe('createJsonSchemaResolver', () => {
             })
         }
     })
+
+    describe('JSON Schema meta-schemas', () => {
+        const target = (draft: string) => `http://json-schema.org/${draft}/schema#`
+
+        for (const draft of ['draft-04', 'draft-07']) {
+            for (const scheme of ['http', 'https']) {
+                for (const hash of ['', '#']) {
+                    const url = `${scheme}://json-schema.org/${draft}/schema${hash}`
+                    // The alias target's own forms are not aliased, or the YAML service (which asks for the target again
+                    // without the `#`) would loop.
+                    const isExactForm = url.replace(/#$/, '') === target(draft).replace(/#$/, '')
+                    it(`${url} needs no request and ${isExactForm ? 'is not aliased (the alias target)' : 'is served from its copy'}`, async () => {
+                        const resolve = createJsonSchemaResolver(DEFAULT_URL)
+
+                        const content = await resolve(url)
+
+                        assert.deepStrictEqual(JSON.parse(content), isExactForm ? {} : { $ref: target(draft) })
+                        assert.deepStrictEqual(requestedUrls(), [])
+                    })
+                }
+            }
+        }
+
+        for (const url of [
+            'https://json-schema.org.evil.example.net/draft-07/schema',
+            'https://evil.example.net/json-schema.org/draft-07/schema',
+            'https://json-schema.org@evil.example.net/draft-07/schema',
+            'https://json-schema.org:8443/draft-07/schema',
+            'https://json-schema.org/draft/2019-09/schema',
+            'https://json-schema.org/draft/2020-12/schema',
+            'https://json-schema.org/draft-07/schema?x=1',
+        ]) {
+            it(`still refuses ${url}`, async () => {
+                const resolve = createJsonSchemaResolver(DEFAULT_URL)
+
+                assert.strictEqual(await resolve(url), '{}')
+                assert.deepStrictEqual(requestedUrls(), [])
+            })
+        }
+
+        it('does not loop: the target of an alias, with or without the #, is not aliased again', async () => {
+            const resolve = createJsonSchemaResolver(DEFAULT_URL)
+
+            const alias = JSON.parse(await resolve('https://json-schema.org/draft-07/schema')).$ref
+
+            assert.deepStrictEqual(JSON.parse(await resolve(alias)), {})
+            assert.deepStrictEqual(JSON.parse(await resolve(alias.replace(/#$/, ''))), {})
+        })
+    })
+
+    it('logs an allowedSchemaHosts entry that can never match', () => {
+        createJsonSchemaResolver(DEFAULT_URL, ['resolver-entry.example.org:443'])
+
+        assert.ok(String(warnStub.firstCall.args[0]).includes('"resolver-entry.example.org:443"'))
+    })
 })
