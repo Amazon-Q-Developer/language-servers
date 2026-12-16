@@ -15,6 +15,18 @@ export interface Truncation {
 }
 
 /**
+ * The path of `filePath` relative to `folderPath` as path.relative returns it, which is '' for `folderPath` itself, or
+ * undefined when `filePath` is neither `folderPath` nor a path below it
+ */
+function relativePathWithin(folderPath: string, filePath: string): string | undefined {
+    const relativePath = path.relative(folderPath, filePath)
+    if (relativePath === '..' || relativePath.startsWith('..' + path.sep) || path.isAbsolute(relativePath)) {
+        return undefined
+    }
+    return relativePath
+}
+
+/**
  * Create a dependency graph to select all the dependent files associated with current active file.
  * @param uri
  * @returns
@@ -61,7 +73,7 @@ export abstract class DependencyGraph {
         if (workspaceFolder) {
             return workspaceFolder.uri
         }
-        if (uri.includes(this._workspaceFolderPath)) {
+        if (relativePathWithin(this._workspaceFolderPath, uri) !== undefined) {
             return this._workspaceFolderPath
         }
         return (await this.workspace.fs.isFile(uri)) ? path.dirname(uri) : uri
@@ -166,13 +178,8 @@ export abstract class DependencyGraph {
     private async getGitIgnoreFilesAbove(rootPath: string): Promise<string[]> {
         const workspaceFolderPath = path.resolve(this._workspaceFolderPath)
         const resolvedRootPath = path.resolve(rootPath)
-        const relativeRootPath = path.relative(workspaceFolderPath, resolvedRootPath)
-        if (
-            relativeRootPath === '' ||
-            relativeRootPath === '..' ||
-            relativeRootPath.startsWith('..' + path.sep) ||
-            path.isAbsolute(relativeRootPath)
-        ) {
+        const relativeRootPath = relativePathWithin(workspaceFolderPath, resolvedRootPath)
+        if (relativeRootPath === undefined || relativeRootPath === '') {
             return []
         }
         if (await this.workspace.fs.exists(path.join(resolvedRootPath, '.git'))) {

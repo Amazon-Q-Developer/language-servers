@@ -88,6 +88,17 @@ describe('Test CsharpDependencyGraph', () => {
             )
             mockedGetWorkspaceFolder.reset()
         })
+        it('should return the workspace folder path for a file below it', async () => {
+            const response = await csharpDependencyGraph.getProjectPath(path.join(projectPathUri, 'src', 'sample.cs'))
+            assert.strictEqual(response, projectPathUri)
+        })
+        it('should return the folder of a file in a sibling folder whose name starts with the workspace folder name', async () => {
+            const fileFolderPath = `${projectPathUri}-other`
+            mockedFs.isFile.resolves(true)
+
+            const response = await csharpDependencyGraph.getProjectPath(path.join(fileFolderPath, 'sample.cs'))
+            assert.strictEqual(response, fileFolderPath)
+        })
     })
 
     describe('Test getReadableSizeLimit', () => {
@@ -860,5 +871,57 @@ bld/
                 Sinon.assert.notCalled(mockedFs.exists)
             })
         }
+    })
+
+    describe('Test generateTruncation copy destinations', () => {
+        const workspaceFolder = path.resolve('/work/project')
+
+        beforeEach(() => {
+            mockedFs.copyFile.reset()
+            mockedFs.copyFile.resolves()
+            mockedFs.getFileSize.reset()
+            mockedFs.getFileSize.atLeast(1).resolves({ size: 100 })
+            mockedFs.isFile.reset()
+            mockedFs.isFile.resolves(true)
+            mockedFs.readFile.reset()
+            mockedFs.readFile.resolves('')
+            mockedFs.exists.reset()
+            mockedFs.exists.resolves(false)
+            mockedFs.readdir.reset()
+        })
+
+        // Scans `filePath`, the only file in its folder, and returns the truncation folder and each copy destination
+        async function scanCopyDestinations(filePath: string) {
+            mockedFs.readdir.callsFake(async (dirPath: string) =>
+                dirPath === path.dirname(filePath)
+                    ? [{ isFile: () => true, isDirectory: () => false, name: path.basename(filePath) }]
+                    : []
+            )
+            const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, workspaceFolder)
+            graph.createZip = Sinon.stub().returns({ zipFileBuffer: Buffer.from(''), zipFileSize: 0 })
+
+            const truncation = await graph.generateTruncation(filePath)
+
+            const destinations: string[] = mockedFs.copyFile.getCalls().map(call => call.args[1])
+            for (const destination of destinations) {
+                assert.ok(
+                    destination.startsWith(truncation.rootDir + path.sep),
+                    `${destination} is not in the truncation folder ${truncation.rootDir}`
+                )
+            }
+            return { rootDir: truncation.rootDir, destinations }
+        }
+
+        it('copies a file below the workspace folder to its path relative to the workspace folder', async () => {
+            const { rootDir, destinations } = await scanCopyDestinations(path.join(workspaceFolder, 'App', 'x.cs'))
+
+            assert.deepStrictEqual(destinations, [path.join(rootDir, 'App', 'x.cs')])
+        })
+
+        it('copies a file in a sibling folder whose name starts with the workspace folder name into the truncation folder', async () => {
+            const { rootDir, destinations } = await scanCopyDestinations(path.resolve('/work/project-other/x.cs'))
+
+            assert.deepStrictEqual(destinations, [path.join(rootDir, 'x.cs')])
+        })
     })
 })
