@@ -374,6 +374,13 @@ describe('FsReplace Tool', function () {
             assert.strictEqual(result, 'a\r\ne\r\nd')
         })
 
+        it('takes the line ending from the file text without those characters', async function () {
+            // The U+200B between \r and \n of the first line does not make the line ending \r
+            const result = await replace('x\r\u200B\ny\r\nz', 'y\nz', 'Q')
+
+            assert.strictEqual(result, 'x\r\u200B\nQ')
+        })
+
         it('throws when the text matches more than once without those characters', async function () {
             await assert.rejects(
                 replace('a\u200Bb a\u200Cb', 'ab', 'x'),

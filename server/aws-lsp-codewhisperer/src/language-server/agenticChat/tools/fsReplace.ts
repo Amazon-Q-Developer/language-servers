@@ -177,8 +177,10 @@ export class FsReplace {
  */
 const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
     let restoredLineCount = 0
-    // Detect line ending from oldContent (CRLF, LF, or CR)
-    const match = fileContent.match(/\r\n|\r|\n/)
+    // Detect the line ending (CRLF, LF, or CR) of the file text as the model reads it, so a character that
+    // sanitizeInput removes between \r and \n does not make the line ending \r
+    const shownContent = hasRemovedCharacters(fileContent) ? sanitizeInput(fileContent) : fileContent
+    const match = shownContent.match(/\r\n|\r|\n/)
     const lineEnding = match ? match[0] : os.EOL
 
     for (const diff of params.diffs) {
