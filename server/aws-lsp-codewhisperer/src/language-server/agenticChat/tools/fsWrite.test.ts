@@ -278,17 +278,22 @@ describe('FsWrite Tool', function () {
                 const newPath = path.join(tempFolder.path, 'new.txt')
                 const fsWrite = new FsWrite(features)
 
-                await fsWrite.invoke(
+                const rewritten = await fsWrite.invoke(
                     { command: 'create', fileText: 'who = "👩💻"\nn = 2\n', path: filePath },
                     { path: filePath, state: 'unverified' }
                 )
-                await fsWrite.invoke(
+                const created = await fsWrite.invoke(
                     { command: 'create', fileText: modelView, path: newPath },
                     { path: newPath, state: 'unverified' }
                 )
 
                 assert.strictEqual(await features.workspace.fs.readFile(filePath), 'who = "👩\u200D💻"\nn = 2\n')
+                assert.strictEqual(
+                    rewritten.output.content,
+                    'File created successfully. 1 line kept characters that are not shown: 1.'
+                )
                 assert.strictEqual(await features.workspace.fs.readFile(newPath), modelView)
+                assert.strictEqual(created.output.content, 'File created successfully')
             } finally {
                 Object.defineProperty(process, 'platform', platform)
             }
