@@ -119,7 +119,10 @@ export abstract class DependencyGraph {
 
     /**
      * Each .gitignore file in `files` applies only to the files in its own folder and below. When `rootPath` is below
-     * the workspace folder, the .gitignore files that getGitIgnoreFilesAbove finds above `rootPath` apply too.
+     * the workspace folder, the .gitignore files that getGitIgnoreFilesAbove finds above `rootPath` apply too. A file
+     * is kept only when every .gitignore file that covers it accepts it, so a `!` pattern in a .gitignore file does not
+     * include again a file that a .gitignore file in a folder above excludes. Git includes such a file again unless a
+     * folder that holds it is excluded.
      * @param rootPath root folder of the scan
      * @returns list of files without those that are git ignored
      */
@@ -151,11 +154,14 @@ export abstract class DependencyGraph {
     /**
      * Looks for a `.gitignore` file in each folder from the parent of `rootPath` up to and including the workspace
      * folder. Git applies no ignore file of an outer repository inside a nested one, so the walk stops after the first
-     * folder that holds a `.git` folder or file, and finds nothing when `rootPath` itself holds one.
-     * @returns each `.gitignore` path found that workspace.fs.readFile could read. A path for which workspace.fs.exists
-     * is true but that cannot be read, such as a folder or a file without read permission, is skipped with a debug line,
-     * as Git also goes on without an ignore file that it cannot read. None when `rootPath` is the workspace folder or is
-     * not below it.
+     * folder that holds a `.git` folder or file, and finds nothing when `rootPath` itself holds one. A `.gitignore`
+     * path that is a symbolic link is followed, also to a file outside the workspace folder, as workspace.fs has no
+     * lstat. Git 2.32 and later ignore a `.gitignore` file that is a symbolic link.
+     * @returns each `.gitignore` path found for which a probe read with workspace.fs.readFile succeeded. A path for
+     * which workspace.fs.exists is true but the probe read fails, such as a folder or a file without read permission,
+     * is skipped with a debug line, as Git also goes on without an ignore file that it cannot read.
+     * GitIgnoreFilter.build reads each returned path again and applies what that read returns, or rejects when it
+     * fails. None when `rootPath` is the workspace folder or is not below it.
      */
     private async getGitIgnoreFilesAbove(rootPath: string): Promise<string[]> {
         const workspaceFolderPath = path.resolve(this._workspaceFolderPath)
