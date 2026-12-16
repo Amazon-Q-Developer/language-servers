@@ -210,13 +210,24 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
             const before = fileContent.substring(0, startIndex)
             const after = fileContent.substring(endIndex)
             // A restored line can end up next to other text, such as an emoji that makes a kept U+FE0F stay in the
-            // sanitizeInput form. So no line of this diff keeps characters when they change that form of the file.
-            if (
-                restored.restoredLines.length > 0 &&
-                sanitizeInput(before + restored.text + after) === sanitizeInput(before + normalizedNewStr + after)
-            ) {
-                replacement = restored.text
-                restoredLines = restored.restoredLines
+            // sanitizeInput form. A line between two line breaks has the same form there as alone, so only the first
+            // and the last line of newStr can change that form of the file. The restored lines are tried all together,
+            // then without the first line, without the last line and without both. The first set that has a line and
+            // leaves that form as it is with newStr as given is used; otherwise no line of this diff keeps characters.
+            const lastLine = normalizedNewStr.split(/\r\n|\r|\n/).length
+            let shown: string | undefined
+            for (const unrestored of [[], [1], [lastLine], [1, lastLine]]) {
+                const lines = restored.restoredLines.filter(line => !unrestored.includes(line))
+                if (lines.length === 0) {
+                    continue
+                }
+                const text = withRestoredLines(normalizedNewStr, restored.text, lines)
+                shown ??= sanitizeInput(before + normalizedNewStr + after)
+                if (sanitizeInput(before + text + after) === shown) {
+                    replacement = text
+                    restoredLines = lines
+                    break
+                }
             }
         }
 
@@ -244,6 +255,18 @@ const lineSpans = (text: string, lineNumbers: number[], offset: number) => {
         start += part.length
     })
     return spans
+}
+
+/**
+ * `text` with each line whose 1-based number is in `lineNumbers` taken from `restored`, the text that a line restorer
+ * returns for `text`, which has the same line breaks
+ */
+const withRestoredLines = (text: string, restored: string, lineNumbers: number[]) => {
+    const restoredParts = restored.split(/(\r\n|\r|\n)/)
+    return text
+        .split(/(\r\n|\r|\n)/)
+        .map((part, i) => (i % 2 === 0 && lineNumbers.includes(i / 2 + 1) ? restoredParts[i] : part))
+        .join('')
 }
 
 /**

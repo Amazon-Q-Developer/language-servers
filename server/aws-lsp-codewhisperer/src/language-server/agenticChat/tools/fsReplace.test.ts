@@ -601,6 +601,66 @@ describe('FsReplace Tool', function () {
                 }
             })
 
+            it('keeps the characters of the other lines when only the first or the last line of newStr would make a character show', async function () {
+                const kept = 'File updated successfully. 1 line of the new text kept characters that are not shown.'
+                for (const [fileText, oldStr, newStr, expected] of [
+                    // Restored, the first line would put its U+FE0F after the warning sign, where it shows. The last
+                    // line keeps its U+200D
+                    [
+                        '\u26A0X\n\uFE0F\u200Babc\nsay("\uD83D\uDC69\u200D\uD83D\uDCBB")\n',
+                        'X\nabc\nsay("\uD83D\uDC69\uD83D\uDCBB")',
+                        'abc\nsay("\uD83D\uDC69\uD83D\uDCBB")',
+                        '\u26A0abc\nsay("\uD83D\uDC69\u200D\uD83D\uDCBB")\n',
+                    ],
+                    // Restored, the last line would put its U+FE0F before the U+20E3, where it shows. The first line
+                    // keeps its U+200D
+                    [
+                        'say("\uD83D\uDC69\u200D\uD83D\uDCBB")\na\u200B1\uFE0F\nX\u20E3\n',
+                        'say("\uD83D\uDC69\uD83D\uDCBB")\na1\nX',
+                        'say("\uD83D\uDC69\uD83D\uDCBB")\na1',
+                        'say("\uD83D\uDC69\u200D\uD83D\uDCBB")\na1\u20E3\n',
+                    ],
+                    // As in the first row, with a first line of one UTF-16 unit
+                    [
+                        '\u26A0X\n\uFE0F\u200Bc\nsay("\uD83D\uDC69\u200D\uD83D\uDCBB")\n',
+                        'X\nc\nsay("\uD83D\uDC69\uD83D\uDCBB")',
+                        'c\nsay("\uD83D\uDC69\uD83D\uDCBB")',
+                        '\u26A0c\nsay("\uD83D\uDC69\u200D\uD83D\uDCBB")\n',
+                    ],
+                ]) {
+                    const { output, keptLogs, content } = await replaceWithOutput(fileText, [{ oldStr, newStr }])
+
+                    assert.strictEqual(content, expected)
+                    assert.strictEqual(output, kept)
+                    assert.deepStrictEqual(keptLogs, [
+                        'fsReplace: 1 line of the new text kept characters that are not shown',
+                    ])
+                }
+            })
+
+            it('keeps the characters of a middle line when both the first and the last line of newStr would make a character show', async function () {
+                // Restored, the first line would put its U+FE0F after the warning sign and the last line its U+FE0F
+                // before the U+20E3, where each shows. The middle line keeps its U+200D
+                const { output, keptLogs, content } = await replaceWithOutput(
+                    '\u26A0X\n\uFE0F\u200Babc\nsay("\uD83D\uDC69\u200D\uD83D\uDCBB")\nk = 1\uFE0F\nY\u20E3\n',
+                    [
+                        {
+                            oldStr: 'X\nabc\nsay("\uD83D\uDC69\uD83D\uDCBB")\nk = 1\nY',
+                            newStr: 'abc\nsay("\uD83D\uDC69\uD83D\uDCBB")\nk = 1',
+                        },
+                    ]
+                )
+
+                assert.strictEqual(content, '\u26A0abc\nsay("\uD83D\uDC69\u200D\uD83D\uDCBB")\nk = 1\u20E3\n')
+                assert.strictEqual(
+                    output,
+                    'File updated successfully. 1 line of the new text kept characters that are not shown.'
+                )
+                assert.deepStrictEqual(keptLogs, [
+                    'fsReplace: 1 line of the new text kept characters that are not shown',
+                ])
+            })
+
             it('removes a U+FE0F that the model sees at the start or end of the match when newStr leaves it out', async function () {
                 // Each U+FE0F belongs to an emoji that the match cuts (the warning sign before it, or the U+20E3 after
                 // it), so the model sees it
