@@ -305,8 +305,8 @@ export const WorkspaceContextServer = (): Server => features => {
              * folders. *isWorkflowInitialized* variable is used to keep track if the workflow has been initialized
              * or not to prevent it from initializing again. However, there can be a case when user logs out, does some
              * activity with removing or adding workspace folders, and logs back in. To handle this case- the new state
-             * of workspace folders is updated using *artifactManager.updateWorkspaceFolders(workspaceFolders)* before
-             * initializing again.
+             * of workspace folders is updated using *workspaceFolderManager.updateWorkspaceFolders(workspaceFolders)*
+             * before initializing again.
              */
             const initializeWorkflow = async () => {
                 if (!isOptedIn) {
