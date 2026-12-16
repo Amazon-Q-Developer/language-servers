@@ -3030,6 +3030,12 @@ describe('AgenticChatController', () => {
                 )
 
                 assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"')
+                // Only the trigger context reads the document, and nothing logs a failed selection read
+                sinon.assert.calledOnce(testFeatures.workspace.getTextDocument as sinon.SinonStub)
+                sinon.assert.neverCalledWithMatch(
+                    testFeatures.logging.log as sinon.SinonStub,
+                    sinon.match('inline chat selection')
+                )
             })
 
             it('keep their invisible characters from a selection that ends at the start of a line, without that line', async () => {
