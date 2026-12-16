@@ -2996,6 +2996,16 @@ describe('AgenticChatController', () => {
                     )
                 assert.deepStrictEqual(covered(result), ['const m = 3', 'word = "coop"', undefined])
                 const progress = (testFeatures.lsp.sendProgress as sinon.SinonStub).getCalls().map(call => call.args[2])
+                // The second line keeps its invisible characters until the reference that starts inside it arrives.
+                // From then on it is left as the model wrote it, so the client sees that line change.
+                assert.deepStrictEqual(
+                    progress.map(chatResult => chatResult.body),
+                    [
+                        'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\n',
+                        'const who = "👩\u200D💻"\nconst word = "coop"\n',
+                        'const who = "👩\u200D💻"\nconst word = "coop"\nconst m = 3',
+                    ]
+                )
                 assert.deepStrictEqual(covered(progress[progress.length - 1]), [
                     'const m = 3',
                     'word = "coop"',
