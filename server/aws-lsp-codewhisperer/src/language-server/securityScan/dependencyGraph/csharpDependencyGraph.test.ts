@@ -430,8 +430,10 @@ namespace Amazon.Toolkit.Demo {
             }
         })
 
-        // Each line takes well under a millisecond. The 500 ms limit fails a slowdown that still finishes; a match with
-        // exponential cost blocks the event loop, so the run hangs instead of failing at the limit.
+        // Each line takes well under a millisecond. Measured on Node 22.16.0 with the '.' between names unescaped, each
+        // 40-character case still finishes and fails the 500 ms limit: in 12.9 to 14.4 s on the first run of that regex
+        // in the process, and in about 1.1 s (2.2 to 2.3 times the limit) on later runs, as in a run of this whole file.
+        // Under test:unit, which sets --timeout 0, only a match with a steeper exponential cost would stall the run.
         const largeInputs: { name: string; content: string }[] = [
             { name: 'a long name', content: `using ${'A'.repeat(40)}` },
             { name: 'a long aliased name', content: `using Alias = ${'A'.repeat(40)}` },
