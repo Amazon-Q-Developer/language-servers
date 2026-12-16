@@ -50,6 +50,10 @@ export const IGNORE_PATTERNS = [
     '**/target/**', // Maven/Gradle builds
 ]
 
+// Whether a path in a workspace folder, with / as the separator, matches IGNORE_PATTERNS. fast-glob matches these
+// patterns in processDirectory with micromatch, which is built on picomatch. picomatch ships no type declarations.
+const matchesIgnorePatterns: (relativePath: string) => boolean = require('picomatch')(IGNORE_PATTERNS)
+
 const IGNORE_DEPENDENCY_PATTERNS = [
     // Package management and git
     '**/.git/**',
@@ -98,6 +102,7 @@ export class ArtifactManager {
      * Processes the files of each directory in `newDirectories` as part of `workspaceFolder`, the workspace folder that
      * the file event handler found for them. A directory that is itself a symbolic link is skipped, as the initial sync
      * does not follow one either, and so is a directory whose real path is not in the real path of `workspaceFolder`.
+     * A directory whose path in `workspaceFolder` matches IGNORE_PATTERNS, such as node_modules, is skipped too.
      * The result holds the file metadata of every directory that was processed without an error.
      */
     async addNewDirectories(newDirectories: URI[], workspaceFolder: WorkspaceFolder): Promise<FileMetadata[]> {
@@ -126,6 +131,14 @@ export class ArtifactManager {
                     continue
                 }
                 const relativePath = path.relative(workspacePath, directory.path)
+                // processDirectory matches IGNORE_PATTERNS to the paths below the directory, so a directory such as
+                // node_modules is matched here by its path in the workspace folder
+                if (matchesIgnorePatterns(relativePath.split(path.sep).join('/'))) {
+                    this.logging.debug(
+                        `Skipped new directory ${directory.path}: its path in the workspace folder matches an ignore pattern`
+                    )
+                    continue
+                }
 
                 const filesByLanguage = await this.processDirectory(workspaceFolder, directory.path, relativePath)
                 zipFileMetadata.push(

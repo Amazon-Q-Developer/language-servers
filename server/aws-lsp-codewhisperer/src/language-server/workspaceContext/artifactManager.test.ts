@@ -110,6 +110,23 @@ describe('ArtifactManager', () => {
             assert.deepStrictEqual(result, [libFile])
         })
 
+        it('processes a new directory only when no ignore pattern matches its path in the workspace folder', async () => {
+            // The workspace folder is in a directory named build, which is not part of the paths in the folder
+            const folder: WorkspaceFolder = { uri: URI.file('/work/build/proj').toString(), name: 'proj' }
+
+            await artifactManager.addNewDirectories(
+                ['dist', 'src/build', 'node_modules/pkg', 'build2', 'my.build', 'src'].map(directory =>
+                    URI.file(`/work/build/proj/${directory}`)
+                ),
+                folder
+            )
+
+            assert.deepStrictEqual(
+                processDirectory.getCalls().map(call => call.args[2]),
+                ['build2', 'my.build', 'src']
+            )
+        })
+
         // Not run on Windows, where creating a directory symbolic link needs a privilege that a test run may not have
         if (process.platform !== 'win32') {
             describe('on a temporary directory tree', () => {
@@ -121,6 +138,41 @@ describe('ArtifactManager', () => {
 
                 afterEach(() => {
                     fs.rmSync(tempDir, { recursive: true, force: true })
+                })
+
+                it('returns no file metadata and stores no file for a new directory named node_modules', async () => {
+                    const ws = path.join(tempDir, 'ws')
+                    fs.mkdirSync(path.join(ws, 'node_modules', 'pkg'), { recursive: true })
+                    fs.writeFileSync(path.join(ws, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1\n')
+                    fs.mkdirSync(path.join(ws, 'src'))
+                    fs.writeFileSync(path.join(ws, 'src', 'real.ts'), 'export const real = 1\n')
+                    const folder: WorkspaceFolder = { uri: URI.file(ws).toString(), name: 'ws' }
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+                    const debug = sinon.spy(logging, 'debug')
+
+                    const result = await manager.addNewDirectories([URI.file(path.join(ws, 'node_modules'))], folder)
+
+                    assert.deepStrictEqual(result, [])
+                    assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                    sinon.assert.calledWith(
+                        debug,
+                        `Skipped new directory ${path.join(ws, 'node_modules')}: its path in the workspace folder matches an ignore pattern`
+                    )
+
+                    // The directory beside it is processed
+                    const srcResult = await manager.addNewDirectories([URI.file(path.join(ws, 'src'))], folder)
+
+                    assert.deepStrictEqual(
+                        srcResult.map(metadata => metadata.relativePath),
+                        [path.join('ws', 'src', 'files.zip')]
+                    )
+                    assert.deepStrictEqual(
+                        manager
+                            .getLanguagesForWorkspaceFolder(folder)
+                            ?.get('typescript')
+                            ?.map(metadata => metadata.filePath),
+                        [path.join(ws, 'src', 'real.ts')]
+                    )
                 })
 
                 it('returns no file metadata for a new directory that is a symbolic link', async () => {
