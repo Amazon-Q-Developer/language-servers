@@ -90,7 +90,7 @@ describe('errors', () => {
             assert.ok(hidden instanceof FileDiffersOnlyByHiddenCharactersError)
             assert.strictEqual(
                 hidden.message,
-                'The file differs from fileText only by characters that are not shown, so fsWrite made no change. fsWrite puts them back only on a line of fileText that is not blank and that equals the shown form of exactly one distinct line of the file. You cannot see these characters. To remove them, use a shell command, or fsReplace with an oldStr that includes them.'
+                'The file differs from fileText only by characters that are not shown, so fsWrite made no change. fsWrite puts them back only on a line of fileText that is not blank and that equals the shown form of exactly one distinct line of the file. The file keeps a byte-order mark at its start only when fileText is not empty and the new first line is the same as the old first line after the mark, including the characters that are not shown. Otherwise the mark is dropped. You cannot see these characters. To remove them, use a shell command, or fsReplace with an oldStr that includes them.'
             )
             assert.strictEqual(
                 hidden.customerMessage,
