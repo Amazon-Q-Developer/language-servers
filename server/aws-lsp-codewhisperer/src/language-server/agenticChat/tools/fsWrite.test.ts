@@ -517,6 +517,19 @@ describe('FsWrite Tool', function () {
                     assert.strictEqual(written, expected)
                 }
             })
+
+            it('keeps it when the first line stays the same in a file with CR line breaks, or with CRLF line breaks that fileText writes as LF', async function () {
+                // The first line ends at the first \r or \n, so it is "import os" in each file and each fileText
+                for (const [fileContent, fileText, expected] of [
+                    ['\uFEFFimport os\rx = 1\r', 'import os\rx = 2\r', '\uFEFFimport os\rx = 2\r'],
+                    ['\uFEFFimport os\r\nx = 1\r\n', 'import os\nx = 2\n', '\uFEFFimport os\nx = 2\n'],
+                ]) {
+                    const written = await createOver(fileContent, fileText)
+
+                    assert.deepStrictEqual(marks(written), [0])
+                    assert.strictEqual(written, expected)
+                }
+            })
         })
 
         it('builds the line restorer only for a file that has characters that are not shown', async function () {
