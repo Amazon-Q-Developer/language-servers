@@ -153,8 +153,10 @@ export abstract class DependencyGraph {
      * Looks for a `.gitignore` file in each folder from the parent of `rootPath` up to and including the workspace
      * folder. Git applies no ignore file of an outer repository inside a nested one, so the walk stops after the first
      * folder that holds a `.git` folder or file, and finds nothing when `rootPath` itself holds one.
-     * @returns each `.gitignore` path found for which workspace.fs.exists is true. None when `rootPath` is the workspace
-     * folder or is not below it.
+     * @returns each `.gitignore` path found that workspace.fs.readFile could read. A path for which workspace.fs.exists
+     * is true but that cannot be read, such as a folder or a file without read permission, is skipped with a debug line,
+     * as Git also goes on without an ignore file that it cannot read. None when `rootPath` is the workspace folder or is
+     * not below it.
      */
     private async getGitIgnoreFilesAbove(rootPath: string): Promise<string[]> {
         const workspaceFolderPath = path.resolve(this._workspaceFolderPath)
@@ -179,7 +181,15 @@ export abstract class DependencyGraph {
             const folderPath = path.join(workspaceFolderPath, ...folderNames.slice(0, depth))
             const gitIgnoreFile = path.join(folderPath, '.gitignore')
             if (await this.workspace.fs.exists(gitIgnoreFile)) {
-                gitIgnoreFiles.push(gitIgnoreFile)
+                try {
+                    // exists is true for a folder too, and GitIgnoreFilter.build rejects when it cannot read a file
+                    await this.workspace.fs.readFile(gitIgnoreFile)
+                    gitIgnoreFiles.push(gitIgnoreFile)
+                } catch (error) {
+                    this.logging.debug(
+                        `.gitignore file above the scan root skipped, as it could not be read: ${(error as NodeJS.ErrnoException)?.code ?? 'no error code'}`
+                    )
+                }
             }
             if (await this.workspace.fs.exists(path.join(folderPath, '.git'))) {
                 break

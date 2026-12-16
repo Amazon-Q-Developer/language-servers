@@ -688,6 +688,29 @@ bld/
 
             assert.deepStrictEqual(kept, files)
         })
+
+        it('skips a .gitignore path above the scan root that cannot be read as a file', async () => {
+            // exists is true for a folder named .gitignore, and reading it fails
+            mockedFs.readFile.callsFake(async (filePath: string) => {
+                if (filePath === inProj('.gitignore')) {
+                    throw Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' })
+                }
+                throw new Error(`unexpected read of ${filePath}`)
+            })
+            const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, proj)
+            const files = await graph.getFiles(scanRoot)
+
+            const kept = await graph.filterFiles(scanRoot, files)
+
+            assert.deepStrictEqual(kept, files)
+            const gitIgnoreLogs = mockedLogging.debug
+                .getCalls()
+                .map(call => String(call.args[0]))
+                .filter(message => message.includes('.gitignore'))
+            assert.deepStrictEqual(gitIgnoreLogs, [
+                '.gitignore file above the scan root skipped, as it could not be read: EISDIR',
+            ])
+        })
     })
 
     describe('Test filterFiles in a repository below the workspace folder', () => {
