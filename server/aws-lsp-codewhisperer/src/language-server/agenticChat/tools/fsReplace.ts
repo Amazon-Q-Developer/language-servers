@@ -204,7 +204,10 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
             const after = fileContent.substring(endIndex)
             // A restored line can end up next to other text, such as an emoji that makes a kept U+FE0F stay in the
             // sanitizeInput form. So no line of this diff keeps characters when they change that form of the file.
-            if (sanitizeInput(before + restored.text + after) === sanitizeInput(before + normalizedNewStr + after)) {
+            if (
+                restored.restoredLines.length > 0 &&
+                sanitizeInput(before + restored.text + after) === sanitizeInput(before + normalizedNewStr + after)
+            ) {
                 replacement = restored.text
                 restoredLineCount += restored.restoredLines.length
             }
