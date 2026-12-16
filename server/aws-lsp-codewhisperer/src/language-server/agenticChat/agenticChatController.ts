@@ -133,6 +133,7 @@ import {
     sanitizeInput,
     sanitizeRequestInput,
     createLineRestorer,
+    hasRemovedCharacters,
 } from '../../shared/utils'
 import { getCodeWhispererLanguageIdFromPath } from '../../shared/languageDetection'
 import { HELP_MESSAGE, loadingMessage } from '../chat/constants'
@@ -5346,8 +5347,10 @@ export class AgenticChatController implements ChatHandlers {
         const requestId = response.$metadata.requestId!
         const chatEventParser = new ChatEventParser(requestId, metric, this.#features.logging)
         // The model reads the selection without invisible characters.
-        // createLineRestorer says which lines get them back.
-        const restorer = selectedLines ? createLineRestorer(selectedLines) : undefined
+        // createLineRestorer says which lines get them back. Without such characters, every line of the selection is
+        // its own shown form, so no line would change.
+        const restorer =
+            selectedLines && hasRemovedCharacters(selectedLines) ? createLineRestorer(selectedLines) : undefined
         const restoreLines = (result: Result<ChatResultWithMetadata, string>, partial: boolean) => {
             const chatResult = result.success ? result.data.chatResult : undefined
             if (restorer && chatResult?.body) {

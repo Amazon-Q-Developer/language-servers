@@ -3031,6 +3031,20 @@ describe('AgenticChatController', () => {
 
                 assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"')
             })
+
+            it('need no restorer when the selection has no invisible characters', async () => {
+                const restorer = sinon.spy(sharedUtils, 'createLineRestorer')
+
+                const result = await runInlineChat(['const n = 1\nconst m = 3'], 1, [
+                    { range: { start: { line: 3, character: 0 }, end: { line: 4, character: 11 } } },
+                ])
+
+                assert.strictEqual((result as InlineChatResult).body, 'const n = 1\nconst m = 3')
+                sinon.assert.notCalled(restorer)
+                // A selection with such characters gets one
+                await runInlineChat(['const who = "👩💻"'])
+                sinon.assert.calledOnce(restorer)
+            })
         })
 
         describe('#extractDocumentContext', () => {
