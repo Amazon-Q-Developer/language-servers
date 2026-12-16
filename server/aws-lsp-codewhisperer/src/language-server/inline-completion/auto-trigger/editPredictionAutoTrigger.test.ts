@@ -12,6 +12,7 @@ import { Logging, Position } from '@aws/language-server-runtimes/server-interfac
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { CursorTracker } from '../tracker/cursorTracker'
 import { RecentEditTracker } from '../tracker/codeEditTracker'
+import { inferTriggerChar } from '../utils/triggerUtils'
 import { TestScenarios, EditTrackingScenarios, splitCodeAtPosition } from './EditPredictionAutoTriggerTestConstants'
 
 // Debug logger for tests
@@ -911,6 +912,113 @@ LIMIT 10;`
             ]) {
                 assert.ok(featuresLine.includes(expected), `The log line does not hold ${JSON.stringify(expected)}`)
             }
+        })
+
+        /**
+         * Calls inferTriggerChar for a document change that inserts `insertedText`, then the EditClassifier constructor
+         * and shouldTriggerEdits, which runs score, in the order that the edit completion handler calls them. The cursor
+         * is at the end of `leftContent`. Returns the trigger text, every logged line and the features of the line that
+         * score logs.
+         */
+        function scoreAndLog(leftContent: string, insertedText: string) {
+            const leftLines = leftContent.split('\n')
+            const document = TextDocument.create('file:///test.java', 'java', 1, `${leftContent}\n}`)
+            const fileContext = new ClientFileContextClss({
+                textDocument: document,
+                position: Position.create(leftLines.length - 1, leftLines[leftLines.length - 1].length),
+                inferredLanguageId: 'java',
+                workspaceFolder: undefined,
+            })
+            assert.strictEqual(fileContext.leftFileContent, leftContent)
+            const triggerChar = inferTriggerChar(fileContext, {
+                textDocument: { uri: document.uri, version: 2 },
+                contentChanges: [{ text: insertedText }],
+            })
+            const logging = {
+                error: sinon.stub(),
+                warn: sinon.stub(),
+                info: sinon.stub(),
+                log: sinon.stub(),
+                debug: sinon.stub(),
+            }
+
+            new EditClassifier(
+                {
+                    fileContext,
+                    triggerChar,
+                    recentEdits: {
+                        isUtg: false,
+                        isProcessTimeout: false,
+                        supplementalContextItems: [
+                            {
+                                filePath: document.uri,
+                                content: `--- file:///test.java\n+++ file:///test.java\n@@ -1 +1 @@\n-class B {\n+class A {`,
+                            },
+                        ],
+                        contentsLength: 0,
+                        latency: 0,
+                        strategy: 'recentEdits',
+                    },
+                    recentDecisions: [],
+                },
+                logging
+            ).shouldTriggerEdits()
+
+            const loggedLines = Object.values(logging).flatMap(stub =>
+                stub.getCalls().map(call => call.args.map(String).join(' '))
+            )
+            const scoreLines = loggedLines.filter(line => line.startsWith('classifier:'))
+            assert.strictEqual(scoreLines.length, 1)
+            const features = JSON.parse(
+                scoreLines[0].split('@@features@@')[1].split('@@linear combination of features@@')[0]
+            )
+            return { triggerChar, loggedLines, features }
+        }
+
+        it('logs the length in place of a keyword or a trigger text that is not a key of its coefficient table', function () {
+            const keywordMarker = 'KEYWORDMARKER'
+            const insertedText = 'pasted INSERTEDMARKER text'
+
+            const { triggerChar, loggedLines, features } = scoreAndLog(
+                `class A {\n    int x = ${keywordMarker}`,
+                insertedText
+            )
+
+            // The whole inserted text is the trigger text
+            assert.strictEqual(triggerChar, insertedText)
+            for (const line of loggedLines) {
+                assert.ok(!line.includes(keywordMarker), `A log line holds the keyword: ${line}`)
+                assert.ok(!line.includes('INSERTEDMARKER'), `A log line holds the trigger text: ${line}`)
+            }
+            assert.deepStrictEqual(features.keyword, { length: keywordMarker.length })
+            assert.deepStrictEqual(features.lastCharacter, { length: insertedText.length })
+            // The same features, in the same order
+            assert.deepStrictEqual(Object.keys(features), [
+                'lastCharacter',
+                'lastLineLength',
+                'leftContextLineCount',
+                'rightContextLineCount',
+                'normalizedEditHistory',
+                'language',
+                'userAR',
+                'keyword',
+            ])
+        })
+
+        it('logs a keyword and a trigger character that are keys of their coefficient tables', function () {
+            const { triggerChar, features } = scoreAndLog('class A {\n    int f() {\n        return', '(')
+
+            assert.strictEqual(triggerChar, '(')
+            assert.strictEqual(features.keyword, 'return')
+            assert.strictEqual(features.lastCharacter, '(')
+        })
+
+        it('logs the length of a keyword or a trigger text that is an inherited object property, such as constructor', function () {
+            const { triggerChar, features } = scoreAndLog('class A {\n    constructor', 'toString')
+
+            assert.strictEqual(triggerChar, 'toString')
+            assert.deepStrictEqual(features.keyword, { length: 'constructor'.length })
+            assert.deepStrictEqual(features.lastCharacter, { length: 'toString'.length })
         })
     })
 })

@@ -295,12 +295,19 @@ export class EditClassifier {
 
         const probability = sigmoid(logit)
 
+        // A keyword or a last character that is a key of its coefficient table is one of a fixed set of values. Any
+        // other value can hold text of the user's file, so only its length is logged.
+        const loggedFeatures = {
+            ...this.features,
+            lastCharacter: Object.hasOwn(lastCharCoefficients, lastChar) ? lastChar : { length: lastChar.length },
+            keyword: Object.hasOwn(keyWordCoefficients, kw) ? kw : { length: kw.length },
+        }
         this.logging.log(`classifier:
 "logit": ${logit},
 "probability": ${probability},
 "threshold": ${EditClassifier.THRESHOLD},
 @@features@@ 
-${JSON.stringify(this.features, undefined, 2)}
+${JSON.stringify(loggedFeatures, undefined, 2)}
 @@linear combination of features@@
 ${JSON.stringify(
     {
