@@ -158,9 +158,15 @@ export class FsWrite {
                     if (!readExisting) {
                         return content
                     }
-                    const restored = createLineRestorer(existing)(content)
+                    // A byte-order mark at the start belongs to the file, not to its first line, so the written text
+                    // starts with it too
+                    const BOM = '\uFEFF'
+                    const hadBom = existing.startsWith(BOM)
+                    const withoutBom = hadBom ? existing.slice(1) : existing
+                    const withBom = (text: string) => (hadBom && !text.startsWith(BOM) ? BOM + text : text)
+                    const restored = createLineRestorer(withoutBom)(content)
                     restoredLines = restored.restoredLines
-                    return restored.text
+                    return withBom(restored.text)
                 },
                 { create: true, readExisting },
                 this.logging

@@ -390,6 +390,56 @@ describe('FsWrite Tool', function () {
                 'x = "a\u200Bb"\n'
             )
         })
+
+        describe('when the file starts with a byte-order mark', function () {
+            const plain = '\uFEFFimport os\nx = 1\n'
+            // A file whose last line also has a character that the model does not see
+            const zeroWidth = '\uFEFFimport os\nx = "a\u200Bb"\n'
+            // The offsets of each U+FEFF in `text`
+            const marks = (text: string) => [...text.matchAll(/\uFEFF/g)].map(match => match.index)
+
+            async function createOver(fileContent: string, fileText: string) {
+                return create(fileText, await tempFolder.write('bom.py', fileContent))
+            }
+
+            it('writes it at the start and nowhere else when fileText adds a line above the old first line', async function () {
+                const written = await createOver(plain, '# header\nimport os\nx = 1\n')
+
+                assert.strictEqual(written.indexOf('\uFEFF', 1), -1)
+                assert.ok(written.startsWith('\uFEFF'))
+                assert.strictEqual(written, '\uFEFF# header\nimport os\nx = 1\n')
+                assert.strictEqual(
+                    await createOver(zeroWidth, '# header\nimport os\nx = "ab"\n'),
+                    '\uFEFF# header\nimport os\nx = "a\u200Bb"\n'
+                )
+            })
+
+            it('writes it once, at the start, when fileText repeats the old first line', async function () {
+                for (const [fileContent, fileText, expected] of [
+                    [plain, 'import os\nimport os\nx = 1\n', '\uFEFFimport os\nimport os\nx = 1\n'],
+                    [zeroWidth, 'import os\nimport os\nx = "ab"\n', '\uFEFFimport os\nimport os\nx = "a\u200Bb"\n'],
+                ]) {
+                    const written = await createOver(fileContent, fileText)
+
+                    assert.deepStrictEqual(marks(written), [0])
+                    assert.strictEqual(written, expected)
+                }
+            })
+
+            it('keeps it at the start, and only there, when the first line stays in place', async function () {
+                // The first line as it was, and the first line changed
+                for (const [fileContent, fileText, expected] of [
+                    [plain, 'import os\nx = 2\n', '\uFEFFimport os\nx = 2\n'],
+                    [zeroWidth, 'import os\nx = "ab"\ny = 2\n', '\uFEFFimport os\nx = "a\u200Bb"\ny = 2\n'],
+                    [plain, 'import sys\nx = 1\n', '\uFEFFimport sys\nx = 1\n'],
+                ]) {
+                    const written = await createOver(fileContent, fileText)
+
+                    assert.deepStrictEqual(marks(written), [0])
+                    assert.strictEqual(written, expected)
+                }
+            })
+        })
     })
 
     describe('handleAppend', function () {
