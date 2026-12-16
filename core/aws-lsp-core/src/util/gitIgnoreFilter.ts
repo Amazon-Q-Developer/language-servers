@@ -17,8 +17,9 @@ export class GitIgnoreFilter {
 
     /**
      * @param rootPath Not used: each .gitignore file applies to the folder that contains it.
-     * @param gitIgnoreFiles Absolute paths of the .gitignore files to apply. build rejects a relative path. Each file
-     * applies to its normalized folder: `/r/sub/../.gitignore` applies to `/r`.
+     * @param gitIgnoreFiles Absolute paths of the .gitignore files to apply. build rejects a relative path and a file
+     * that is not named `.gitignore`, such as `.git/info/exclude`. Each file applies to its normalized folder:
+     * `/r/sub/../.gitignore` applies to `/r`.
      */
     public static async build(
         rootPath: string,
@@ -30,6 +31,9 @@ export class GitIgnoreFilter {
         for (const file of gitIgnoreFiles) {
             if (!path.isAbsolute(file)) {
                 throw new Error('GitIgnoreFilter requires absolute .gitignore paths')
+            }
+            if (path.basename(file) !== '.gitignore') {
+                throw new Error('GitIgnoreFilter requires files named .gitignore')
             }
             const fileContent = await workspace.fs.readFile(file)
             const gitIgnoreAcceptor = parser.compile(fileContent)

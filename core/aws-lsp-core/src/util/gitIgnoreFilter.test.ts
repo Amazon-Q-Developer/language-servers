@@ -95,6 +95,21 @@ describe('GitIgnoreFilter', () => {
         })
     })
 
+    it('rejects an ignore file that is not named .gitignore', async () => {
+        for (const ignoreFile of [
+            inRoot('.git', 'info', 'exclude'),
+            inRoot('.gitignore_global'),
+            inRoot('exclude.gitignore'),
+        ]) {
+            // The workspace can read the file, so only the name check can make build reject
+            const workspace = workspaceWith({ [ignoreFile]: '*.cs\n' })
+
+            await assert.rejects(GitIgnoreFilter.build(rootPath, [ignoreFile], workspace), {
+                message: 'GitIgnoreFilter requires files named .gitignore',
+            })
+        }
+    })
+
     it('throws an error for a relative path to filter', async () => {
         const workspace = workspaceWith({ [inRoot('.gitignore')]: '*.cs\n' })
         const gitIgnoreFilter = await GitIgnoreFilter.build(rootPath, [inRoot('.gitignore')], workspace)
