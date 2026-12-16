@@ -156,7 +156,7 @@ export class CsharpDependencyGraph extends DependencyGraph {
     // filters out gitIgnored and non-c# files
     async filterFiles(rootPath: string, files: string[]): Promise<string[]> {
         const gitAllowedFiles = await this.filterOutGitIgnoredFiles(rootPath, files)
-        return gitAllowedFiles.filter(f => f.match(/.*.cs$/gi))
+        return gitAllowedFiles.filter(f => /\.cs$/i.test(f))
     }
 
     // Payload Size for C#: 1MB

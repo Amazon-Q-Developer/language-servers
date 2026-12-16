@@ -533,6 +533,19 @@ namespace Amazon.Toolkit.Demo {
                                 name: 'ignoredFile1.cs',
                                 path: path.join(projectPathUri, 'src'),
                             },
+                            // Names that end with "cs" but not with ".cs"
+                            {
+                                isFile: () => true,
+                                isDirectory: () => false,
+                                name: 'invite.ics',
+                                path: path.join(projectPathUri, 'src'),
+                            },
+                            {
+                                isFile: () => true,
+                                isDirectory: () => false,
+                                name: 'topics',
+                                path: path.join(projectPathUri, 'src'),
+                            },
                         ]
                     case path.join(projectPathUri, 'src', 'bin'):
                         return [
@@ -604,13 +617,13 @@ bld/
 
             const kept = await csharpDependencyGraph.filterOutGitIgnoredFiles(projectPathUri, allFiles)
 
-            assert.strictEqual(allFiles.length, 6)
-            assert.strictEqual(kept.length, 4)
+            assert.strictEqual(allFiles.length, 8)
+            assert.strictEqual(kept.length, 6)
             const gitIgnoreLogs = mockedLogging.debug
                 .getCalls()
                 .map(call => String(call.args[0]))
                 .filter(message => message.includes('.gitignore'))
-            assert.deepStrictEqual(gitIgnoreLogs, ['.gitignore files applied: 1; files excluded: 2 of 6'])
+            assert.deepStrictEqual(gitIgnoreLogs, ['.gitignore files applied: 1; files excluded: 2 of 8'])
         })
     })
 })
