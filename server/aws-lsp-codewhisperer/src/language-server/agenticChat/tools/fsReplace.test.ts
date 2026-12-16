@@ -514,9 +514,9 @@ describe('FsReplace Tool', function () {
                 ])
             })
 
-            it('keeps no character on a line that newStr moves to where that character would show', async function () {
-                // The moved line has a U+FE0F that is removed where it was; after the warning sign, or before the U+20E3,
-                // it would belong to an emoji
+            it('keeps no character on a line whose new neighbors would make that character show', async function () {
+                // The line has a U+FE0F that is removed where it was; after the warning sign (the line moves up), or
+                // before the U+20E3 (the line after it goes), it would belong to an emoji
                 for (const [fileText, oldStr, newStr, expected] of [
                     ['\u26A0X\n\uFE0F\u200Babc', 'X\nabc', 'abc', '\u26A0abc'],
                     ['a\u200B1\uFE0F\nX\u20E3', 'a1\nX', 'a1', 'a1\u20E3'],

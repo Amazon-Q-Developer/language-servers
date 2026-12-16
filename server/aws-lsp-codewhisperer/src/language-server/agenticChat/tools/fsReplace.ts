@@ -171,7 +171,10 @@ export class FsReplace {
     }
 }
 
-/** The new file content, and the number of lines of the new text that createLineRestorer changed */
+/**
+ * The new file content, and the sum over the diffs of the number of lines of each diff's new text that got back
+ * characters that are not shown (a line that two diffs restore counts twice)
+ */
 const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
     let restoredLineCount = 0
     // Detect line ending from oldContent (CRLF, LF, or CR)
