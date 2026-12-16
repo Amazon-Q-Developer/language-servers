@@ -94,7 +94,10 @@ async function fetchSchema(
         result = await fetchAllowedSchema(url, defaultSchemaUri, allowedSchemaHosts)
     } catch (error) {
         if (error instanceof SchemaUrlNotAllowedError) {
-            // A refused URL gives no schema, the same as a document without a `$schema`. The reason is in the console.
+            // A refused URL gives an empty schema and no warning on the document. The reason is in the console.
+            // This is not the same as a document with no `$schema`: the library lets a document's `$schema` replace the
+            // default schema, so a document whose `$schema` is refused is not validated at all. A refused `$ref` to
+            // another file makes the library report that `$ref` as unresolved and skip the rest of that schema.
             return '{}'
         }
         throw error

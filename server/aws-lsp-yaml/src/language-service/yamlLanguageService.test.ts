@@ -158,15 +158,58 @@ describe('YamlLanguageService schema loading', () => {
         assert.ok(fetchStub.callCount >= 2, `fetched ${fetchStub.callCount} time(s)`)
     })
 
-    it('shows no warning for a refused $schema, the same as a document with no $schema', async () => {
-        const plain = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, undefined)
+    it('does not fall back to the default schema when the $schema is refused, and shows no warning', async () => {
+        // A default that reports an error for any document without a "b", so the two cases differ.
+        fetchStub.callsFake(async () => schemaResponse({ type: 'object', required: ['b'] }))
+
+        const withoutSchema = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, undefined)
         const refused = await validateWithSchema(
             { defaultSchemaUri: DEFAULT_SCHEMA_URI },
             'https://other.example.net/schema.json'
         )
 
-        assert.deepStrictEqual(refused, plain)
+        assert.deepStrictEqual(
+            withoutSchema.map(d => d.message),
+            ['Missing property "b".']
+        )
+        assert.deepStrictEqual(refused, [])
         assert.ok(!fetchedUrls(fetchStub).includes('https://other.example.net/schema.json'))
+    })
+
+    describe('a default whose path needs one spelling', () => {
+        const AT_DEFAULT = 'https://cdn.example.com/npm/@scope/pkg@1.0.0/schema/default.json'
+
+        it('loads a modeline $schema equal to the default, and an in-folder $ref', async () => {
+            const part = 'https://cdn.example.com/npm/@scope/pkg@1.0.0/schema/part.json'
+            fetchStub.callsFake(async (url: string) =>
+                schemaResponse(
+                    String(url).endsWith('/part.json')
+                        ? { type: 'string' }
+                        : { type: 'object', required: ['b'], properties: { a: { $ref: part } } }
+                )
+            )
+
+            const viaSchemaLine = await validateWithSchema({ defaultSchemaUri: AT_DEFAULT }, AT_DEFAULT)
+            const viaRef = await validateWithSchema({ defaultSchemaUri: AT_DEFAULT }, undefined)
+
+            assert.ok(
+                viaSchemaLine.some(d => d.message === 'Missing property "b".'),
+                JSON.stringify(viaSchemaLine)
+            )
+            assert.ok(
+                viaRef.some(d => d.message === 'Missing property "b".'),
+                JSON.stringify(viaRef)
+            )
+        })
+
+        it('does not load a $schema of another folder next to such a default', async () => {
+            await validateWithSchema(
+                { defaultSchemaUri: AT_DEFAULT },
+                'https://cdn.example.com/npm/@other/pkg@1.0.0/x.json'
+            )
+
+            assert.strictEqual(fetchStub.callCount, 0)
+        })
     })
 
     it('gives a clean document with no fetch when the default schema is empty', async () => {

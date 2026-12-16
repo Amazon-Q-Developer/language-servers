@@ -70,7 +70,9 @@ describe('JsonLanguageService schema loading', () => {
 
             await service.doValidation(jsonDocument({ $schema: schemaUrl, a: 1 }))
 
-            assert.ok(!fetchedUrls(fetchStub).includes(schemaUrl))
+            // The library rewrites the URL before asking for it, so look at the count, not at the raw string. The
+            // document's $schema replaces the default schema, so nothing at all is requested.
+            assert.strictEqual(fetchStub.callCount, 0, fetchedUrls(fetchStub).join(' '))
         })
     }
 
@@ -147,31 +149,104 @@ describe('JsonLanguageService schema loading', () => {
         assert.strictEqual(fetchStub.callCount, 0)
     })
 
-    it('refuses a redirect (fetch rejects) and does not use a body', async () => {
+    it('shows a load failure when the request is refused by a redirect', async () => {
         fetchStub.callsFake(async () => {
             throw new TypeError('fetch failed: unexpected redirect')
         })
-        await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, undefined)
 
-        assert.strictEqual(fetchStub.firstCall.args[1].redirect, 'error')
-    })
-
-    it('does not use the body of a failed response (404) as the schema', async () => {
-        fetchStub.callsFake(async () => new Response('{"type":"string"}', { status: 404 }))
         const diagnostics = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, undefined)
 
-        assert.ok(!diagnostics.some(d => /string/i.test(d.message)), JSON.stringify(diagnostics))
+        assert.strictEqual(fetchStub.firstCall.args[1].redirect, 'error')
+        assert.ok(
+            diagnostics.some(d => d.message.includes(DEFAULT_SCHEMA_URI)),
+            JSON.stringify(diagnostics)
+        )
     })
 
-    it('shows no warning for a refused $schema, the same as a document with no $schema', async () => {
-        const plain = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, undefined)
+    it('shows a load failure, not the body, for a failed response (404)', async () => {
+        fetchStub.callsFake(async () => new Response('{"type":"string"}', { status: 404 }))
+
+        const diagnostics = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, undefined)
+
+        assert.ok(
+            diagnostics.some(d => d.message.includes(DEFAULT_SCHEMA_URI)),
+            JSON.stringify(diagnostics)
+        )
+        assert.ok(!diagnostics.some(d => /Expected "string"/.test(d.message)), JSON.stringify(diagnostics))
+    })
+
+    it('does not fall back to the default schema when the $schema is refused, and shows no warning', async () => {
+        // A default that reports an error for any document without a "b", so the two cases differ.
+        const requireB = { type: 'object', required: ['b'] }
+        fetchStub.callsFake(async () => schemaResponse(requireB))
+
+        const withoutSchema = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, undefined)
         const refused = await validateWithSchema(
             { defaultSchemaUri: DEFAULT_SCHEMA_URI },
             'https://other.example.net/schema.json'
         )
 
-        assert.deepStrictEqual(refused, plain)
+        assert.deepStrictEqual(
+            withoutSchema.map(d => d.message),
+            ['Missing property "b".']
+        )
+        assert.deepStrictEqual(refused, [])
         assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+    })
+
+    it('reports a refused cross-file $ref as unresolved and skips the rest of that schema', async () => {
+        const schema = {
+            type: 'object',
+            properties: { a: { $ref: 'https://other.example.net/x.json#/definitions/A' }, b: { type: 'string' } },
+        }
+        fetchStub.callsFake(async () => schemaResponse(schema))
+        const service = new JsonLanguageService({ defaultSchemaUri: DEFAULT_SCHEMA_URI })
+
+        const diagnostics = await service.doValidation(jsonDocument({ a: 1, b: 2 }))
+
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+        assert.deepStrictEqual(
+            diagnostics.map(d => d.message),
+            ["$ref '/definitions/A' in 'https://other.example.net/x.json' can not be resolved."]
+        )
+    })
+
+    describe('a default whose path needs one spelling', () => {
+        const AT_DEFAULT = 'https://cdn.example.com/npm/@scope/pkg@1.0.0/schema/default.json'
+        const PLUS_DEFAULT = 'https://cdn.example.com/v1+beta/schema/default.json'
+
+        for (const defaultUri of [AT_DEFAULT, PLUS_DEFAULT]) {
+            it(`loads the default, an in-folder $ref and a $schema equal to the default: ${defaultUri}`, async () => {
+                const folder = defaultUri.slice(0, defaultUri.lastIndexOf('/') + 1)
+                const requireB = { type: 'object', required: ['b'], properties: { a: { $ref: `${folder}part.json` } } }
+                fetchStub.callsFake(async (url: string) =>
+                    schemaResponse(url.endsWith('/part.json') ? { type: 'string' } : requireB)
+                )
+
+                const viaDefault = await validateWithSchema({ defaultSchemaUri: defaultUri }, undefined)
+                const viaSchemaLine = await validateWithSchema({ defaultSchemaUri: defaultUri }, defaultUri)
+
+                // The document is {a: 1}: "b" is missing, and "a" is checked against the in-folder $ref.
+                const expected = ['Missing property "b".', 'Incorrect type. Expected "string".']
+                assert.deepStrictEqual(
+                    viaDefault.map(d => d.message),
+                    expected
+                )
+                assert.deepStrictEqual(
+                    viaSchemaLine.map(d => d.message),
+                    expected
+                )
+            })
+        }
+
+        it('does not load a $schema of another folder next to such a default', async () => {
+            await validateWithSchema(
+                { defaultSchemaUri: AT_DEFAULT },
+                'https://cdn.example.com/npm/@other/pkg@1.0.0/x.json'
+            )
+
+            assert.strictEqual(fetchStub.callCount, 0)
+        })
     })
 
     it('shows no diagnostics for a refused $schema when the default schema is empty', async () => {

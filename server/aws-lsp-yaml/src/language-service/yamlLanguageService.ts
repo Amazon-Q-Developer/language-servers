@@ -105,7 +105,9 @@ export class YamlLanguageService implements AwsLanguageService {
             return content
         } catch (error) {
             if (error instanceof SchemaUrlNotAllowedError) {
-                // A refused URL gives no schema, the same as a document without a schema. The reason is in the console.
+                // A refused URL gives an empty schema and no warning on the document. The reason is in the console.
+                // This is not the same as a document with no schema line: a document's own `$schema` replaces the
+                // default schema, so a document whose `$schema` is refused is not validated at all.
                 return '{}'
             }
             this.schemaLoadFailed = true

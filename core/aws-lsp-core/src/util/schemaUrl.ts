@@ -1,25 +1,33 @@
 /**
  * Rules for the built-in schema loaders of the JSON and YAML language services, and for hosts that want the same
  * restriction on their own resolver. A schema URL is loaded only if it is the default schema itself or an https
- * file under the default schema's folder, so a `$schema` or `$ref` written in an edited document cannot make
- * requests to other hosts or to other files on a shared host.
+ * file under the default schema's folder (subfolders included), so a `$schema` or `$ref` written in an edited
+ * document cannot make requests to other hosts or to other files on a shared host.
  *
- * Only https is ever loaded. A default schema that is not https (http:, file:, a name, or '') allows nothing.
- * That is deliberate and is not widened: a host that needs it passes a `uriResolver`.
+ * Only https is ever loaded. A default schema that is not https (http:, file:, a name, or '') allows nothing, except
+ * the hosts in `allowedSchemaHosts` and the built-in meta-schemas. That is deliberate and is not widened: a host that
+ * needs more passes a `uriResolver`.
  * A host can also pass `allowedSchemaHosts` (https host names, exact match, no wildcards, default port only) to
  * allow every https URL on those hosts. This is the way to keep remote `$schema` working when the default schema
  * is '' (nothing is loaded without it). Name only hosts that serve schemas of one owner: a shared host such as
  * raw.githubusercontent.com lets anyone publish a schema.
  *
- * A refused URL is not an error for the user: the services resolve it to an empty schema, so the document looks like
- * one with no `$schema`. The reason goes to the console once (see warnRefusedSchema).
- * Redirects are not followed (`redirect: 'error'`), so an allowed host that answers 3xx fails to load. List the final
- * host of a redirect instead (json.schemastore.org answers 301 to www.schemastore.org).
+ * A refused URL is not an error for the user: the services resolve it to an empty schema, with no warning on the
+ * document, and the reason goes to the console once (see warnRefusedSchema). An empty schema is not the same as no
+ * schema. A document whose own `$schema` is refused is not validated at all: the libraries let a document's `$schema`
+ * replace the default schema, so it does not fall back to the default. A refused `$ref` to another file inside a
+ * schema that did load makes the library report that `$ref` as unresolved at the start of the document and skip the
+ * rest of that schema's checks.
+ * Redirects are not followed (`redirect: 'error'`), so an allowed URL that answers 3xx fails to load. Writing the
+ * redirecting host in the list does not help: write the final URL in `$schema` or `defaultSchemaUri` and list that
+ * host (json.schemastore.org answers 301 to www.schemastore.org).
  * The check and the request must use one string. Parsers disagree on odd input (a backslash ends the host for the
  * WHATWG URL parser, but vscode-uri and url.parse read on to the next slash), so a URL with a backslash, a tab, a new
  * line, a space or another control character is refused, and the URL that is requested is the one the check approved
- * in its canonical form (`canonicalSchemaUrl`), never the raw string.
- * A default schema URL with no folder (`https://h.example/`) allows every path on its origin.
+ * in its canonical form. `isAllowedSchemaUrl` only answers yes or no: a host that writes its own resolver must call
+ * `canonicalSchemaUrl` and request the string it returns, never the raw input.
+ * A default schema at the root of its site (`https://h.example/schema.json`, or just `https://h.example/`) allows
+ * every path on that site.
  * The JSON language service serves the JSON Schema meta-schemas that vscode-json-languageservice ships (draft-04 and
  * draft-07) with no request, under their http and https forms, with or without the trailing `#` (builtInMetaSchema).
  * Draft 2019-09 and 2020-12 are not shipped, so they are refused like any other URL. The YAML service has no
@@ -63,6 +71,10 @@ export function canonicalSchemaUrl(
     return canonical.href
 }
 
+/**
+ * Whether a schema URL may be loaded. This only answers yes or no. A caller that makes the request itself must request
+ * the string `canonicalSchemaUrl` returns for the same input, not the input.
+ */
 export function isAllowedSchemaUrl(
     url: string,
     defaultSchemaUri: string | undefined,
@@ -84,12 +96,31 @@ export function isAllowedSchemaUrl(
     if (!allowed || requested.origin !== allowed.origin) {
         return false
     }
+    // The language services pass `$ref` and `$schema` URLs through vscode-uri, which writes `@ + : = , ; ! $ & ( ) * '`
+    // in a path as %XX. Compare both sides in one spelling, so a default whose folder holds one of these still matches.
+    const requestedPath = comparablePath(requested.pathname)
+    const allowedPath = comparablePath(allowed.pathname)
+    // The default schema itself always loads, even if its own path holds an encoded separator.
+    if (requestedPath === allowedPath) {
+        return true
+    }
     // Some hosts, raw.githubusercontent.com among them, decode these and resolve the path again.
     if (/%2f|%5c/i.test(requested.pathname)) {
         return false
     }
-    const folder = allowed.pathname.slice(0, allowed.pathname.lastIndexOf('/') + 1)
-    return requested.pathname === allowed.pathname || requested.pathname.startsWith(folder)
+    const folder = allowedPath.slice(0, allowedPath.lastIndexOf('/') + 1)
+    return requestedPath.startsWith(folder)
+}
+
+// Characters that vscode-uri percent-encodes in a path although they do not change its meaning.
+const EQUIVALENT_ESCAPES = "!$&'()*+,:;=@"
+
+/** One spelling of a path: the escapes above are written as the character, every other escape in upper case. */
+function comparablePath(pathname: string): string {
+    return pathname.replace(/%[0-9a-f]{2}/gi, escape => {
+        const character = String.fromCharCode(parseInt(escape.slice(1), 16))
+        return EQUIVALENT_ESCAPES.includes(character) ? character : escape.toUpperCase()
+    })
 }
 
 const META_SCHEMA_ALIASES: Record<string, string> = {

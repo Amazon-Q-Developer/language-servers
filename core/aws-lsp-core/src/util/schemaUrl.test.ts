@@ -124,6 +124,30 @@ describe('fetchAllowedSchema', function () {
         assert.ok(fetchStub.firstCall.args[1].signal instanceof AbortSignal)
     })
 
+    it('aborts the request after 60 seconds', async function () {
+        const clock = sinon.useFakeTimers()
+        try {
+            let signal: AbortSignal | undefined
+            fetchStub.callsFake((_url: string, init: RequestInit) => {
+                signal = init.signal as AbortSignal
+                return new Promise((_resolve, reject) => {
+                    signal!.addEventListener('abort', () => reject(new Error('aborted')))
+                })
+            })
+
+            const pending = fetchAllowedSchema(DEFAULT_SCHEMA_URI, DEFAULT_SCHEMA_URI)
+            // Let the request start, then move the clock to just before and just after the limit.
+            await clock.tickAsync(59_000)
+            assert.strictEqual(signal!.aborted, false)
+            await clock.tickAsync(1_000)
+
+            assert.strictEqual(signal!.aborted, true)
+            await assert.rejects(pending, /aborted/)
+        } finally {
+            clock.restore()
+        }
+    })
+
     it('works where AbortSignal.timeout is not available', async function () {
         fetchStub.resolves(new Response('{}'))
         const original = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout')
@@ -208,19 +232,26 @@ describe('fetchAllowedSchema', function () {
         await assert.rejects(fetchAllowedSchema(DEFAULT_SCHEMA_URI, DEFAULT_SCHEMA_URI), /Schema too large/)
     })
 
-    it('fails when an allowed URL redirects', async function () {
-        const server = http.createServer((_req, res) => {
-            res.writeHead(302, { Location: 'https://other.example.net/x.json' })
-            res.end()
+    it('fails when an allowed URL redirects, and never requests the redirect target', async function () {
+        const hits: string[] = []
+        const server = http.createServer((req, res) => {
+            hits.push(req.url ?? '')
+            if (req.url === '/start') {
+                res.writeHead(302, { Location: '/target' })
+                res.end()
+            } else {
+                res.writeHead(200)
+                res.end('{"type":"object"}')
+            }
         })
         await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
         try {
             const port = (server.address() as AddressInfo).port
             // Send the request with the loader's own options to a local http server, since tests have no https host.
-            fetchStub.callsFake((_url: string, init: RequestInit) => realFetch(`http://127.0.0.1:${port}/`, init))
+            fetchStub.callsFake((_url: string, init: RequestInit) => realFetch(`http://127.0.0.1:${port}/start`, init))
 
             await assert.rejects(fetchAllowedSchema(DEFAULT_SCHEMA_URI, DEFAULT_SCHEMA_URI))
-            assert.strictEqual(fetchStub.callCount, 1)
+            assert.deepStrictEqual(hits, ['/start'])
         } finally {
             server.close()
         }
@@ -336,6 +367,84 @@ describe('canonicalSchemaUrl', function () {
         } finally {
             fetchStub.restore()
             warnStub.restore()
+        }
+    })
+})
+
+describe('default schemas whose path needs one spelling', function () {
+    // vscode-uri writes `@ + : = , ; ! $ & ( ) * '` in a path as %XX before the services ask for a `$ref` or `$schema`.
+    const viaVscodeUri = (value: string) => URI.parse(value).toString()
+    const SAM =
+        'https://raw.githubusercontent.com/aws/serverless-application-model/main/samtranslator/validator/sam_schema/schema.json'
+    const WITH_AT = 'https://cdn.example.com/npm/@scope/pkg@1.0.0/schema/default.json'
+    const WITH_PLUS = 'https://cdn.example.com/v1+beta/schema/default.json'
+    const WITH_SEPARATOR =
+        'https://gitlab.example.com/api/v4/projects/grp%2Fproj/repository/files/schema%2Fdefault.json/raw'
+    const folderOf = (value: string) => value.slice(0, value.lastIndexOf('/') + 1)
+
+    for (const defaultUri of [SAM, WITH_AT, WITH_PLUS]) {
+        it(`loads the default itself, and files in its folder, in either spelling: ${defaultUri}`, function () {
+            const part = `${folderOf(defaultUri)}part.json`
+            const nested = `${folderOf(defaultUri)}sub/part.json`
+            for (const url of [
+                defaultUri,
+                viaVscodeUri(defaultUri),
+                part,
+                viaVscodeUri(part),
+                nested,
+                viaVscodeUri(nested),
+            ]) {
+                assert.strictEqual(isAllowedSchemaUrl(url, defaultUri), true, url)
+                assert.ok(canonicalSchemaUrl(url, defaultUri), url)
+            }
+        })
+
+        it(`still refuses other folders, other hosts, ports and encoded separators: ${defaultUri}`, function () {
+            const folder = folderOf(defaultUri)
+            const origin = new URL(defaultUri).origin
+            for (const url of [
+                `${folder}../other/x.json`,
+                `${folder}%2e%2e/other/x.json`,
+                `${folder}a%2Fb.json`,
+                `${folder}a%5Cb.json`,
+                `${origin}/other-user/x.json`,
+                defaultUri.replace('https://', 'https://other.example.net/').replace(origin.slice(8), ''),
+                defaultUri.replace('https://', 'https://user@'),
+                `https://other.example.net${new URL(defaultUri).pathname}`,
+                `${origin}:8443${new URL(defaultUri).pathname}`,
+                `${folder}..\\x.json`,
+            ]) {
+                assert.strictEqual(isAllowedSchemaUrl(url, defaultUri), false, url)
+            }
+        })
+    }
+
+    it('requests the same string for the default as before for the SAM default (same cache key)', function () {
+        assert.strictEqual(canonicalSchemaUrl(SAM, SAM), SAM)
+        assert.strictEqual(canonicalSchemaUrl(viaVscodeUri(SAM), SAM), SAM)
+    })
+
+    it('loads a default whose own path holds an encoded separator, and nothing else with one', function () {
+        assert.strictEqual(isAllowedSchemaUrl(WITH_SEPARATOR, WITH_SEPARATOR), true)
+        assert.strictEqual(canonicalSchemaUrl(WITH_SEPARATOR, WITH_SEPARATOR), WITH_SEPARATOR)
+        // Only the exact default passes this way.
+        for (const url of [
+            WITH_SEPARATOR.replace('default.json', 'part.json'),
+            WITH_SEPARATOR.replace('schema%2Fdefault.json', 'schema%2Fdefault.json%2F..%2Fx'),
+            viaVscodeUri(WITH_SEPARATOR),
+            `${folderOf(WITH_SEPARATOR)}other%2Fx`,
+        ]) {
+            assert.strictEqual(isAllowedSchemaUrl(url, WITH_SEPARATOR), false, url)
+        }
+    })
+
+    it('fetches the default whose path holds an encoded separator', async function () {
+        const fetchStub = sinon.stub(globalThis, 'fetch').resolves(new Response('{}'))
+        try {
+            await fetchAllowedSchema(WITH_SEPARATOR, WITH_SEPARATOR)
+            assert.strictEqual(fetchStub.firstCall.args[0], WITH_SEPARATOR)
+        } finally {
+            fetchStub.restore()
         }
     })
 })
