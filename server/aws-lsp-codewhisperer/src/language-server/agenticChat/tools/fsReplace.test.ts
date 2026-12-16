@@ -493,6 +493,71 @@ describe('FsReplace Tool', function () {
                 ])
             })
 
+            it('does not count a line that a later diff changes', async function () {
+                const { output, keptLogs, content } = await replaceWithOutput('p = a\u200Bb\nq = 1\n', [
+                    { oldStr: 'p = ab\nq = 1', newStr: 'p = ab\nq = 2' },
+                    { oldStr: 'p = ab', newStr: 'p = AB' },
+                ])
+
+                assert.strictEqual(content, 'p = AB\nq = 2\n')
+                assert.strictEqual(output, 'File updated successfully')
+                assert.deepStrictEqual(keptLogs, [])
+            })
+
+            it('counts once a line that two diffs restore', async function () {
+                const { output, keptLogs, content } = await replaceWithOutput('p = a\u200Bb\nq = 1\nr = 2\n', [
+                    { oldStr: 'p = ab\nq = 1', newStr: 'p = ab\nq = 3' },
+                    { oldStr: 'p = ab\nq = 3\nr = 2', newStr: 'p = ab\nq = 3\nr = 4' },
+                ])
+
+                assert.strictEqual(content, 'p = a\u200Bb\nq = 3\nr = 4\n')
+                assert.strictEqual(
+                    output,
+                    'File updated successfully. 1 line of the new text kept characters that are not shown.'
+                )
+                assert.deepStrictEqual(keptLogs, [
+                    'fsReplace: 1 line of the new text kept characters that are not shown',
+                ])
+            })
+
+            it('finds a counted line where it moves when later diffs change the text around it', async function () {
+                const kept = 'File updated successfully. 1 line of the new text kept characters that are not shown.'
+                // In each row the first diff restores the line "b = xy" and adds a line after it
+                const restore = { oldStr: 'b = xy', newStr: 'b = xy\nc = 2' }
+                for (const [diffs, expected, output] of [
+                    // The second diff makes the first line longer. The third diff changes only the first line, which
+                    // now covers the offsets where the restored line was before the second diff
+                    [
+                        [restore, { oldStr: 'a = 1', newStr: 'a = 1000000' }, { oldStr: '1000000', newStr: '2' }],
+                        'a = 2\nb = x\u200By\nc = 2\n',
+                        kept,
+                    ],
+                    // The second diff makes the first line longer. The third diff changes the restored line where it is
+                    // now
+                    [
+                        [
+                            restore,
+                            { oldStr: 'a = 1', newStr: 'a = 10000000000' },
+                            { oldStr: 'b = xy', newStr: 'b = zz' },
+                        ],
+                        'a = 10000000000\nb = zz\nc = 2\n',
+                        'File updated successfully',
+                    ],
+                    // The second diff removes the first line, so its match ends where the restored line starts. The
+                    // third diff's match starts where the restored line ends. Both leave the restored line whole
+                    [
+                        [restore, { oldStr: 'a = 1\n', newStr: '' }, { oldStr: '\nc = 2', newStr: ' # x\nc = 3' }],
+                        'b = x\u200By # x\nc = 3\n',
+                        kept,
+                    ],
+                ] as const) {
+                    const result = await replaceWithOutput('a = 1\nb = x\u200By\n', [...diffs])
+
+                    assert.strictEqual(result.content, expected)
+                    assert.strictEqual(result.output, output)
+                }
+            })
+
             it('stays "File updated successfully" with no debug line when no line kept such characters', async function () {
                 const sanitizedMatch = await replaceWithOutput('let x = "a\uFEFFb"\nnext', [
                     { oldStr: 'x = "ab"', newStr: 'x = "c"' },

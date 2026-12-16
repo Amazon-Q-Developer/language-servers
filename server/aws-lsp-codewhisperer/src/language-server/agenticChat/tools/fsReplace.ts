@@ -172,11 +172,12 @@ export class FsReplace {
 }
 
 /**
- * The new file content, and the sum over the diffs of the number of lines of each diff's new text that got back
- * characters that are not shown (a line that two diffs restore counts twice)
+ * The new file content, and the number of lines of the diffs' new text that got back characters that are not shown
+ * and that the match of no later diff overlaps
  */
 const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
-    let restoredLineCount = 0
+    // The start and end in fileContent of each of those lines
+    let keptLines: { start: number; end: number }[] = []
     // Detect the line ending (CRLF, LF, or CR) of the file text as the model reads it, so a character that
     // sanitizeInput removes between \r and \n does not make the line ending \r
     const shownContent = hasRemovedCharacters(fileContent) ? sanitizeInput(fileContent) : fileContent
@@ -202,6 +203,7 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         // removed characters back. normalizedOldStr is the matched text without the characters that sanitizeInput
         // removes from the file text.
         let replacement = normalizedNewStr
+        let restoredLines: number[] = []
         if (!exactMatch) {
             const matched = fileContent.substring(startIndex, endIndex)
             const restored = createLineRestorer(matched, normalizedOldStr)(normalizedNewStr)
@@ -214,14 +216,34 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
                 sanitizeInput(before + restored.text + after) === sanitizeInput(before + normalizedNewStr + after)
             ) {
                 replacement = restored.text
-                restoredLineCount += restored.restoredLines.length
+                restoredLines = restored.restoredLines
             }
         }
+
+        // A counted line that this match overlaps can change, so it stays counted only when this diff restores it again
+        const shift = replacement.length - (endIndex - startIndex)
+        keptLines = keptLines
+            .filter(line => line.end <= startIndex || line.start >= endIndex)
+            .map(line => (line.start >= endIndex ? { start: line.start + shift, end: line.end + shift } : line))
+            .concat(lineSpans(replacement, restoredLines, startIndex))
 
         // Perform the replacement using string operations instead of regex
         fileContent = fileContent.substring(0, startIndex) + replacement + fileContent.substring(endIndex)
     }
-    return { content: fileContent, restoredLineCount }
+    return { content: fileContent, restoredLineCount: keptLines.length }
+}
+
+/** The start and end, plus `offset`, of each line of `text` whose 1-based number is in `lineNumbers` */
+const lineSpans = (text: string, lineNumbers: number[], offset: number) => {
+    const spans: { start: number; end: number }[] = []
+    let start = offset
+    text.split(/(\r\n|\r|\n)/).forEach((part, i) => {
+        if (i % 2 === 0 && lineNumbers.includes(i / 2 + 1)) {
+            spans.push({ start, end: start + part.length })
+        }
+        start += part.length
+    })
+    return spans
 }
 
 /**
