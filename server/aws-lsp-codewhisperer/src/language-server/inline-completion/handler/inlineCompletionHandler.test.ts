@@ -14,6 +14,7 @@ import { EMPTY_RESULT } from '../contants/constants'
 import * as IdleWorkspaceManagerModule from '../../workspaceContext/IdleWorkspaceManager'
 import * as telemetryModule from '../telemetry/telemetry'
 import * as textDocumentUtils from '../utils/textDocumentUtils'
+import { CodeWhispererServiceIAM, CodeWhispererServiceToken } from '../../../shared/codeWhispererService'
 
 describe('InlineCompletionHandler', () => {
     const testDocument = TextDocument.create('file:///test.cs', 'csharp', 1, 'test content')
@@ -141,5 +142,114 @@ describe('InlineCompletionHandler', () => {
         await handler.onInlineCompletion(completionParams, CancellationToken.None)
 
         sinon.assert.calledWith(cursorTracker.trackPosition, testDocument.uri, completionParams.position)
+    })
+
+    describe('logging of a new completion request', () => {
+        const marker = 'LOGGED_TEXT_MARKER'
+        const leftText = `var key = "${marker}-left";\n`
+        const rightText = `var other = "${marker}-right";`
+        const supplementalContent = `class Other { string edit = "${marker}-edit"; }`
+        const document = TextDocument.create('file:///test.cs', 'csharp', 1, leftText + rightText)
+
+        const fieldsOfBothRequests = {
+            fileUri: 'file:///test.cs',
+            filename: 'test.cs',
+            language: 'csharp',
+            leftFileContentLength: leftText.length,
+            rightFileContentLength: rightText.length,
+            maxResults: 5,
+            supplementalContextCount: 1,
+            supplementalContexts: [
+                {
+                    filePath: 'file:///other.cs',
+                    type: 'PreviousEditorState',
+                    contentLength: supplementalContent.length,
+                },
+            ],
+        }
+        const serviceCases = [
+            {
+                serviceName: 'CodeWhispererServiceToken',
+                createService: () => sinon.createStubInstance(CodeWhispererServiceToken),
+                expectedFields: {
+                    ...fieldsOfBothRequests,
+                    editorStateFilePath: 'file:///test.cs',
+                    editorStateTextLength: document.getText().length,
+                    cursorPosition: { line: 1, character: 0 },
+                },
+            },
+            {
+                serviceName: 'CodeWhispererServiceIAM',
+                createService: () => sinon.createStubInstance(CodeWhispererServiceIAM),
+                expectedFields: fieldsOfBothRequests,
+            },
+        ]
+        for (const { serviceName, createService, expectedFields } of serviceCases) {
+            it(`logs lengths in place of the file text and the supplemental context with ${serviceName}`, async () => {
+                const allLogging = {
+                    log: sinon.stub(),
+                    debug: sinon.stub(),
+                    info: sinon.stub(),
+                    warn: sinon.stub(),
+                    error: sinon.stub(),
+                }
+                const service = createService()
+                service.constructSupplementalContext.resolves({
+                    items: [
+                        { filePath: 'file:///other.cs', content: supplementalContent, type: 'PreviousEditorState' },
+                    ],
+                    supContextData: {
+                        isUtg: false,
+                        isProcessTimeout: false,
+                        supplementalContextItems: [],
+                        contentsLength: supplementalContent.length,
+                        latency: 0,
+                        strategy: 'recentEdits',
+                    },
+                })
+                service.generateSuggestions.resolves({
+                    suggestions: [],
+                    responseContext: { requestId: 'request-id', codewhispererSessionId: 'session-id' },
+                })
+                amazonQServiceManager.getCodewhispererService.returns(service)
+                getTextDocumentStub.resolves(document)
+                handler = new InlineCompletionHandler(
+                    allLogging,
+                    workspace,
+                    amazonQServiceManager,
+                    completionSessionManager,
+                    codePercentageTracker,
+                    userWrittenCodeTracker,
+                    recentEditTracker,
+                    cursorTracker,
+                    streakTracker,
+                    telemetry,
+                    telemetryService,
+                    credentialsProvider,
+                    () => false,
+                    () => 1000,
+                    lsp
+                )
+
+                await handler.onInlineCompletion(
+                    { ...completionParams, position: { line: 1, character: 0 } },
+                    CancellationToken.None
+                )
+
+                // The request that the handler sends holds the marker
+                sinon.assert.calledOnce(service.generateSuggestions)
+                assert.ok(JSON.stringify(service.generateSuggestions.firstCall.args[0]).includes(marker))
+                const loggedLines = Object.values(allLogging).flatMap(stub =>
+                    stub.getCalls().map(call => call.args.map(String).join(' '))
+                )
+                for (const line of loggedLines) {
+                    assert.ok(!line.includes(marker), `A log line holds file text: ${line}`)
+                }
+                const requestLine = loggedLines.find(line => line.includes('generateCompletion request = '))
+                assert.ok(requestLine, 'No log line for the request')
+                const requestFields = JSON.parse(requestLine.split('generateCompletion request = ')[1])
+                assert.deepStrictEqual(requestFields, expectedFields)
+            })
+        }
     })
 })

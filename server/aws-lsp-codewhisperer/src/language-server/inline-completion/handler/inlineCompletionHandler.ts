@@ -50,6 +50,32 @@ import { IdleWorkspaceManager } from '../../workspaceContext/IdleWorkspaceManage
 import { mergeSuggestionsWithRightContext } from '../utils/mergeRightUtils'
 import { getEditorState, getTextDocument } from '../utils/textDocumentUtils'
 
+/**
+ * The fields of `request` that the request log line holds. The left and right file content, the editor state text and
+ * the content of each supplemental context hold text of the user's files, so only their lengths are logged.
+ */
+function requestFieldsForLog(request: GenerateSuggestionsRequest) {
+    const editorState = 'editorState' in request ? request.editorState : undefined
+    return {
+        fileUri: request.fileContext?.fileUri,
+        filename: request.fileContext?.filename,
+        language: request.fileContext?.programmingLanguage?.languageName,
+        leftFileContentLength: request.fileContext?.leftFileContent?.length,
+        rightFileContentLength: request.fileContext?.rightFileContent?.length,
+        maxResults: request.maxResults,
+        workspaceId: 'workspaceId' in request ? request.workspaceId : undefined,
+        editorStateFilePath: editorState?.document?.relativeFilePath,
+        editorStateTextLength: editorState?.document?.text?.length,
+        cursorPosition: editorState?.cursorState?.position,
+        supplementalContextCount: request.supplementalContexts?.length ?? 0,
+        supplementalContexts: request.supplementalContexts?.map(context => ({
+            filePath: context.filePath,
+            type: context.type,
+            contentLength: context.content?.length,
+        })),
+    }
+}
+
 export class InlineCompletionHandler {
     private isOnInlineCompletionHandlerInProgress = false
 
@@ -351,7 +377,7 @@ export class InlineCompletionHandler {
         try {
             const authType = codeWhispererService instanceof CodeWhispererServiceToken ? 'token' : 'iam'
             this.logging.debug(
-                `[INLINE_COMPLETION] API call - generateSuggestions (new session, ${authType}), generateCompletion request = ${JSON.stringify(generateCompletionReq)}`
+                `[INLINE_COMPLETION] API call - generateSuggestions (new session, ${authType}), generateCompletion request = ${JSON.stringify(requestFieldsForLog(generateCompletionReq))}`
             )
             const suggestionResponse = await codeWhispererService.generateSuggestions(generateCompletionReq)
             return await this.processSuggestionResponse(suggestionResponse, newSession, true, selectionRange)
