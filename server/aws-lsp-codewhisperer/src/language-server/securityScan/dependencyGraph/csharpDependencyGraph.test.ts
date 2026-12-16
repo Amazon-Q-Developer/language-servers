@@ -769,4 +769,49 @@ bld/
             Sinon.assert.notCalled(mockedFs.readFile)
         })
     })
+
+    describe('Test filterFiles with a scan root that is not below the workspace folder', () => {
+        beforeEach(() => {
+            mockedFs.readFile.reset()
+            mockedFs.exists.reset()
+            // Every folder holds a .gitignore file that excludes all C# files, so a .gitignore file applied from a
+            // folder above the scan root would exclude Program.cs
+            mockedFs.exists.callsFake(async (filePath: string) => path.basename(filePath) === '.gitignore')
+            mockedFs.readFile.callsFake(async (filePath: string) => {
+                if (path.basename(filePath) === '.gitignore') {
+                    return '*.cs\n'
+                }
+                throw new Error(`unexpected read of ${filePath}`)
+            })
+        })
+
+        const cases = [
+            {
+                name: 'a sibling folder whose name starts with the workspace folder name',
+                workspaceFolder: path.resolve('/proj/src/Ap'),
+                scanRoot: path.resolve('/proj/src/App'),
+            },
+            {
+                name: 'outside the workspace folder',
+                workspaceFolder: path.resolve('/proj'),
+                scanRoot: path.resolve('/elsewhere/App'),
+            },
+            {
+                name: 'the parent of the workspace folder',
+                workspaceFolder: path.resolve('/proj/src'),
+                scanRoot: path.resolve('/proj'),
+            },
+        ]
+        for (const { name, workspaceFolder, scanRoot } of cases) {
+            it(`looks for no .gitignore file above a scan root that is ${name}`, async () => {
+                const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, workspaceFolder)
+                const files = [path.join(scanRoot, 'Program.cs')]
+
+                const kept = await graph.filterFiles(scanRoot, files)
+
+                assert.deepStrictEqual(kept, files)
+                Sinon.assert.notCalled(mockedFs.exists)
+            })
+        }
+    })
 })
