@@ -124,12 +124,11 @@ export abstract class DependencyGraph {
      * @returns list of files without those that are git ignored
      */
     async filterOutGitIgnoredFiles(rootPath: string, files: string[]): Promise<string[]> {
-        // Pattern to find .gitignore files with either windows or unix path styles
-        const gitIgnorePattern = /.*[\/\\]\.gitignore$/
-
         const gitIgnoreFiles = [
             ...(await this.getGitIgnoreFilesAbove(rootPath)),
-            ...files.filter(file => gitIgnorePattern.test(file)),
+            // The name check of GitIgnoreFilter.build. path.basename splits at a backslash only on Windows, so on Linux
+            // and macOS a file named x\.gitignore is not selected.
+            ...files.filter(file => path.basename(file) === '.gitignore'),
         ]
 
         if (gitIgnoreFiles.length === 0) {

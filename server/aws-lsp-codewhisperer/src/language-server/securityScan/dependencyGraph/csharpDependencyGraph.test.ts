@@ -630,6 +630,43 @@ bld/
         })
     })
 
+    // On Windows a backslash is a separator, so a file cannot have this name there
+    if (process.platform !== 'win32') {
+        describe('Test filterFiles with a file whose name ends with \\.gitignore', () => {
+            const root = path.resolve('/names')
+            const entry = (name: string) => ({ isFile: () => true, isDirectory: () => false, name })
+
+            beforeEach(() => {
+                mockedFs.readdir.reset()
+                mockedFs.readFile.reset()
+                mockedFs.readdir.callsFake(async (dirPath: string) =>
+                    dirPath === root
+                        ? [entry('Program.cs'), entry('Gen.cs'), entry('.gitignore'), entry('x\\.gitignore')]
+                        : []
+                )
+                mockedFs.readFile.callsFake(async (filePath: string) => {
+                    switch (filePath) {
+                        case path.join(root, '.gitignore'):
+                            return 'Gen.cs\n'
+                        case path.join(root, 'x\\.gitignore'):
+                            return 'Program.cs\n'
+                        default:
+                            throw new Error(`unexpected read of ${filePath}`)
+                    }
+                })
+            })
+
+            it('applies the .gitignore file and not a file named x\\.gitignore', async () => {
+                const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, root)
+                const files = await graph.getFiles(root)
+
+                const kept = await graph.filterFiles(root, files)
+
+                assert.deepStrictEqual(kept, [path.join(root, 'Program.cs')])
+            })
+        })
+    }
+
     describe('Test filterFiles with a .gitignore file above the scan root', () => {
         const proj = path.resolve('/proj')
         const inProj = (...segments: string[]) => path.join(proj, ...segments)
