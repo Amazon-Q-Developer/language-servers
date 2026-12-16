@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.25](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-partiql/v0.0.24...lsp-partiql/v0.0.25) (2026-12-04)
+
+
+### Bug Fixes
+
+* **amazonq:** stricter checks for chat file links and configuration files ([66e66d6](https://github.com/Amazon-Q-Developer/language-servers/commit/66e66d645775cfaffac0bd2b461ec7f6a6da184a))
+
 ## [0.0.24](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-partiql/v0.0.23...lsp-partiql/v0.0.24) (2026-08-18)
 
 

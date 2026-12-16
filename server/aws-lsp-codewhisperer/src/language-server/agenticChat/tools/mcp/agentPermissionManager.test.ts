@@ -163,6 +163,21 @@ describe('AgentPermissionManager', () => {
             expect(agentConfig.allowedTools).to.not.include('tool*')
         })
 
+        it('does not expand an allowed wildcard when no scope callback is supplied', () => {
+            agentConfig.tools = ['@workspace']
+            agentConfig.allowedTools = ['@*']
+            manager = new AgentPermissionManager(
+                agentConfig,
+                () => ['read', 'write'],
+                () => ['workspace'],
+                () => []
+            )
+
+            manager.setToolPermission('workspace', 'write', McpPermissionType.ask)
+
+            expect(agentConfig.allowedTools).to.deep.equal([])
+        })
+
         it('handles server-scoped tools', () => {
             manager.setToolPermission('server', 'tool1', McpPermissionType.ask)
 

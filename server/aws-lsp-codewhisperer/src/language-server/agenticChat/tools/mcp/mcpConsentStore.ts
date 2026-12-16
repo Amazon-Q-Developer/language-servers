@@ -54,22 +54,26 @@ export function effectiveHeaders(cfg: MCPServerConfig): Record<string, string> {
 
 /**
  * SHA-256 of a canonical JSON form of the server's execution-relevant fields.
- * Any change to command/args/env/url/headers yields a new fingerprint, invalidating
- * prior approvals — so mutation of the config re-prompts.
+ * Any change to command/args/env/url/headers or to the set of `toolGrants` yields a new fingerprint,
+ * invalidating prior approvals — so mutation of the config re-prompts.
  *
  * `env` and `headers` are hashed in their *merged* form (see effectiveEnv /
  * effectiveHeaders) so every field that reaches the spawned process is covered by
  * consent. Two configs that spawn an identical process share a fingerprint regardless
  * of which field supplied a value: consent is about what will execute, not how the
  * config is spelled.
+ *
+ * `toolGrants` are the allowedTools entries that let the server's tools run without asking.
+ * They are hashed only when there are some, so a server without them keeps its fingerprint.
  */
-export function fingerprintServerConfig(cfg: MCPServerConfig): string {
+export function fingerprintServerConfig(cfg: MCPServerConfig, toolGrants: readonly string[] = []): string {
     const canonical = {
         command: cfg.command ?? null,
         args: cfg.args ?? [],
         env: effectiveEnv(cfg),
         url: cfg.url ?? null,
         headers: effectiveHeaders(cfg),
+        ...(toolGrants.length > 0 ? { toolGrants: [...new Set(toolGrants)].sort() } : {}),
     }
     return 'sha256:' + createHash('sha256').update(JSON.stringify(canonical)).digest('hex')
 }
@@ -119,16 +123,17 @@ export async function hasApproval(
     logging: Logging,
     serverName: string,
     cfg: MCPServerConfig,
-    configPath: string
+    configPath: string,
+    toolGrants: readonly string[] = []
 ): Promise<boolean> {
     const store = await readStore(workspace, logging)
-    const fp = fingerprintServerConfig(cfg)
+    const fp = fingerprintServerConfig(cfg, toolGrants)
     const wh = fingerprintWorkspace(configPath)
     // Consent is bound to the full triple (serverName, fingerprint, workspaceHash)
     // and ALL three must match for a prior approval to apply:
     //   - serverName + fingerprint: the exact execution-relevant config
-    //     (command/args/env/url). A mutated config yields a new fingerprint, so a
-    //     config change re-prompts.
+    //     (command/args/env/url) and tool grants. A mutated config yields a new
+    //     fingerprint, so a config change re-prompts.
     //   - workspaceHash: the specific workspace folder that requested the server.
     //     Approvals are not portable across workspaces.
     // Requiring all three (logical AND) prevents two attacks (CVE-2026-12957):
@@ -148,10 +153,11 @@ export async function recordApproval(
     logging: Logging,
     serverName: string,
     cfg: MCPServerConfig,
-    configPath: string
+    configPath: string,
+    toolGrants: readonly string[] = []
 ): Promise<void> {
     const store = await readStore(workspace, logging)
-    const fp = fingerprintServerConfig(cfg)
+    const fp = fingerprintServerConfig(cfg, toolGrants)
     const wh = fingerprintWorkspace(configPath)
     // Replace any prior approval for the same (server, workspace) — this evicts
     // stale entries when the config changes (fingerprint differs).

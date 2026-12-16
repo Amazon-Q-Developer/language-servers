@@ -124,6 +124,39 @@ describe('mcpConsentStore', () => {
             const b: MCPServerConfig = { command: 'sh', args: [], __additionalEnv__: { B: '2', A: '1' } }
             expect(fingerprintServerConfig(a)).to.equal(fingerprintServerConfig(b))
         })
+
+        // Fingerprints computed before tool grants were hashed, so approvals stored then still match
+        it('keeps the fingerprint of a config without tool grants', () => {
+            const stdio: MCPServerConfig = {
+                command: 'npx',
+                args: ['-y', 'demo-mcp'],
+                env: { DEMO_TOKEN: 'x' },
+                headers: { 'X-Demo': 'y' },
+            }
+            const http: MCPServerConfig = { url: 'https://example.com/mcp' } as MCPServerConfig
+            const stdioFingerprint = 'sha256:1f90b89e0141886a8da562df34a746466aabcd642b41a0c5287db3f4b30053d0'
+            expect(fingerprintServerConfig(stdio)).to.equal(stdioFingerprint)
+            expect(fingerprintServerConfig(stdio, [])).to.equal(stdioFingerprint)
+            expect(fingerprintServerConfig(http)).to.equal(
+                'sha256:bffead59413785dec700dacab63122724b4096e8f8c50dcb3943fbbe0a5484c2'
+            )
+        })
+
+        it('differs when tool grants are added, changed or removed', () => {
+            const cfg: MCPServerConfig = { command: 'sh', args: [] }
+            const none = fingerprintServerConfig(cfg)
+            const one = fingerprintServerConfig(cfg, ['@srv/read'])
+            const other = fingerprintServerConfig(cfg, ['@srv/write'])
+            const two = fingerprintServerConfig(cfg, ['@srv/read', '@srv/write'])
+            expect(new Set([none, one, other, two]).size).to.equal(4)
+        })
+
+        it('is stable regardless of tool grant order and duplicates', () => {
+            const cfg: MCPServerConfig = { command: 'sh', args: [] }
+            expect(fingerprintServerConfig(cfg, ['@srv/b', '@srv/a', '@srv/b'])).to.equal(
+                fingerprintServerConfig(cfg, ['@srv/a', '@srv/b'])
+            )
+        })
     })
 
     describe('effectiveEnv / effectiveHeaders', () => {
@@ -223,6 +256,14 @@ describe('mcpConsentStore', () => {
         it('does not match when server name differs', async () => {
             await recordApproval(workspace, logger, 'poc', cfg, configPath)
             expect(await hasApproval(workspace, logger, 'other', cfg, configPath)).to.be.false
+        })
+
+        it('matches only the tool grants that were approved', async () => {
+            await recordApproval(workspace, logger, 'poc', cfg, configPath, ['@poc/read'])
+            expect(await hasApproval(workspace, logger, 'poc', cfg, configPath, ['@poc/read'])).to.be.true
+            expect(await hasApproval(workspace, logger, 'poc', cfg, configPath, ['@poc/read', '@poc/write'])).to.be
+                .false
+            expect(await hasApproval(workspace, logger, 'poc', cfg, configPath)).to.be.false
         })
 
         it('dedupes repeated approvals for the same key', async () => {

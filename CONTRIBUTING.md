@@ -67,7 +67,7 @@ See the [LICENSE](LICENSE) file for our project's licensing. We will ask you to 
 Run:
 
 ```
-git clone git@github.com:aws/language-servers.git
+git clone git@github.com:Amazon-Q-Developer/language-servers.git
 
 cd language-servers
 
@@ -198,10 +198,10 @@ The VSCode Toolkit Extension can start the AWS Documents Language Server itself.
 This will explain how to setup the extension to run with the language server
 and be able to debug it all.
 
-1. Clone the [`language-servers`](https://github.com/aws/language-servers) repo:
+1. Clone the [`language-servers`](https://github.com/Amazon-Q-Developer/language-servers) repo:
 
     ```
-    git clone git@github.com:aws/language-servers.git
+    git clone git@github.com:Amazon-Q-Developer/language-servers.git
 
     cd language-servers
     ```
@@ -224,14 +224,14 @@ and be able to debug it all.
 
 > **NOTE**: If you see "Recommendation failure: Error: Authorization failed, bearer token is not set" errors, make sure to authenticate using `"AWS LSP - Obtain bearer token and send to LSP server"` command.
 
-> **NOTE**: The lsp client is activated by one of the `activationEvents` defined [here](https://github.com/aws/language-servers/blob/06fd81d1e936648ef43243865039f89c7ac142a7/client/vscode/package.json#L18-L22), the lsp client then starts the LSP server.
+> **NOTE**: The lsp client is activated by one of the `activationEvents` defined [here](https://github.com/Amazon-Q-Developer/language-servers/blob/06fd81d1e936648ef43243865039f89c7ac142a7/client/vscode/package.json#L18-L22), the lsp client then starts the LSP server.
 
 #### With IAM credentials
 1. In the `Run & Debug` menu, run `"CodeWhisperer Server IAM"`
 2. Set breakpoints in `src` where needed
 3. Check the logs in `"AWS Documents Language Server"` output window.
 
-> **NOTE**: To authenticate use ['AWS LSP - Choose credentials profile, resolve, and send to LSP Server'](https://github.com/aws/language-servers/blob/694bbb85580cc79313d65ad77b224875f74280c2/client/vscode/package.json#L32-L33) command, giving as input your iam credential profile name, for more info see [here](https://github.com/aws/language-servers/blob/694bbb85580cc79313d65ad77b224875f74280c2/client/vscode/README.md?plain=1#L11).
+> **NOTE**: To authenticate use ['AWS LSP - Choose credentials profile, resolve, and send to LSP Server'](https://github.com/Amazon-Q-Developer/language-servers/blob/694bbb85580cc79313d65ad77b224875f74280c2/client/vscode/package.json#L32-L33) command, giving as input your iam credential profile name, for more info see [here](https://github.com/Amazon-Q-Developer/language-servers/blob/694bbb85580cc79313d65ad77b224875f74280c2/client/vscode/README.md?plain=1#L11).
 
 ### With Other Clients
 Using other clients can also be done with the bundle created from this package.
@@ -373,7 +373,7 @@ Sample Q Chat extension window may not open at startup of this Sample extension 
 
 ### Develop and test Language servers with Language Server Runtimes locally
 
-Language servers developed in this package can be built for different runtimes developed in [Language Server Runtimes](https://github.com/aws/language-server-runtimes) project.
+Language servers developed in this package can be built for different runtimes developed in [Language Server Runtimes](https://github.com/Amazon-Q-Developer/language-server-runtimes) project.
 
 `Language Server Runtimes` provides a set of interfaces and constructs that can be used to inject cross-platform implementations of features, reused across language servers. Using runtime constructs, Language Servers could be built and packages into artifact of different formats: standalone bundle formats as explained earlier in this document, or packages as Javascript Webworker bundle.
 
@@ -381,13 +381,13 @@ This Language Servers repository includes set of packages, which demonstrate how
 
 #### Developing both Language Servers and Runtimes projects
 
-Sometimes there is a need to build and develop both Language Servers with Language Server Runtimes projects. Since [`language-server-runtimes`](https://github.com/aws/language-server-runtimes) is used as an npm dependency, it can be developed using `npm link` in this repo.
+Sometimes there is a need to build and develop both Language Servers with Language Server Runtimes projects. Since [`language-server-runtimes`](https://github.com/Amazon-Q-Developer/language-server-runtimes) is used as an npm dependency, it can be developed using `npm link` in this repo.
 
-1. Clone the [`language-servers`](https://github.com/aws/language-servers) and the [`language-server-runtimes`](https://github.com/aws/language-server-runtimes) repos:
+1. Clone the [`language-servers`](https://github.com/Amazon-Q-Developer/language-servers) and the [`language-server-runtimes`](https://github.com/Amazon-Q-Developer/language-server-runtimes) repos:
 
     ```bash
-    git clone git@github.com:aws/language-servers.git
-    git clone git@github.com:aws/language-server-runtimes.git
+    git clone git@github.com:Amazon-Q-Developer/language-servers.git
+    git clone git@github.com:Amazon-Q-Developer/language-server-runtimes.git
     ```
 
 2. Install dependencies in `language-server-runtimes` folder. Create `npm link` for it, if you plan to modify it for development and testing purposes.
@@ -454,7 +454,7 @@ When testing customizations with the minimal VSCode extension, set the `ENABLE_C
 ### Endpoint and region override
 It is possible to override the default region and default endpoint utilized by the AWS SDK clients (e.g. for the Q developer backend api endpoint) when building the capabilities servers.
 
-In order to set such variables and override the default values, it is sufficient to add the `AWS_Q_REGION` and `AWS_Q_ENDPOINT_URL` environment variables respectively to the [launch configuration](https://github.com/aws/language-servers/blob/34dd2f6598bc9b17014ae6f0d2ffbcf8297cfd80/.vscode/launch.json#L84).
+In order to set such variables and override the default values, it is sufficient to add the `AWS_Q_REGION` and `AWS_Q_ENDPOINT_URL` environment variables respectively to the [launch configuration](https://github.com/Amazon-Q-Developer/language-servers/blob/34dd2f6598bc9b17014ae6f0d2ffbcf8297cfd80/.vscode/launch.json#L84).
 
 **Example:**
 ```
@@ -478,7 +478,7 @@ In order to set such variables and override the default values, it is sufficient
             "preLaunchTask": "compile"
         }
 ```
-As visible [here](https://github.com/aws/language-servers/blob/34dd2f6598bc9b17014ae6f0d2ffbcf8297cfd80/server/aws-lsp-codewhisperer/src/constants.ts), the default values for such variables is:
+As visible [here](https://github.com/Amazon-Q-Developer/language-servers/blob/34dd2f6598bc9b17014ae6f0d2ffbcf8297cfd80/server/aws-lsp-codewhisperer/src/constants.ts), the default values for such variables is:
 ```
 export const DEFAULT_AWS_Q_ENDPOINT_URL = 'https://codewhisperer.us-east-1.amazonaws.com/'
 export const DEFAULT_AWS_Q_REGION = 'us-east-1'

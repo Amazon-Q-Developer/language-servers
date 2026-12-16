@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.0.138](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-codewhisperer/v0.0.137...lsp-codewhisperer/v0.0.138) (2026-12-14)
+
+
+### Bug Fixes
+
+* **amazonq:** ask before running a shell command without a working directory ([#3130](https://github.com/Amazon-Q-Developer/language-servers/issues/3130)) ([c4b930d](https://github.com/Amazon-Q-Developer/language-servers/commit/c4b930dd3a47aa72877cab44f9094956ae1af92f))
+
+## [0.0.137](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-codewhisperer/v0.0.136...lsp-codewhisperer/v0.0.137) (2026-12-11)
+
+
+### Bug Fixes
+
+* **amazonq:** include tool permissions in the consent for workspace MCP servers ([#3122](https://github.com/Amazon-Q-Developer/language-servers/issues/3122)) ([91e7165](https://github.com/Amazon-Q-Developer/language-servers/commit/91e716535ed2e1db7d6993c4f880010340782fdb))
+* **amazonq:** stricter checks for chat file links and configuration files ([91e7165](https://github.com/Amazon-Q-Developer/language-servers/commit/91e716535ed2e1db7d6993c4f880010340782fdb))
+
+## [0.0.136](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-codewhisperer/v0.0.135...lsp-codewhisperer/v0.0.136) (2026-12-04)
+
+
+### Bug Fixes
+
+* **amazonq:** an ATX artifact download gets its file name only when the whole file is on disk ([#3077](https://github.com/Amazon-Q-Developer/language-servers/issues/3077)) ([25adee7](https://github.com/Amazon-Q-Developer/language-servers/commit/25adee7cf7f306bca1035b54aa04200ef9f1e0ab))
+* **amazonq:** block zip slip in the legacy .NET transform artifact download ([#3044](https://github.com/Amazon-Q-Developer/language-servers/issues/3044)) ([6114629](https://github.com/Amazon-Q-Developer/language-servers/commit/61146294ad098aec64cf7fbb5edfeb672d7e5520))
+* **amazonq:** find beamed repos and the beam map in jobs with many artifacts ([#3090](https://github.com/Amazon-Q-Developer/language-servers/issues/3090)) ([08dbc88](https://github.com/Amazon-Q-Developer/language-servers/commit/08dbc8885cd632f12751fe5ba4e2c6ecc9bf7185))
+* **amazonq:** stricter checks for chat file links and configuration files ([66e66d6](https://github.com/Amazon-Q-Developer/language-servers/commit/66e66d645775cfaffac0bd2b461ec7f6a6da184a))
+* **amazonq:** stricter checks for chat file links and configuration files ([25adee7](https://github.com/Amazon-Q-Developer/language-servers/commit/25adee7cf7f306bca1035b54aa04200ef9f1e0ab))
+* Merge pull request [#3083](https://github.com/Amazon-Q-Developer/language-servers/issues/3083) from Amazon-Q-Developer/release/agentic/1.87.0 ([37715a9](https://github.com/Amazon-Q-Developer/language-servers/commit/37715a9612fd1519a9f4642d0f612873fb632f78))
+
+## [0.0.135](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-codewhisperer/v0.0.134...lsp-codewhisperer/v0.0.135) (2026-11-18)
+
+
+### Features
+
+* **amazonq:** ITGen — language-server support for integration-test generation and validation ([#3074](https://github.com/Amazon-Q-Developer/language-servers/issues/3074)) ([9f595e6](https://github.com/Amazon-Q-Developer/language-servers/commit/9f595e649c93f0b7024149ded95d75d5af916f83))
+
+
+### Bug Fixes
+
+* **amazonq:** stricter checks for chat file links and configuration files ([9f595e6](https://github.com/Amazon-Q-Developer/language-servers/commit/9f595e649c93f0b7024149ded95d75d5af916f83))
+* mcp permissions and file indexing ([#3078](https://github.com/Amazon-Q-Developer/language-servers/issues/3078)) ([50f3019](https://github.com/Amazon-Q-Developer/language-servers/commit/50f30198086acb86592ed798a1e171f418687f2d))
+
 ## [0.0.134](https://github.com/Amazon-Q-Developer/language-servers/compare/lsp-codewhisperer/v0.0.133...lsp-codewhisperer/v0.0.134) (2026-11-12)
 
 
