@@ -19,7 +19,8 @@ export class GitIgnoreFilter {
     /**
      * @param rootPath Root folder of the scan. Not used: each .gitignore file applies to the folder that contains
      * it. The parameter stays so that existing callers keep working.
-     * @param gitIgnoreFiles Paths of the .gitignore files to apply.
+     * @param gitIgnoreFiles Paths of the .gitignore files to apply, in the same form (absolute, or relative to the same
+     * folder) as the paths that filterFiles gets.
      */
     public static async build(
         rootPath: string,
