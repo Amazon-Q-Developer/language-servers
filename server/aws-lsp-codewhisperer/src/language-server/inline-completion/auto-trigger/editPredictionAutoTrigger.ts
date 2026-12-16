@@ -356,7 +356,7 @@ recent decisions:
 ${JSON.stringify(params.recentDecisions)}
 recent edits: ${params.recentEdits.supplementalContextItems.length}
 @@raw oldest edit length@@
-${oldest.content.length}
+${oldest ? oldest.content.length : 'none'}
 @@raw numbers@@
 ${JSON.stringify(editHistory, undefined, 2)}
 @@normalized numbers@@

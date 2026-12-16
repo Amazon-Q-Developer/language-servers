@@ -915,6 +915,51 @@ LIMIT 10;`
             }
         })
 
+        it('logs that there is no recent edit, and scores, when the list of recent edits is empty', function () {
+            const document = TextDocument.create('file:///test.java', 'java', 1, 'class A {\n    int x = 1;\n}')
+            const fileContext = new ClientFileContextClss({
+                textDocument: document,
+                position: Position.create(1, '    int x = 1;'.length),
+                inferredLanguageId: 'java',
+                workspaceFolder: undefined,
+            })
+            const logging = {
+                error: sinon.stub(),
+                warn: sinon.stub(),
+                info: sinon.stub(),
+                log: sinon.stub(),
+                debug: sinon.stub(),
+            }
+
+            let classifier!: EditClassifier
+            assert.doesNotThrow(() => {
+                classifier = new EditClassifier(
+                    {
+                        fileContext,
+                        triggerChar: ';',
+                        recentEdits: {
+                            isUtg: false,
+                            isProcessTimeout: false,
+                            supplementalContextItems: [],
+                            contentsLength: 0,
+                            latency: 0,
+                            strategy: 'recentEdits',
+                        },
+                        recentDecisions: [],
+                    },
+                    logging
+                )
+            })
+
+            const loggedLines = Object.values(logging).flatMap(stub =>
+                stub.getCalls().map(call => call.args.map(String).join(' '))
+            )
+            assert.strictEqual(loggedLines.length, 1)
+            assert.ok(loggedLines[0].includes('recent edits: 0\n@@raw oldest edit length@@\nnone\n'), loggedLines[0])
+            const { score } = classifier.shouldTriggerEdits()
+            assert.ok(Number.isFinite(score), `The score is ${score}`)
+        })
+
         /**
          * Calls inferTriggerChar for a document change that inserts `insertedText`, then the EditClassifier constructor
          * and shouldTriggerEdits, which runs score, in the order that the edit completion handler calls them. The cursor
