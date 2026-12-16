@@ -97,12 +97,16 @@ export class FsWrite {
             case 'create': {
                 const created = await this.handleCreate(params, targetPath)
                 fileUpdate = created.fileUpdate
-                content = 'File created successfully'
+                const notes = ['File created successfully']
                 if (created.restoredLines.length > 0) {
                     const kept = describeKeptLines(created.restoredLines)
                     this.logging.debug(`fsWrite: ${kept}`)
-                    content += `. ${kept}.`
+                    notes.push(kept)
                 }
+                if (created.keptByteOrderMark) {
+                    notes.push('The file kept the byte-order mark at its start')
+                }
+                content = notes.length > 1 ? `${notes.join('. ')}.` : notes[0]
                 break
             }
             case 'append':
@@ -149,6 +153,7 @@ export class FsWrite {
         // The model reads the file without invisible characters. createLineRestorer says which lines get them back.
         let readDone = false
         let restoredLines: number[] = []
+        let keptByteOrderMark = false
         const write = (readExisting: boolean) =>
             updateCheckedFile(
                 this.workspace,
@@ -158,20 +163,24 @@ export class FsWrite {
                     if (!readExisting) {
                         return content
                     }
-                    // A byte-order mark at the start belongs to the file, not to its first line, so the written text
-                    // starts with it too
+                    // The restorer reads the file without a byte-order mark at the start, so it cannot move the mark
+                    // to another line
                     const BOM = '\uFEFF'
                     const hadBom = existing.startsWith(BOM)
                     const withoutBom = hadBom ? existing.slice(1) : existing
-                    const withBom = (text: string) => (hadBom && !text.startsWith(BOM) ? BOM + text : text)
+                    let text = content
                     // Without characters that sanitizeInput removes, every line is its own shown form, so the
                     // restorer would return fileText unchanged
-                    if (!hasRemovedCharacters(withoutBom)) {
-                        return withBom(content)
+                    if (hasRemovedCharacters(withoutBom)) {
+                        const restored = createLineRestorer(withoutBom)(content)
+                        restoredLines = restored.restoredLines
+                        text = restored.text
                     }
-                    const restored = createLineRestorer(withoutBom)(content)
-                    restoredLines = restored.restoredLines
-                    return withBom(restored.text)
+                    // The text gets the mark back, at its start, only when it is not empty and its first line is the
+                    // line after the mark. Before another first line, such as a shebang, the mark can stop that line
+                    // from working
+                    keptByteOrderMark = hadBom && text !== '' && firstLine(text) === firstLine(withoutBom)
+                    return keptByteOrderMark ? BOM + text : text
                 },
                 { create: true, readExisting },
                 this.logging
@@ -189,7 +198,7 @@ export class FsWrite {
             const filePath = URI.file(targetPath.path).fsPath
             return controller.updateIndexAndContextCommand([filePath], true)
         })
-        return { fileUpdate: outcome, restoredLines }
+        return { fileUpdate: outcome, restoredLines, keptByteOrderMark }
     }
 
     private async handleAppend(params: AppendParams, targetPath: CheckedTarget) {
@@ -248,6 +257,9 @@ export class FsWrite {
         } as const
     }
 }
+
+/** The text before the first line break, which is all of `text` when it has none */
+const firstLine = (text: string) => text.split(/\r|\n/, 1)[0]
 
 /** For example "2 lines kept characters that are not shown: 1, 2", with at most 10 line numbers listed */
 const describeKeptLines = (lines: number[]) => {

@@ -403,16 +403,93 @@ describe('FsWrite Tool', function () {
                 return create(fileText, await tempFolder.write('bom.py', fileContent))
             }
 
-            it('writes it at the start and nowhere else when fileText adds a line above the old first line', async function () {
-                const written = await createOver(plain, '# header\nimport os\nx = 1\n')
+            // The written text, its bytes and the tool output
+            async function createOverWithOutput(fileContent: string, fileText: string) {
+                const filePath = await tempFolder.write('bom.py', fileContent)
+                const params: CreateParams = { command: 'create', fileText, path: filePath }
+                const fsWrite = new FsWrite(features)
+                const target = await resolveCanonicalPath(filePath)
+                await fsWrite.validate(params, target)
+                const result = await fsWrite.invoke(params, target)
+                return {
+                    written: await features.workspace.fs.readFile(filePath),
+                    bytes: await fs.readFile(filePath),
+                    output: result.output.content,
+                }
+            }
 
-                assert.strictEqual(written.indexOf('\uFEFF', 1), -1)
-                assert.ok(written.startsWith('\uFEFF'))
-                assert.strictEqual(written, '\uFEFF# header\nimport os\nx = 1\n')
+            it('drops it when fileText adds a line above the old first line', async function () {
+                for (const [fileContent, fileText, expected] of [
+                    [plain, '# header\nimport os\nx = 1\n', '# header\nimport os\nx = 1\n'],
+                    [zeroWidth, '# header\nimport os\nx = "ab"\n', '# header\nimport os\nx = "a\u200Bb"\n'],
+                ]) {
+                    const written = await createOver(fileContent, fileText)
+
+                    assert.deepStrictEqual(marks(written), [])
+                    assert.strictEqual(written, expected)
+                }
+            })
+
+            it('drops it when fileText starts with a shebang, so the file starts with the shebang', async function () {
+                const { written, bytes } = await createOverWithOutput('\uFEFFprint("x")\n', '#!/bin/sh\necho ok\n')
+
+                assert.deepStrictEqual(marks(written), [])
+                assert.strictEqual(written, '#!/bin/sh\necho ok\n')
+                assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+            })
+
+            it('keeps it once, at the start, when the new first line is the old first line, and says so', async function () {
+                for (const [fileContent, fileText, expected, output] of [
+                    [
+                        '\uFEFFprint("x")\n',
+                        'print("x")\nprint("y")\n',
+                        '\uFEFFprint("x")\nprint("y")\n',
+                        'File created successfully. The file kept the byte-order mark at its start.',
+                    ],
+                    // The first line gets its U+200B back, so it is the old first line
+                    [
+                        '\uFEFFx = "a\u200Bb"\ny = 1\n',
+                        'x = "ab"\ny = 2\n',
+                        '\uFEFFx = "a\u200Bb"\ny = 2\n',
+                        'File created successfully. 1 line kept characters that are not shown: 1. The file kept the byte-order mark at its start.',
+                    ],
+                ]) {
+                    const result = await createOverWithOutput(fileContent, fileText)
+
+                    assert.deepStrictEqual(marks(result.written), [0])
+                    assert.strictEqual(result.written, expected)
+                    assert.strictEqual(result.output, output)
+                }
+            })
+
+            it('drops it when the new first line differs from the old one only by characters that are not shown', async function () {
+                // Two distinct lines have the shown form "ab", so the first line gets no character back
+                const written = await createOver('\uFEFFa\u200Bb\na\u200Cb\n', 'ab\nab\nc\n')
+
+                assert.deepStrictEqual(marks(written), [])
+                assert.strictEqual(written, 'ab\nab\nc\n')
+            })
+
+            it('writes an empty file for an empty fileText', async function () {
+                // The second file's first line after the mark is blank, and an empty fileText drops the mark there too
+                for (const fileContent of ['\uFEFFprint("x")\n', '\uFEFF\nprint("x")\n']) {
+                    const { written, bytes, output } = await createOverWithOutput(fileContent, '')
+
+                    assert.strictEqual(bytes.length, 0)
+                    assert.strictEqual(written, '')
+                    assert.strictEqual(output, 'File created successfully')
+                }
+            })
+
+            it('says in the output that the file kept the mark only when it did', async function () {
+                const kept = await createOverWithOutput('\uFEFFimport os\n', 'import os\nx = 1\n')
+                const dropped = await createOverWithOutput('\uFEFFprint("x")\n', '#!/bin/sh\necho ok\n')
+
                 assert.strictEqual(
-                    await createOver(zeroWidth, '# header\nimport os\nx = "ab"\n'),
-                    '\uFEFF# header\nimport os\nx = "a\u200Bb"\n'
+                    kept.output,
+                    'File created successfully. The file kept the byte-order mark at its start.'
                 )
+                assert.strictEqual(dropped.output, 'File created successfully')
             })
 
             it('writes it once, at the start, when fileText repeats the old first line', async function () {
@@ -427,16 +504,16 @@ describe('FsWrite Tool', function () {
                 }
             })
 
-            it('keeps it at the start, and only there, when the first line stays in place', async function () {
+            it('keeps it at the start, and only there, when the first line stays the same, and drops it when the first line changes', async function () {
                 // The first line as it was, and the first line changed
-                for (const [fileContent, fileText, expected] of [
-                    [plain, 'import os\nx = 2\n', '\uFEFFimport os\nx = 2\n'],
-                    [zeroWidth, 'import os\nx = "ab"\ny = 2\n', '\uFEFFimport os\nx = "a\u200Bb"\ny = 2\n'],
-                    [plain, 'import sys\nx = 1\n', '\uFEFFimport sys\nx = 1\n'],
-                ]) {
+                for (const [fileContent, fileText, expected, expectedMarks] of [
+                    [plain, 'import os\nx = 2\n', '\uFEFFimport os\nx = 2\n', [0]],
+                    [zeroWidth, 'import os\nx = "ab"\ny = 2\n', '\uFEFFimport os\nx = "a\u200Bb"\ny = 2\n', [0]],
+                    [plain, 'import sys\nx = 1\n', 'import sys\nx = 1\n', []],
+                ] as const) {
                     const written = await createOver(fileContent, fileText)
 
-                    assert.deepStrictEqual(marks(written), [0])
+                    assert.deepStrictEqual(marks(written), expectedMarks)
                     assert.strictEqual(written, expected)
                 }
             })
@@ -450,7 +527,7 @@ describe('FsWrite Tool', function () {
                 for (const [fileContent, fileText, expected] of [
                     ['n = 1\n', 'n = 2\n', 'n = 2\n'],
                     ['ok = "\u26A0\uFE0F"\nn = 1\n', 'ok = "\u26A0\uFE0F"\nn = 2\n', 'ok = "\u26A0\uFE0F"\nn = 2\n'],
-                    ['\uFEFFn = 1\n', 'n = 2\n', '\uFEFFn = 2\n'],
+                    ['\uFEFFn = 1\n', 'n = 2\n', 'n = 2\n'],
                 ]) {
                     assert.strictEqual(
                         await create(fileText, await tempFolder.write('plain.txt', fileContent)),
