@@ -97,8 +97,8 @@ export class ArtifactManager {
     /**
      * Processes the files of each directory in `newDirectories` as part of `workspaceFolder`, the workspace folder that
      * the file event handler found for them. A directory that is itself a symbolic link is skipped, as the initial sync
-     * does not follow one either. The result holds the file metadata of every directory that was processed without an
-     * error.
+     * does not follow one either, and so is a directory whose real path is not in the real path of `workspaceFolder`.
+     * The result holds the file metadata of every directory that was processed without an error.
      */
     async addNewDirectories(newDirectories: URI[], workspaceFolder: WorkspaceFolder): Promise<FileMetadata[]> {
         const zipFileMetadata: FileMetadata[] = []
@@ -118,6 +118,13 @@ export class ArtifactManager {
                     continue
                 }
                 const workspacePath = URI.parse(workspaceFolder.uri).path
+                // A link above the directory, such as linkdir for linkdir/sub, has the same effect
+                if (!this.isRealPathInWorkspaceFolder(workspacePath, directory.path)) {
+                    this.logging.debug(
+                        `Skipped new directory ${directory.path}: its real path is outside the workspace folder`
+                    )
+                    continue
+                }
                 const relativePath = path.relative(workspacePath, directory.path)
 
                 const filesByLanguage = await this.processDirectory(workspaceFolder, directory.path, relativePath)
@@ -557,6 +564,16 @@ export class ArtifactManager {
             }
         }
         return undefined
+    }
+
+    /**
+     * Whether the real path of `targetPath` is the real path of `workspacePath` or below it. Both paths are resolved, so
+     * that a workspace folder that is opened through a symbolic link keeps the paths below it. Throws when a path cannot
+     * be resolved, for example when it does not exist.
+     */
+    private isRealPathInWorkspaceFolder(workspacePath: string, targetPath: string): boolean {
+        const relativePath = path.relative(fs.realpathSync(workspacePath), fs.realpathSync(targetPath))
+        return relativePath !== '..' && !relativePath.startsWith('..' + path.sep) && !path.isAbsolute(relativePath)
     }
 
     private async updateWorkspaceFiles(

@@ -30,7 +30,23 @@ describe('ArtifactManager', () => {
         // also check the file metadata that is returned
         processDirectory = sinon.stub(artifactManager, 'processDirectory').resolves(new Map())
         processFilesByLanguage = sinon.stub(artifactManager as any, 'processFilesByLanguage').resolves([])
+        // The real-path check of addNewDirectories reads the disk too, and the paths of these tests do not exist
+        sinon.stub(artifactManager as any, 'isRealPathInWorkspaceFolder').returns(true)
     })
+
+    /**
+     * Creates the workspace folder ws, with src/real.ts, and next to it the folder outside, with sub/secret.ts.
+     * ws/linkdir links to outside.
+     */
+    function createTreeWithLinkedDirectory(tempDir: string): { ws: string; folder: WorkspaceFolder } {
+        const ws = path.join(tempDir, 'ws')
+        fs.mkdirSync(path.join(ws, 'src'), { recursive: true })
+        fs.writeFileSync(path.join(ws, 'src', 'real.ts'), 'export const real = 1\n')
+        fs.mkdirSync(path.join(tempDir, 'outside', 'sub'), { recursive: true })
+        fs.writeFileSync(path.join(tempDir, 'outside', 'sub', 'secret.ts'), 'export const subSecret = 1\n')
+        fs.symlinkSync(path.join(tempDir, 'outside'), path.join(ws, 'linkdir'))
+        return { ws, folder: { uri: URI.file(ws).toString(), name: 'ws' } }
+    }
 
     afterEach(() => {
         sinon.restore()
@@ -141,6 +157,66 @@ describe('ArtifactManager', () => {
                         `Skipped new directory ${path.join(ws, 'linkdir')}: it is a symbolic link`
                     )
                 })
+
+                it('returns no file metadata and stores no file for a directory below a linked directory', async () => {
+                    const { ws, folder } = createTreeWithLinkedDirectory(tempDir)
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+                    const debug = sinon.spy(logging, 'debug')
+
+                    // ws/linkdir/sub is a real directory, outside/sub, so lstat does not report a symbolic link
+                    const result = await manager.addNewDirectories([URI.file(path.join(ws, 'linkdir', 'sub'))], folder)
+
+                    assert.deepStrictEqual(result, [])
+                    assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                    sinon.assert.calledWith(
+                        debug,
+                        `Skipped new directory ${path.join(ws, 'linkdir', 'sub')}: its real path is outside the workspace folder`
+                    )
+                })
+
+                it('processes the next directory of the batch after a directory below a linked directory', async () => {
+                    const { ws, folder } = createTreeWithLinkedDirectory(tempDir)
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    const result = await manager.addNewDirectories(
+                        [URI.file(path.join(ws, 'linkdir', 'sub')), URI.file(path.join(ws, 'src'))],
+                        folder
+                    )
+
+                    assert.deepStrictEqual(
+                        result.map(metadata => metadata.relativePath),
+                        [path.join('ws', 'src', 'files.zip')]
+                    )
+                    assert.deepStrictEqual(
+                        manager
+                            .getLanguagesForWorkspaceFolder(folder)
+                            ?.get('typescript')
+                            ?.map(metadata => metadata.filePath),
+                        [path.join(ws, 'src', 'real.ts')]
+                    )
+                })
+
+                it('processes a directory of a workspace folder that is opened through a symbolic link', async () => {
+                    const { ws } = createTreeWithLinkedDirectory(tempDir)
+                    const wsLink = path.join(tempDir, 'ws-link')
+                    fs.symlinkSync(ws, wsLink)
+                    const linkedFolder: WorkspaceFolder = { uri: URI.file(wsLink).toString(), name: 'ws' }
+                    const manager = new ArtifactManager({} as Workspace, logging, [linkedFolder])
+
+                    const result = await manager.addNewDirectories([URI.file(path.join(wsLink, 'src'))], linkedFolder)
+
+                    assert.deepStrictEqual(
+                        result.map(metadata => metadata.relativePath),
+                        [path.join('ws', 'src', 'files.zip')]
+                    )
+                    assert.deepStrictEqual(
+                        manager
+                            .getLanguagesForWorkspaceFolder(linkedFolder)
+                            ?.get('typescript')
+                            ?.map(metadata => metadata.filePath),
+                        [path.join(wsLink, 'src', 'real.ts')]
+                    )
+                })
             })
         }
     })
@@ -165,6 +241,35 @@ describe('ArtifactManager', () => {
                 'src'
             )
         })
+
+        // Not run on Windows, where creating a directory symbolic link needs a privilege that a test run may not have
+        if (process.platform !== 'win32') {
+            describe('on a temporary directory tree', () => {
+                let tempDir: string
+
+                beforeEach(() => {
+                    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-manager-'))
+                })
+
+                afterEach(() => {
+                    fs.rmSync(tempDir, { recursive: true, force: true })
+                })
+
+                it('returns no file metadata for a directory renamed to a path below a linked directory', async () => {
+                    const { ws, folder } = createTreeWithLinkedDirectory(tempDir)
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    const result = await manager.handleRename(
+                        folder,
+                        URI.file(path.join(ws, 'old')).toString(),
+                        URI.file(path.join(ws, 'linkdir', 'sub')).toString()
+                    )
+
+                    assert.deepStrictEqual(result, [])
+                    assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                })
+            })
+        }
     })
 
     describe('handleDeletedPathAndGetLanguages', () => {
