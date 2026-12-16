@@ -118,7 +118,9 @@ export abstract class DependencyGraph {
     }
 
     /**
-     * Each .gitignore file in `files` applies only to the files in its own folder and below.
+     * Each .gitignore file in `files` applies only to the files in its own folder and below. When `rootPath` is below
+     * the workspace folder, the .gitignore files in the folders above `rootPath`, up to and including the workspace
+     * folder, apply too.
      * @param rootPath root folder of the scan
      * @returns list of files without those that are git ignored
      */
@@ -126,7 +128,10 @@ export abstract class DependencyGraph {
         // Pattern to find .gitignore files with either windows or unix path styles
         const gitIgnorePattern = /.*[\/\\]\.gitignore$/
 
-        const gitIgnoreFiles = files.filter(file => gitIgnorePattern.test(file))
+        const gitIgnoreFiles = [
+            ...(await this.getGitIgnoreFilesAbove(rootPath)),
+            ...files.filter(file => gitIgnorePattern.test(file)),
+        ]
 
         if (gitIgnoreFiles.length === 0) {
             return files
@@ -143,6 +148,34 @@ export abstract class DependencyGraph {
             `.gitignore files applied: ${gitIgnoreFiles.length}; files excluded: ${files.length - keptFiles.length} of ${files.length}`
         )
         return keptFiles
+    }
+
+    /**
+     * @returns each absolute `.gitignore` path in the workspace folder and in each folder below it down to the parent
+     * of `rootPath` for which workspace.fs.exists is true. None when `rootPath` is the workspace folder or is not below
+     * it.
+     */
+    private async getGitIgnoreFilesAbove(rootPath: string): Promise<string[]> {
+        const workspaceFolderPath = path.resolve(this._workspaceFolderPath)
+        const relativeRootPath = path.relative(workspaceFolderPath, path.resolve(rootPath))
+        if (
+            relativeRootPath === '' ||
+            relativeRootPath === '..' ||
+            relativeRootPath.startsWith('..' + path.sep) ||
+            path.isAbsolute(relativeRootPath)
+        ) {
+            return []
+        }
+
+        const folderNames = relativeRootPath.split(path.sep)
+        const gitIgnoreFiles: string[] = []
+        for (let depth = 0; depth < folderNames.length; depth++) {
+            const gitIgnoreFile = path.join(workspaceFolderPath, ...folderNames.slice(0, depth), '.gitignore')
+            if (await this.workspace.fs.exists(gitIgnoreFile)) {
+                gitIgnoreFiles.push(gitIgnoreFile)
+            }
+        }
+        return gitIgnoreFiles
     }
 
     /**
