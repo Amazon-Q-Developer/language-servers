@@ -185,6 +185,19 @@ describe('YamlLanguageService schema loading', () => {
         assert.strictEqual(fetchStub.callCount, 0)
     })
 
+    it('does not use the JSON body of a failed response (404) as the schema', async () => {
+        const schemaUrl = 'https://schemas.example.com/aws/schema/missing.json'
+        fetchStub.callsFake(async () => new Response('{"type":"string"}', { status: 404 }))
+
+        const diagnostics = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, schemaUrl)
+
+        assert.ok(
+            diagnostics.some(d => d.message.includes(schemaUrl)),
+            JSON.stringify(diagnostics)
+        )
+        assert.ok(!diagnostics.some(d => /Incorrect type/i.test(d.message)), JSON.stringify(diagnostics))
+    })
+
     it('still shows a load failure of an allowed URL (404)', async () => {
         const schemaUrl = 'https://schemas.example.com/aws/schema/missing.json'
         fetchStub.callsFake(async () => new Response('{"not": ', { status: 404 }))

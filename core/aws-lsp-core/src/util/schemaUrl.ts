@@ -15,12 +15,18 @@
  * one with no `$schema`. The reason goes to the console once (see warnRefusedSchema).
  * Redirects are not followed (`redirect: 'error'`), so an allowed host that answers 3xx fails to load. List the final
  * host of a redirect instead (json.schemastore.org answers 301 to www.schemastore.org).
+ * The check and the request must use one string. Parsers disagree on odd input (a backslash ends the host for the
+ * WHATWG URL parser, but vscode-uri and url.parse read on to the next slash), so a URL with a backslash, a tab, a new
+ * line, a space or another control character is refused, and the URL that is requested is the one the check approved
+ * in its canonical form (`canonicalSchemaUrl`), never the raw string.
  * A default schema URL with no folder (`https://h.example/`) allows every path on its origin.
  * The JSON language service serves the JSON Schema meta-schemas that vscode-json-languageservice ships (draft-04 and
  * draft-07) with no request, under their http and https forms, with or without the trailing `#` (builtInMetaSchema).
  * Draft 2019-09 and 2020-12 are not shipped, so they are refused like any other URL. The YAML service has no
  * built-in meta-schemas, so there they are refused too.
  */
+
+import { URI } from 'vscode-uri'
 
 const MAX_SCHEMA_BYTES = 64 * 1024 * 1024
 const SCHEMA_TIMEOUT_MS = 60_000
@@ -35,11 +41,37 @@ export class SchemaUrlNotAllowedError extends Error {
     }
 }
 
+const UNSAFE_URL_CHARACTERS = /[\u0000-\u0020\u007f\\]/
+
+/**
+ * The URL to request for an allowed schema URL: the canonical (WHATWG) form of it, or undefined when the URL is not
+ * allowed. Request this string, not the input. It is checked to read the same way in vscode-uri, which the
+ * content handlers use, so no parser can send it to another host than the one that was checked.
+ */
+export function canonicalSchemaUrl(
+    url: string,
+    defaultSchemaUri: string | undefined,
+    allowedSchemaHosts?: string[]
+): string | undefined {
+    if (!isAllowedSchemaUrl(url, defaultSchemaUri, allowedSchemaHosts)) {
+        return undefined
+    }
+    const canonical = new URL(url)
+    if (URI.parse(canonical.href).authority !== canonical.host) {
+        return undefined
+    }
+    return canonical.href
+}
+
 export function isAllowedSchemaUrl(
     url: string,
     defaultSchemaUri: string | undefined,
     allowedSchemaHosts?: string[]
 ): boolean {
+    // WHATWG URL drops tabs and new lines and reads a backslash as a slash. Other parsers do not.
+    if (typeof url !== 'string' || UNSAFE_URL_CHARACTERS.test(url)) {
+        return false
+    }
     const requested = parseHttps(url)
     // A user name or password in a URL is a way to fake a host in front of the real one.
     if (!requested || requested.username || requested.password) {
@@ -138,7 +170,8 @@ export async function fetchAllowedSchema(
     defaultSchemaUri: string | undefined,
     allowedSchemaHosts?: string[]
 ): Promise<SchemaFetchResult> {
-    if (!isAllowedSchemaUrl(url, defaultSchemaUri, allowedSchemaHosts)) {
+    const canonicalUrl = canonicalSchemaUrl(url, defaultSchemaUri, allowedSchemaHosts)
+    if (!canonicalUrl) {
         warnRefusedSchema(url, defaultSchemaUri, allowedSchemaHosts)
         throw new SchemaUrlNotAllowedError(url)
     }
@@ -146,7 +179,7 @@ export async function fetchAllowedSchema(
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), SCHEMA_TIMEOUT_MS)
     try {
-        const response = await fetch(url, { redirect: 'error', signal: controller.signal })
+        const response = await fetch(canonicalUrl, { redirect: 'error', signal: controller.signal })
         return { ok: response.ok, content: await readLimited(response, url) }
     } finally {
         clearTimeout(timer)

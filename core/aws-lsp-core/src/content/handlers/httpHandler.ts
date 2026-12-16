@@ -24,6 +24,10 @@ export class HttpHandler implements ContentRequestMiddleware {
         }
 
         const response = await this.httpContentDownloader.request(uri.toString(), {})
+        // An error page is never content. request-light already rejects these, so this guards other requesters.
+        if (!(response.status >= 200 && response.status < 300)) {
+            throw new Error(`Unable to load ${uri.toString()}: HTTP status ${response.status}`)
+        }
         const latestETag = getETag(response.headers)
         return { content: response.responseText, eTag: latestETag }
     }

@@ -1,8 +1,16 @@
 import * as assert from 'assert'
 import * as http from 'http'
+import * as url from 'url'
+import { URI } from 'vscode-uri'
 import { AddressInfo } from 'net'
 import sinon from 'ts-sinon'
-import { SchemaUrlNotAllowedError, builtInMetaSchema, fetchAllowedSchema, isAllowedSchemaUrl } from './schemaUrl'
+import {
+    SchemaUrlNotAllowedError,
+    builtInMetaSchema,
+    canonicalSchemaUrl,
+    fetchAllowedSchema,
+    isAllowedSchemaUrl,
+} from './schemaUrl'
 
 const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/aws/sam/schema/schema.json'
 
@@ -250,4 +258,84 @@ describe('builtInMetaSchema', function () {
             assert.strictEqual(builtInMetaSchema(url), undefined)
         })
     }
+})
+
+const CANON_DEFAULT = 'https://schemas.example.com/aws/sam/schema.json'
+const CANON_HOSTS = ['json.example.org', 'xn--mnchen-3ya.de']
+// [input, canonical URL that is requested, or undefined when refused]
+const CANONICAL_CASES: [string, string | undefined][] = [
+    ['https://schemas.example.com/aws/sam/x.json', 'https://schemas.example.com/aws/sam/x.json'],
+    ['HTTPS://SCHEMAS.EXAMPLE.COM/aws/sam/x.json', 'https://schemas.example.com/aws/sam/x.json'],
+    ['https://schemas.example.com:443/aws/sam/x.json', 'https://schemas.example.com/aws/sam/x.json'],
+    ['https://schemas.example.com/aws/sam/x.json?a=b#frag', 'https://schemas.example.com/aws/sam/x.json?a=b#frag'],
+    ['https://json.example.org/x.json', 'https://json.example.org/x.json'],
+    ['https://JSON.example.org:443/x.json', 'https://json.example.org/x.json'],
+    ['https://m\u00fcnchen.de/x.json', 'https://xn--mnchen-3ya.de/x.json'],
+    ['https://schemas.example.com:8443/aws/sam/x.json', undefined],
+    ['https://schemas.example.com./aws/sam/x.json', undefined],
+    ['https://schemas.example.com\\@evil.example.net/aws/sam/x.json', undefined],
+    ['https://schemas.example.com\\aws/sam/x.json', undefined],
+    ['https://schemas.example.com/aws\\sam/x.json', undefined],
+    ['https://schemas.example.com/aws/sam\\..\\x.json', undefined],
+    ['https://schemas.example.com/aws/sam/x\t.json', undefined],
+    ['https://schemas.example.com/aws/sam/x\n.json', undefined],
+    ['https://schemas.example.com/aws/sam/x\r.json', undefined],
+    ['https://schemas.exa\tmple.com/aws/sam/x.json', undefined],
+    ['https://schemas.example.com/aws/sam/x .json', undefined],
+    [' https://schemas.example.com/aws/sam/x.json', undefined],
+    ['https://schemas.example.com/aws/sam/x.json ', undefined],
+    ['https://schemas.example.com/aws/sam/%2e%2e/x.json', undefined],
+    ['https://schemas.example.com/aws/sam/%2fx.json', undefined],
+    ['https://schemas.example.com/aws/sam/%5cx.json', undefined],
+    ['https://user@schemas.example.com/aws/sam/x.json', undefined],
+    ['https://schemas.example.com@evil.example.net/aws/sam/x.json', undefined],
+    ['https://schemas.example.com#@evil.example.net/aws/sam/x.json', undefined],
+    ['https://schemas.example.com?@evil.example.net/aws/sam/x.json', undefined],
+    ['https://json.example.org\\@evil.example.net/x.json', undefined],
+    ['https://json.example.org\\evil.example.net/x.json', undefined],
+    ['https://json.example.org%5C@evil.example.net/x.json', undefined],
+    ['https://json.example.org%09.evil.example.net/x.json', undefined],
+    ['https://json.example.org:443@evil.example.net/x.json', undefined],
+]
+
+describe('canonicalSchemaUrl', function () {
+    for (const [input, expected] of CANONICAL_CASES) {
+        it(`${expected ? 'requests ' + expected : 'refuses'} for ${JSON.stringify(input)}`, function () {
+            assert.strictEqual(canonicalSchemaUrl(input, CANON_DEFAULT, CANON_HOSTS), expected)
+        })
+    }
+
+    it('never returns a string that vscode-uri and url.parse read as another host than WHATWG does', function () {
+        for (const [input] of CANONICAL_CASES) {
+            const canonical = canonicalSchemaUrl(input, CANON_DEFAULT, CANON_HOSTS)
+            if (canonical) {
+                assert.strictEqual(url.parse(URI.parse(canonical).toString()).host, new URL(canonical).host)
+            }
+        }
+    })
+
+    it('requests the canonical URL, not the input', async function () {
+        const fetchStub = sinon.stub(globalThis, 'fetch').resolves(new Response('{}'))
+        try {
+            await fetchAllowedSchema('HTTPS://SCHEMAS.EXAMPLE.COM:443/aws/sam/x.json', CANON_DEFAULT)
+            assert.strictEqual(fetchStub.firstCall.args[0], 'https://schemas.example.com/aws/sam/x.json')
+        } finally {
+            fetchStub.restore()
+        }
+    })
+
+    it('makes no request for a backslash URL on an allowed host', async function () {
+        const fetchStub = sinon.stub(globalThis, 'fetch').resolves(new Response('{}'))
+        const warnStub = sinon.stub(console, 'warn')
+        try {
+            await assert.rejects(
+                fetchAllowedSchema('https://json.example.org\\@evil.example.net/x.json', '', CANON_HOSTS),
+                SchemaUrlNotAllowedError
+            )
+            assert.strictEqual(fetchStub.callCount, 0)
+        } finally {
+            fetchStub.restore()
+            warnStub.restore()
+        }
+    })
 })

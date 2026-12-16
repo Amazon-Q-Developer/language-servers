@@ -4,6 +4,7 @@ import * as http from 'http'
 import { AddressInfo } from 'net'
 import * as os from 'os'
 import * as path from 'path'
+import * as url from 'url'
 import sinon from 'ts-sinon'
 import { NoRedirectHttpRequester } from '@aws/lsp-core'
 import { createJsonSchemaResolver } from './schemaResolver'
@@ -20,7 +21,7 @@ describe('createJsonSchemaResolver', () => {
         process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cfn-resolver-test-'))
         requestStub = sinon
             .stub(NoRedirectHttpRequester.prototype, 'request')
-            .callsFake(async () => ({ responseText: '{"type":"object"}', headers: { etag: 'e1' } }) as any)
+            .callsFake(async () => ({ responseText: '{"type":"object"}', headers: { etag: 'e1' }, status: 200 }) as any)
         warnStub = sinon.stub(console, 'warn')
     })
 
@@ -112,6 +113,62 @@ describe('createJsonSchemaResolver', () => {
             assert.deepStrictEqual(hits, ['/start'])
         } finally {
             server.close()
+        }
+    })
+
+    describe('one URL for the check and the request', () => {
+        for (const uri of [
+            'https://json.example.org\\evil.example.net/x.json',
+            'https://json.example.org/x\t.json',
+            'https://json.example.org/x\n.json',
+            'https://json.example.org%5C@evil.example.net/x.json',
+            'https://json.example.org:443@evil.example.net/x.json',
+            'https://evil.example.net\\@json.example.org/x.json',
+            'https://json.example.org./x.json',
+            'https://json.example.org:8443/x.json',
+        ]) {
+            it(`makes no request for ${JSON.stringify(uri)}`, async () => {
+                const resolve = createJsonSchemaResolver(DEFAULT_URL, ['json.example.org'])
+
+                assert.strictEqual(await resolve(uri), '{}')
+                assert.deepStrictEqual(requestedUrls(), [])
+            })
+        }
+
+        it('requests the canonical form of an allowed URL', async () => {
+            const resolve = createJsonSchemaResolver(DEFAULT_URL, ['json.example.org'])
+
+            await resolve('HTTPS://JSON.example.org:443/x.json')
+
+            assert.ok(requestedUrls().length > 0)
+            assert.ok(requestedUrls().every(requested => requested === 'https://json.example.org/x.json'))
+        })
+
+        it('does not use the body of a failed response as a schema', async () => {
+            requestStub.callsFake(async () => ({ responseText: '{"type":"object"}', headers: {}, status: 404 }) as any)
+            const resolve = createJsonSchemaResolver(DEFAULT_URL)
+
+            await assert.rejects(resolve(DEFAULT_URL), /404/)
+        })
+
+        // The host a requester really contacts: request-light parses the string with url.parse.
+        const contactedHosts = () => requestStub.getCalls().map(call => url.parse(String(call.args[0])).hostname)
+
+        for (const uri of [
+            'https://json.example.org\\@evil.example.net/x.json',
+            'https://json.example.org\\evil.example.net/x.json',
+            'https://json.example.org\\.evil.example.net/x.json',
+        ]) {
+            it(`never contacts a host other than the allowed one for ${JSON.stringify(uri)}`, async () => {
+                const resolve = createJsonSchemaResolver(DEFAULT_URL, ['json.example.org'])
+
+                await resolve(uri).catch(() => {})
+
+                assert.ok(
+                    contactedHosts().every(host => host === 'json.example.org'),
+                    `contacted ${JSON.stringify(contactedHosts())}`
+                )
+            })
         }
     })
 })

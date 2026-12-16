@@ -6,7 +6,7 @@ import {
     UriCacheRepository,
     UriResolver,
     UriResolverBuilder,
-    isAllowedSchemaUrl,
+    canonicalSchemaUrl,
 } from '@aws/lsp-core'
 
 /**
@@ -33,7 +33,9 @@ export function createJsonSchemaResolver(defaultSchemaUri: string, allowedSchema
     const resolve = builder.build()
     let warned = false
     return async (uri: string) => {
-        if (!isAllowedSchemaUrl(uri, defaultSchemaUri, allowedSchemaHosts)) {
+        // Request the canonical URL the check approved, not the raw string: the pipeline below parses it again.
+        const canonicalUri = canonicalSchemaUrl(uri, defaultSchemaUri, allowedSchemaHosts)
+        if (!canonicalUri) {
             // Same quiet result as the built-in loaders; the reason is written to the console once.
             if (!warned) {
                 warned = true
@@ -43,6 +45,6 @@ export function createJsonSchemaResolver(defaultSchemaUri: string, allowedSchema
             }
             return '{}'
         }
-        return resolve(uri)
+        return resolve(canonicalUri)
     }
 }

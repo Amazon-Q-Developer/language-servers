@@ -120,7 +120,9 @@ export class YamlLanguageService implements AwsLanguageService {
             this.props.allowedSchemaHosts
         )
         if (!ok) {
+            // An error page is not a schema. Show the failure, and fetch again on the next request.
             this.schemaLoadFailed = true
+            throw new Error(`Schema not loaded: ${url} (request failed)`)
         }
         return content
     }
