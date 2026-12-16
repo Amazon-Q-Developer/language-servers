@@ -717,6 +717,16 @@ bld/
             assert.deepStrictEqual(kept, [inProj('src', 'App', 'Program.cs')])
         })
 
+        it('applies the .gitignore file of the workspace folder to a scan root in a folder whose name starts with ..', async () => {
+            const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, proj)
+            const cacheScanRoot = inProj('..cache', 'App')
+            const files = [path.join(cacheScanRoot, 'Program.cs'), path.join(cacheScanRoot, 'bin', 'Debug', 'Gen.cs')]
+
+            const kept = await graph.filterFiles(cacheScanRoot, files)
+
+            assert.deepStrictEqual(kept, [path.join(cacheScanRoot, 'Program.cs')])
+        })
+
         it('does not apply a .gitignore file above the workspace folder', async () => {
             const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, inProj('src'))
             const files = await graph.getFiles(scanRoot)
