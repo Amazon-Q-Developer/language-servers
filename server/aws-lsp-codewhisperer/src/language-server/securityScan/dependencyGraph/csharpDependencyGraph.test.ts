@@ -689,4 +689,61 @@ bld/
             assert.deepStrictEqual(kept, files)
         })
     })
+
+    describe('Test filterFiles in a repository below the workspace folder', () => {
+        const ws = path.resolve('/ws')
+        const inWs = (...segments: string[]) => path.join(ws, ...segments)
+        // /ws/.gitignore excludes all of /ws/external, and /ws/external/Lib is a repository of its own
+        const gitIgnoreContents: Record<string, string> = {
+            [inWs('.gitignore')]: '/external/\n',
+            [inWs('external', 'Lib', '.gitignore')]: 'Bar.cs\n',
+        }
+        let existingPaths: string[]
+
+        beforeEach(() => {
+            mockedFs.readFile.reset()
+            mockedFs.exists.reset()
+            mockedFs.exists.callsFake(async (filePath: string) => existingPaths.includes(filePath))
+            mockedFs.readFile.callsFake(async (filePath: string) => {
+                const content = gitIgnoreContents[filePath]
+                if (content === undefined) {
+                    throw new Error(`unexpected read of ${filePath}`)
+                }
+                return content
+            })
+        })
+
+        async function filterInScanRoot(scanRoot: string) {
+            const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, ws)
+            const files = [path.join(scanRoot, 'Foo.cs'), path.join(scanRoot, 'Bar.cs')]
+            return { files, kept: await graph.filterFiles(scanRoot, files) }
+        }
+
+        it('applies no .gitignore file above the folder that holds .git', async () => {
+            existingPaths = [inWs('.gitignore'), inWs('external', 'Lib', '.git')]
+
+            const { files, kept } = await filterInScanRoot(inWs('external', 'Lib', 'src'))
+
+            assert.deepStrictEqual(kept, files)
+            Sinon.assert.neverCalledWith(mockedFs.readFile, inWs('.gitignore'))
+        })
+
+        it('applies the .gitignore file of the folder that holds .git', async () => {
+            existingPaths = [inWs('.gitignore'), inWs('external', 'Lib', '.gitignore'), inWs('external', 'Lib', '.git')]
+
+            const { kept } = await filterInScanRoot(inWs('external', 'Lib', 'src'))
+
+            assert.deepStrictEqual(kept, [inWs('external', 'Lib', 'src', 'Foo.cs')])
+            Sinon.assert.neverCalledWith(mockedFs.readFile, inWs('.gitignore'))
+        })
+
+        it('applies no .gitignore file above a scan root that holds .git', async () => {
+            existingPaths = [inWs('.gitignore'), inWs('external', 'Lib', '.git')]
+
+            const { files, kept } = await filterInScanRoot(inWs('external', 'Lib'))
+
+            assert.deepStrictEqual(kept, files)
+            Sinon.assert.notCalled(mockedFs.readFile)
+        })
+    })
 })
