@@ -4,10 +4,17 @@
     "description": "CodeBuild CloudFormation Language Server Runtimes",
     "main": "out/index.js",
     "scripts": {
-        "compile": "tsc --build"
+        "compile": "tsc --build",
+        "test": "ts-mocha -b \"./src/**/*.test.ts\"",
+        "test:coverage": "c8 ts-mocha -b \"./src/**/*.test.ts\""
     },
     "dependencies": {
         "@aws/language-server-runtimes": "^0.3.14",
         "@aws/lsp-cloudformation": "^0.0.1"
+    },
+    "devDependencies": {
+        "c8": "^10.1.2",
+        "ts-mocha": "^11.1.0",
+        "ts-sinon": "^2.0.2"
     }
 }

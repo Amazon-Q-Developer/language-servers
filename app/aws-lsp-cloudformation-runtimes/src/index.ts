@@ -5,40 +5,16 @@ import {
     createCloudFormationService,
     jsonSchemaUrl,
 } from '@aws/lsp-cloudformation'
-import {
-    CachedContentHandler,
-    FileHandler,
-    HttpHandler,
-    UriCacheRepository,
-    UriResolver,
-    UriResolverBuilder,
-    httpsUtils,
-} from '@aws/lsp-core'
+import { httpsUtils } from '@aws/lsp-core'
 import { ProposedFeatures, createConnection } from 'vscode-languageserver/node'
-
-function createJsonSchemaResolver(): UriResolver {
-    const builder = new UriResolverBuilder()
-
-    const cacheRepository = new UriCacheRepository()
-
-    builder
-        .addHandler(new FileHandler())
-        .addHandler(
-            new CachedContentHandler({
-                cacheRepository: cacheRepository,
-            })
-        )
-        .addHandler(new HttpHandler())
-
-    return builder.build()
-}
+import { createJsonSchemaResolver } from './schemaResolver'
 
 const connection = createConnection(ProposedFeatures.all)
 
 const serviceProps: CloudFormationServiceProps = {
     displayName: CloudFormationServer.serverId,
     defaultSchemaUri: jsonSchemaUrl,
-    uriResolver: createJsonSchemaResolver(),
+    uriResolver: createJsonSchemaResolver(jsonSchemaUrl),
 }
 
 const cloudformationService = createCloudFormationService(serviceProps)

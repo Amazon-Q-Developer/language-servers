@@ -142,11 +142,17 @@ export function createCustomYamlLanguageServer(customService: YamlLanguageServic
     return YamlServerFactory(new MutuallyExclusiveLanguageService([customService]))
 }
 
-export const CreateYamlLanguageServer = (displayName: string, defaultSchemaUri: string, uriResolver?: UriResolver) =>
+export const CreateYamlLanguageServer = (
+    displayName: string,
+    defaultSchemaUri: string,
+    uriResolver?: UriResolver,
+    allowedSchemaHosts?: string[]
+) =>
     YamlServerFactory(
         create({
             displayName: displayName,
             defaultSchemaUri: defaultSchemaUri,
             uriResolver: uriResolver,
+            allowedSchemaHosts: allowedSchemaHosts,
         })
     )

@@ -1,4 +1,10 @@
-import { AwsLanguageService, MutuallyExclusiveLanguageService, UriResolver } from '@aws/lsp-core/out/base'
+import {
+    AwsLanguageService,
+    MutuallyExclusiveLanguageService,
+    SchemaUrlNotAllowedError,
+    UriResolver,
+    fetchAllowedSchema,
+} from '@aws/lsp-core/out/base'
 import { CompletionList, Diagnostic, Hover, Position, Range, TextEdit } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { LanguageService, LanguageSettings, getLanguageService } from 'yaml-language-server'
@@ -7,6 +13,12 @@ import { YamlFormattingOptions } from './formattingOptions'
 export type YamlLanguageServiceProps = {
     displayName: string
     defaultSchemaUri: string
+    /**
+     * https host names (exact match, no wildcards) whose files the built-in loader may fetch, in addition to the
+     * default schema and its folder. Ignored when `uriResolver` is set. With `defaultSchemaUri` '' and no hosts,
+     * every `$schema` URL is refused.
+     */
+    allowedSchemaHosts?: string[]
     uriResolver?: UriResolver
 }
 
@@ -92,19 +104,29 @@ export class YamlLanguageService implements AwsLanguageService {
             }
             return content
         } catch (error) {
+            if (error instanceof SchemaUrlNotAllowedError) {
+                // A refused URL gives an empty schema and no warning on the document. The reason is in the console.
+                // This is not the same as a document with no schema line: a document's own `$schema` replaces the
+                // default schema, so a document whose `$schema` is refused is not validated at all.
+                return '{}'
+            }
             this.schemaLoadFailed = true
             throw error
         }
     }
 
     private async fetchSchema(url: string): Promise<string> {
-        const response = await fetch(url)
-        if (!response.ok) {
+        const { ok, content } = await fetchAllowedSchema(
+            url,
+            this.props.defaultSchemaUri,
+            this.props.allowedSchemaHosts
+        )
+        if (!ok) {
+            // An error page is not a schema. Show the failure, and fetch again on the next request.
             this.schemaLoadFailed = true
+            throw new Error(`Schema not loaded: ${url} (request failed)`)
         }
-        const schema = await (await response.blob()).text()
-
-        return schema
+        return content
     }
 
     // A failed load stays cached, so clear it the way the per-request configure() used

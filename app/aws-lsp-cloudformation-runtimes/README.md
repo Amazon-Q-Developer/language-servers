@@ -1,0 +1,21 @@
+# aws-lsp-cloudformation-runtimes
+
+CloudFormation language server runtime.
+
+## Loading schemas
+
+`createJsonSchemaResolver(defaultSchemaUri, allowedSchemaHosts?)` loads only the default schema, files in its folder,
+and https URLs on `allowedSchemaHosts` (exact host names). Everything else is answered with an empty schema and no
+warning on the document; the reason is written to the console once. A template whose own `$schema` is refused is not
+validated at all, because a document's `$schema` replaces the default schema.
+
+- `file:` schemas no longer load. Before, a `$schema` of `file:///...` read a local file; an edited template must not be
+  able to do that. A host that needs local schema files passes its own resolver.
+- `http:` URLs, other hosts and other repositories on `raw.githubusercontent.com` are refused.
+- Redirects are not followed. An allowed host that redirects fails to load; list the final host. This holds in Node only:
+  the browser build of request-light uses XMLHttpRequest, which follows redirects.
+- The draft-04 and draft-07 JSON Schema meta-schemas load from the JSON library's copy with no request, for JSON
+  documents. YAML documents get no meta-schema validation. Draft 2019-09 and 2020-12 are refused.
+- An `allowedSchemaHosts` entry is a plain lower-case host name (punycode for a Unicode name), with no port, scheme, path,
+  wildcard or trailing dot. An entry in another form does not match.
+- The content cache still serves the default schema and its folder. A cached copy of a refused URL is not served.

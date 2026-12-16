@@ -145,12 +145,14 @@ export function createCustomJsonLanguageServer(customService: JsonLanguageServic
 export const CreateJsonLanguageServer = (
     defaultSchemaUri: string,
     allowComments?: boolean,
-    uriResolver?: UriResolver
+    uriResolver?: UriResolver,
+    allowedSchemaHosts?: string[]
 ) =>
     JsonServerFactory(
         create({
             defaultSchemaUri: defaultSchemaUri,
             allowComments: allowComments,
             uriResolver: uriResolver,
+            allowedSchemaHosts: allowedSchemaHosts,
         })
     )
