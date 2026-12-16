@@ -1,7 +1,6 @@
 import { Workspace } from '@aws/language-server-runtimes/server-interface'
 import { GitIgnoreAcceptor } from '@gerhobbelt/gitignore-parser'
 import * as parser from '@gerhobbelt/gitignore-parser'
-import * as pathUtils from './path'
 import * as path from 'path'
 
 type GitIgnoreRelativeAcceptor = {
@@ -58,13 +57,20 @@ export class GitIgnoreFilter {
             }
             const normalizedFile = path.normalize(file)
             return this.acceptors.every(acceptor => {
-                if (!pathUtils.isInDirectory(acceptor.folderPath, normalizedFile)) {
+                const systemDependantRelativePath = path.relative(acceptor.folderPath, normalizedFile)
+                // Decided from path.relative alone: pathUtils.isInDirectory reads a backslash as a separator even on
+                // Linux and macOS, where it can be part of a folder name
+                const isBelowFolder =
+                    systemDependantRelativePath !== '' &&
+                    systemDependantRelativePath !== '..' &&
+                    !systemDependantRelativePath.startsWith('..' + path.sep) &&
+                    !path.isAbsolute(systemDependantRelativePath)
+                if (!isBelowFolder) {
                     // .gitignore file is responsible only for it's subfolders
                     return true
                 }
                 // careful with Windows, if ignore pattern is `build`
                 // the library accepts `build\file.js`, but does not accept `build/file.js`
-                const systemDependantRelativePath = path.relative(acceptor.folderPath, normalizedFile)
                 const posixPath = systemDependantRelativePath.split(path.sep).join(path.posix.sep)
                 return acceptor.acceptor.accepts(posixPath)
             })

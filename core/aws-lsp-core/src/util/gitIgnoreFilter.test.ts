@@ -112,4 +112,17 @@ describe('GitIgnoreFilter', () => {
 
         assert.deepStrictEqual(kept, [inRoot('public.cs')])
     })
+
+    // On Windows a backslash is a separator, so a folder cannot have this name there
+    if (process.platform !== 'win32') {
+        it('applies a .gitignore file in a folder named \\ only inside that folder', async () => {
+            const kept = await filter({ [path.join(rootPath, '\\', '.gitignore')]: '*.cs\n' }, [
+                inRoot('Program.cs'),
+                inRoot('src', 'Program.cs'),
+                path.join(rootPath, '\\', 'Inside.cs'),
+            ])
+
+            assert.deepStrictEqual(kept, [inRoot('Program.cs'), inRoot('src', 'Program.cs')])
+        })
+    }
 })
