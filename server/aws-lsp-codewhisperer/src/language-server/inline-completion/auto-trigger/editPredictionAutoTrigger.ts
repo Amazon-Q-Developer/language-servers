@@ -236,7 +236,7 @@ export class EditClassifier {
         }
         // 1. Last Character
         const lastChar = this.features.lastCharacter
-        const myLastCharCoef = lastCharCoefficients[lastChar] ?? 0
+        const myLastCharCoef = Object.hasOwn(lastCharCoefficients, lastChar) ? lastCharCoefficients[lastChar] : 0
 
         // 2. Last Line Length
         const lastLineLength = this.features.lastLineLength
@@ -270,11 +270,11 @@ export class EditClassifier {
 
         // 6. Language
         const lang = this.features.language
-        const myLangCoef = languageCoefficients[lang] ?? 0
+        const myLangCoef = Object.hasOwn(languageCoefficients, lang) ? languageCoefficients[lang] : 0
 
         // 7. Keyword
         const kw = this.features.keyword
-        const myKeywordCoef = keyWordCoefficients[kw] ?? 0
+        const myKeywordCoef = Object.hasOwn(keyWordCoefficients, kw) ? keyWordCoefficients[kw] : 0
 
         // 8. AR
         const myArCoef = arCoefficients.previous5 * this.features.userAR

@@ -8,6 +8,7 @@ import * as sinon from 'sinon'
 import { EditClassifier, editPredictionAutoTrigger } from './editPredictionAutoTrigger'
 import { EditPredictionConfigManager } from './editPredictionConfig'
 import { ClientFileContextClss, FileContext, getFileContext } from '../../../shared/codeWhispererService'
+import { CodewhispererLanguage } from '../../../shared/languageDetection'
 import { Logging, Position } from '@aws/language-server-runtimes/server-interface'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { CursorTracker } from '../tracker/cursorTracker'
@@ -917,16 +918,16 @@ LIMIT 10;`
         /**
          * Calls inferTriggerChar for a document change that inserts `insertedText`, then the EditClassifier constructor
          * and shouldTriggerEdits, which runs score, in the order that the edit completion handler calls them. The cursor
-         * is at the end of `leftContent`. Returns the trigger text, every logged line and the features of the line that
-         * score logs.
+         * is at the end of `leftContent`, and the inferred language id is `languageId`. Returns the trigger text, every
+         * logged line, the features of the line that score logs and the score.
          */
-        function scoreAndLog(leftContent: string, insertedText: string) {
+        function scoreAndLog(leftContent: string, insertedText: string, languageId: CodewhispererLanguage = 'java') {
             const leftLines = leftContent.split('\n')
             const document = TextDocument.create('file:///test.java', 'java', 1, `${leftContent}\n}`)
             const fileContext = new ClientFileContextClss({
                 textDocument: document,
                 position: Position.create(leftLines.length - 1, leftLines[leftLines.length - 1].length),
-                inferredLanguageId: 'java',
+                inferredLanguageId: languageId,
                 workspaceFolder: undefined,
             })
             assert.strictEqual(fileContext.leftFileContent, leftContent)
@@ -942,7 +943,7 @@ LIMIT 10;`
                 debug: sinon.stub(),
             }
 
-            new EditClassifier(
+            const { score } = new EditClassifier(
                 {
                     fileContext,
                     triggerChar,
@@ -972,7 +973,7 @@ LIMIT 10;`
             const features = JSON.parse(
                 scoreLines[0].split('@@features@@')[1].split('@@linear combination of features@@')[0]
             )
-            return { triggerChar, loggedLines, features }
+            return { triggerChar, loggedLines, features, score }
         }
 
         it('logs the length in place of a keyword or a trigger text that is not a key of its coefficient table', function () {
@@ -1013,12 +1014,43 @@ LIMIT 10;`
             assert.strictEqual(features.lastCharacter, '(')
         })
 
-        it('logs the length of a keyword or a trigger text that is an inherited object property, such as constructor', function () {
-            const { triggerChar, features } = scoreAndLog('class A {\n    constructor', 'toString')
+        it('logs the length of a keyword or a trigger text that is an inherited object property, such as constructor, and scores it like an unknown name', function () {
+            const { triggerChar, features, score } = scoreAndLog('class A {\n    constructor', 'toString')
 
             assert.strictEqual(triggerChar, 'toString')
             assert.deepStrictEqual(features.keyword, { length: 'constructor'.length })
             assert.deepStrictEqual(features.lastCharacter, { length: 'toString'.length })
+            assert.ok(Number.isFinite(score), `The score is ${score}`)
+            // A keyword and a trigger text of the same lengths that are keys of no coefficient table
+            const unknownNames = scoreAndLog(
+                `class A {\n    ${'x'.repeat('constructor'.length)}`,
+                'x'.repeat('toString'.length)
+            )
+            assert.strictEqual(score, unknownNames.score)
+
+            const valueOf = scoreAndLog('class A {\n    String.valueOf', '(')
+            assert.ok(Number.isFinite(valueOf.score), `The score of valueOf is ${valueOf.score}`)
+            const unknownKeyword = scoreAndLog(`class A {\n    String.${'x'.repeat('valueOf'.length)}`, '(')
+            assert.strictEqual(valueOf.score, unknownKeyword.score)
+        })
+
+        it('scores a name that Object.prototype defines, as a keyword, a trigger text or a language, like an unknown name of the same length', function () {
+            const names = Object.getOwnPropertyNames(Object.prototype)
+            assert.ok(names.includes('valueOf'))
+            const scoreOf = {
+                keyword: (name: string) => scoreAndLog(`class A {\n    String.${name}`, '(').score,
+                'trigger text': (name: string) => scoreAndLog('class A {\n    int x = 1;', name).score,
+                language: (name: string) =>
+                    scoreAndLog('class A {\n    int x = 1;', ';', name as CodewhispererLanguage).score,
+            }
+
+            for (const name of names) {
+                for (const [feature, scoreAs] of Object.entries(scoreOf)) {
+                    const score = scoreAs(name)
+                    assert.ok(Number.isFinite(score), `The ${feature} ${name} scores ${score}`)
+                    assert.strictEqual(score, scoreAs('x'.repeat(name.length)), `The ${feature} ${name}`)
+                }
+            }
         })
     })
 })
