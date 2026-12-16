@@ -460,10 +460,11 @@ describe('CodeWhispererService', function () {
                 ;(service as any).client = {
                     send: sandbox.stub().resolves({
                         ...response,
-                        $metadata: { requestId: 'sub-request-id', httpStatusCode: 200 },
-                        $response: {
+                        // The token client adds the HTTP response headers to $metadata as httpHeaders
+                        $metadata: {
                             requestId: 'sub-request-id',
-                            httpResponse: { statusCode: 200, headers: { 'x-sub-header': 'sub-header-value' } },
+                            httpStatusCode: 200,
+                            httpHeaders: { 'x-sub-header': 'sub-header-value' },
                         },
                     }),
                 }
