@@ -67,14 +67,18 @@ export class FsReplace {
      * The requested `params.path` is not resolved again.
      */
     public async invoke(params: FsReplaceParams, targetPath: CheckedTarget): Promise<InvokeOutput> {
-        const { fileUpdate, restoredLineCount } = await this.handleReplace(params, targetPath)
-        let content = 'File updated successfully'
+        const { fileUpdate, restoredLineCount, droppedByteOrderMark } = await this.handleReplace(params, targetPath)
+        const notes = ['File updated successfully']
         if (restoredLineCount > 0) {
             const lines = restoredLineCount === 1 ? '1 line' : `${restoredLineCount} lines`
             const kept = `${lines} of the new text kept characters that are not shown`
             this.logging.debug(`fsReplace: ${kept}`)
-            content += `. ${kept}.`
+            notes.push(kept)
         }
+        if (droppedByteOrderMark) {
+            notes.push('The byte-order mark at the start of the file was dropped, so the file starts with #!')
+        }
+        const content = notes.length > 1 ? `${notes.join('. ')}.` : notes[0]
 
         return {
             fileUpdate,
@@ -99,18 +103,20 @@ export class FsReplace {
 
     private async handleReplace(params: ReplaceParams, targetPath: CheckedTarget) {
         let restoredLineCount = 0
+        let droppedByteOrderMark = false
         const fileUpdate = await updateCheckedFile(
             this.workspace,
             targetPath,
             fileContent => {
                 const replaced = getReplaceContent(params, fileContent)
                 restoredLineCount = replaced.restoredLineCount
+                droppedByteOrderMark = replaced.droppedByteOrderMark
                 return replaced.content
             },
             {},
             this.logging
         )
-        return { fileUpdate, restoredLineCount }
+        return { fileUpdate, restoredLineCount, droppedByteOrderMark }
     }
 
     public getSpec() {
@@ -172,10 +178,12 @@ export class FsReplace {
 }
 
 /**
- * The new file content, and the number of lines of the diffs' new text that got back characters that are not shown
- * and that the match of no later diff overlaps
+ * The new file content; whether the byte-order mark at its start was dropped; and the number of lines of the diffs'
+ * new text that got back characters that are not shown and that neither the match of a later diff nor that dropped
+ * mark overlaps
  */
 const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
+    const originalContent = fileContent
     // The start and end in fileContent of each of those lines
     let keptLines: { start: number; end: number }[] = []
     // Detect the line ending (CRLF, LF, or CR) of the file text as the model reads it, so a character that
@@ -241,7 +249,15 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         // Perform the replacement using string operations instead of regex
         fileContent = fileContent.substring(0, startIndex) + replacement + fileContent.substring(endIndex)
     }
-    return { content: fileContent, restoredLineCount: keptLines.length }
+    // A byte-order mark before #! can stop the shebang from working. So when the file starts with the mark and #!
+    // after the diffs, and did not before them, the mark is dropped
+    const droppedByteOrderMark = fileContent.startsWith('\uFEFF#!') && !originalContent.startsWith('\uFEFF#!')
+    if (droppedByteOrderMark) {
+        fileContent = fileContent.substring(1)
+        // A counted line that starts with the mark is no longer whole
+        keptLines = keptLines.filter(line => line.start > 0)
+    }
+    return { content: fileContent, restoredLineCount: keptLines.length, droppedByteOrderMark }
 }
 
 /** The start and end, plus `offset`, of each line of `text` whose 1-based number is in `lineNumbers` */

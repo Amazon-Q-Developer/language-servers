@@ -460,6 +460,7 @@ describe('FsReplace Tool', function () {
                     output: result.output.content,
                     keptLogs: keptLogs.map(call => String(call.args[0])),
                     content: await features.workspace.fs.readFile(filePath),
+                    bytes: await fs.readFile(filePath),
                 }
             }
 
@@ -676,6 +677,57 @@ describe('FsReplace Tool', function () {
                     assert.strictEqual(output, 'File updated successfully')
                     assert.deepStrictEqual(keptLogs, [])
                 }
+            })
+
+            describe('when the file starts with a byte-order mark', function () {
+                const dropped = 'The byte-order mark at the start of the file was dropped, so the file starts with #!'
+
+                it('drops the mark when newStr puts #! right after it, so the file starts with #!, and says so', async function () {
+                    for (const [fileText, oldStr, newStr, expected, expectedOutput] of [
+                        // An exact match
+                        [
+                            '\uFEFFimport os\n',
+                            'import os',
+                            '#!/usr/bin/env python3\nimport os',
+                            '#!/usr/bin/env python3\nimport os\n',
+                            `File updated successfully. ${dropped}.`,
+                        ],
+                        // A match in the text as the model reads it. The last line keeps its U+200B
+                        [
+                            '\uFEFFimport os\nx = "a\u200Bb"\n',
+                            'import os\nx = "ab"',
+                            '#!/usr/bin/env python3\nimport os\nx = "ab"',
+                            '#!/usr/bin/env python3\nimport os\nx = "a\u200Bb"\n',
+                            `File updated successfully. 1 line of the new text kept characters that are not shown. ${dropped}.`,
+                        ],
+                    ]) {
+                        const { output, content, bytes } = await replaceWithOutput(fileText, [{ oldStr, newStr }])
+
+                        assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                        assert.strictEqual(content, expected)
+                        assert.strictEqual(output, expectedOutput)
+                    }
+                })
+
+                it('keeps a mark that was before #! at the start of the file before the diffs', async function () {
+                    const { output, content } = await replaceWithOutput('\uFEFF#!/bin/sh\necho a\n', [
+                        { oldStr: 'echo a', newStr: 'echo b' },
+                    ])
+
+                    assert.strictEqual(content, '\uFEFF#!/bin/sh\necho b\n')
+                    assert.strictEqual(output, 'File updated successfully')
+                })
+
+                it('does not count a kept line that starts with the dropped mark', async function () {
+                    // The line "#!/bin/sh" gets back the U+FEFF before it, which then starts the file before #!
+                    const { output, keptLogs, content } = await replaceWithOutput('X\n\uFEFF#!/bin/sh\n', [
+                        { oldStr: 'X\n#!/bin/sh', newStr: '#!/bin/sh' },
+                    ])
+
+                    assert.strictEqual(content, '#!/bin/sh\n')
+                    assert.strictEqual(output, `File updated successfully. ${dropped}.`)
+                    assert.deepStrictEqual(keptLogs, [])
+                })
             })
         })
 
