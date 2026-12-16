@@ -96,8 +96,9 @@ export class ArtifactManager {
 
     /**
      * Processes the files of each directory in `newDirectories` as part of `workspaceFolder`, the workspace folder that
-     * the file event handler found for them. The result holds the file metadata of every directory that was processed
-     * without an error.
+     * the file event handler found for them. A directory that is itself a symbolic link is skipped, as the initial sync
+     * does not follow one either. The result holds the file metadata of every directory that was processed without an
+     * error.
      */
     async addNewDirectories(newDirectories: URI[], workspaceFolder: WorkspaceFolder): Promise<FileMetadata[]> {
         const zipFileMetadata: FileMetadata[] = []
@@ -110,6 +111,12 @@ export class ArtifactManager {
 
         for (const directory of newDirectories) {
             try {
+                // processDirectory would read the files of the folder that the link points to, which can be outside
+                // the workspace folder
+                if (fs.lstatSync(directory.path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+                    this.logging.debug(`Skipped new directory ${directory.path}: it is a symbolic link`)
+                    continue
+                }
                 const workspacePath = URI.parse(workspaceFolder.uri).path
                 const relativePath = path.relative(workspacePath, directory.path)
 

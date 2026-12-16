@@ -1,5 +1,8 @@
 import * as sinon from 'sinon'
 import * as assert from 'assert'
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
 import { URI } from 'vscode-uri'
 import { Logging, Workspace, WorkspaceFolder } from '@aws/language-server-runtimes/server-interface'
 import { ArtifactManager, FileMetadata } from './artifactManager'
@@ -89,6 +92,57 @@ describe('ArtifactManager', () => {
 
             assert.deepStrictEqual(result, [libFile])
         })
+
+        // Not run on Windows, where creating a directory symbolic link needs a privilege that a test run may not have
+        if (process.platform !== 'win32') {
+            describe('on a temporary directory tree', () => {
+                let tempDir: string
+
+                beforeEach(() => {
+                    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-manager-'))
+                })
+
+                afterEach(() => {
+                    fs.rmSync(tempDir, { recursive: true, force: true })
+                })
+
+                it('returns no file metadata for a new directory that is a symbolic link', async () => {
+                    // ws/linkdir links to a folder outside the workspace folder ws
+                    const ws = path.join(tempDir, 'ws')
+                    fs.mkdirSync(path.join(ws, 'src'), { recursive: true })
+                    fs.writeFileSync(path.join(ws, 'src', 'real.ts'), 'export const real = 1\n')
+                    fs.mkdirSync(path.join(tempDir, 'outside'))
+                    fs.writeFileSync(path.join(tempDir, 'outside', 'secret.ts'), 'export const secret = 1\n')
+                    fs.symlinkSync(path.join(tempDir, 'outside'), path.join(ws, 'linkdir'))
+                    const folder: WorkspaceFolder = { uri: URI.file(ws).toString(), name: 'ws' }
+                    // A manager of its own, without the stubs of the other tests, so that it reads the disk
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+                    const debug = sinon.spy(logging, 'debug')
+
+                    const result = await manager.addNewDirectories(
+                        [URI.file(path.join(ws, 'src')), URI.file(path.join(ws, 'linkdir'))],
+                        folder
+                    )
+
+                    // Only src gives file metadata
+                    assert.deepStrictEqual(
+                        result.map(metadata => metadata.relativePath),
+                        [path.join('ws', 'src', 'files.zip')]
+                    )
+                    assert.deepStrictEqual(
+                        manager
+                            .getLanguagesForWorkspaceFolder(folder)
+                            ?.get('typescript')
+                            ?.map(metadata => metadata.filePath),
+                        [path.join(ws, 'src', 'real.ts')]
+                    )
+                    sinon.assert.calledWith(
+                        debug,
+                        `Skipped new directory ${path.join(ws, 'linkdir')}: it is a symbolic link`
+                    )
+                })
+            })
+        }
     })
 
     describe('handleRename', () => {
