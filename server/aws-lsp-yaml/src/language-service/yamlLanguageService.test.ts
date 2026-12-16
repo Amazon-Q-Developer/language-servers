@@ -33,12 +33,11 @@ async function validateWithSchema(props: Partial<YamlLanguageServiceProps>, sche
 
 describe('YamlLanguageService schema loading', () => {
     let fetchStub: sinon.SinonStub
-    let warnStub: sinon.SinonStub
 
     beforeEach(() => {
         fetchStub = sinon.stub(globalThis, 'fetch').callsFake(async () => schemaResponse({ type: 'object' }))
         // Refused URLs log a hint for developers; keep it out of the test output.
-        warnStub = sinon.stub(console, 'warn')
+        sinon.stub(console, 'warn')
     })
 
     afterEach(() => {
@@ -266,14 +265,4 @@ describe('YamlLanguageService schema loading', () => {
             assert.strictEqual(fetchStub.callCount, 0)
         })
     }
-
-    it('logs an allowedSchemaHosts entry that can never match, and matches nothing more', async () => {
-        await validateWithSchema(
-            { defaultSchemaUri: '', allowedSchemaHosts: ['yaml-svc.example.org:443'] },
-            'https://yaml-svc.example.org/s.json'
-        )
-
-        assert.ok(warnStub.getCalls().some(call => String(call.args[0]).includes('"yaml-svc.example.org:443"')))
-        assert.strictEqual(fetchStub.callCount, 0)
-    })
 })

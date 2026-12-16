@@ -12,8 +12,10 @@ validated at all, because a document's `$schema` replaces the default schema.
 - `file:` schemas no longer load. Before, a `$schema` of `file:///...` read a local file; an edited template must not be
   able to do that. A host that needs local schema files passes its own resolver.
 - `http:` URLs, other hosts and other repositories on `raw.githubusercontent.com` are refused.
-- Redirects are not followed. This holds in Node only: the browser build of request-light uses XMLHttpRequest, which follows redirects.
-- The draft-04 and draft-07 JSON Schema meta-schemas load from the JSON library's copy with no request. Draft 2019-09 and
-  2020-12 are refused.
-- `allowedSchemaHosts` entries must be plain lower-case host names (see the JSON README); an entry that cannot match is logged once. An allowed host that redirects fails to load; list the final host.
+- Redirects are not followed. An allowed host that redirects fails to load; list the final host. This holds in Node only:
+  the browser build of request-light uses XMLHttpRequest, which follows redirects.
+- The draft-04 and draft-07 JSON Schema meta-schemas load from the JSON library's copy with no request, for JSON
+  documents. YAML documents get no meta-schema validation. Draft 2019-09 and 2020-12 are refused.
+- An `allowedSchemaHosts` entry is a plain lower-case host name (punycode for a Unicode name), with no port, scheme, path,
+  wildcard or trailing dot. An entry in another form does not match.
 - The content cache still serves the default schema and its folder. A cached copy of a refused URL is not served.

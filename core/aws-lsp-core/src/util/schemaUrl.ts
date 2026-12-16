@@ -163,36 +163,6 @@ function isAllowedHost(requested: URL, allowedSchemaHosts: string[] | undefined)
     )
 }
 
-const warnedHosts = new Set<string>()
-
-/**
- * Logs once per entry of `allowedSchemaHosts` that can never match a URL, because it is not a plain host name as the URL
- * parser writes it: a port, a scheme, a path, a wildcard, a Unicode name (use punycode) or any other form the parser
- * changes. The entry is not changed or corrected, so what matches is the same as without this call.
- */
-export function warnUnusableAllowedHosts(allowedSchemaHosts: string[] | undefined): void {
-    for (const entry of allowedSchemaHosts ?? []) {
-        const key = String(entry)
-        if (warnedHosts.has(key)) {
-            continue
-        }
-        warnedHosts.add(key)
-        let parsed: string | undefined
-        try {
-            parsed =
-                typeof entry === 'string' && !entry.includes('*') ? new URL(`https://${entry}`).hostname : undefined
-        } catch {
-            parsed = undefined
-        }
-        if (typeof entry !== 'string' || entry === '' || parsed !== entry.toLowerCase()) {
-            console.warn(
-                `[@aws/lsp-json, @aws/lsp-yaml] allowedSchemaHosts entry ${JSON.stringify(entry)} can never match. ` +
-                    'Write a plain lower-case host name (punycode for a Unicode name), with no port, scheme, path or wildcard.'
-            )
-        }
-    }
-}
-
 export interface SchemaFetchResult {
     ok: boolean
     content: string

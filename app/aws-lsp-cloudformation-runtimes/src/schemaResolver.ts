@@ -8,7 +8,6 @@ import {
     UriResolverBuilder,
     builtInMetaSchema,
     canonicalSchemaUrl,
-    warnUnusableAllowedHosts,
 } from '@aws/lsp-core'
 
 /**
@@ -19,7 +18,6 @@ import {
  * empty schema and no warning on the document. The draft-04 and draft-07 meta-schemas load from the library's copy.
  */
 export function createJsonSchemaResolver(defaultSchemaUri: string, allowedSchemaHosts?: string[]): UriResolver {
-    warnUnusableAllowedHosts(allowedSchemaHosts)
     const builder = new UriResolverBuilder()
 
     const cacheRepository = new UriCacheRepository()

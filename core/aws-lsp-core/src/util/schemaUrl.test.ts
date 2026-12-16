@@ -10,7 +10,6 @@ import {
     canonicalSchemaUrl,
     fetchAllowedSchema,
     isAllowedSchemaUrl,
-    warnUnusableAllowedHosts,
 } from './schemaUrl'
 
 const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/aws/sam/schema/schema.json'
@@ -447,62 +446,5 @@ describe('default schemas whose path needs one spelling', function () {
         } finally {
             fetchStub.restore()
         }
-    })
-})
-
-describe('warnUnusableAllowedHosts', function () {
-    let warnStub: sinon.SinonStub
-
-    beforeEach(function () {
-        warnStub = sinon.stub(console, 'warn')
-    })
-
-    afterEach(function () {
-        sinon.restore()
-    })
-
-    // The log is once per entry for the whole process, so each test uses entries no other test uses.
-    for (const entry of [
-        'warn-a.example.org:443',
-        'warn-b.example.org/',
-        'https://warn-c.example.org',
-        'warn-d.example.org/path',
-        '*.warn-e.example.org',
-        'm\u00fcnchen-warn-f.de',
-        '',
-        'warn-g.example.org:8443',
-        'user@warn-h.example.org',
-    ]) {
-        it(`logs ${JSON.stringify(entry)} once and says it can never match`, function () {
-            warnUnusableAllowedHosts([entry])
-            warnUnusableAllowedHosts([entry])
-
-            assert.strictEqual(warnStub.callCount, 1)
-            assert.ok(warnStub.firstCall.args[0].includes(JSON.stringify(entry)))
-            assert.ok(warnStub.firstCall.args[0].includes('can never match'))
-        })
-    }
-
-    it('stays silent for entries that can match', function () {
-        warnUnusableAllowedHosts([
-            'ok-a.example.org',
-            'OK-B.Example.org',
-            'xn--mnchen-ok-c-ibb.de',
-            '[::1]',
-            '127.0.0.1',
-        ])
-
-        assert.strictEqual(warnStub.callCount, 0)
-    })
-
-    it('does not change what matches', function () {
-        // An entry with a port or a trailing dot is not corrected: it matches the same URLs as before.
-        warnUnusableAllowedHosts(['same-a.example.org:443', 'same-b.example.org.'])
-
-        assert.strictEqual(
-            isAllowedSchemaUrl('https://same-a.example.org/x.json', '', ['same-a.example.org:443']),
-            false
-        )
-        assert.strictEqual(isAllowedSchemaUrl('https://same-b.example.org/x.json', '', ['same-b.example.org.']), false)
     })
 })

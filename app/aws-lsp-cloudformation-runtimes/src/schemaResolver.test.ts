@@ -220,10 +220,4 @@ describe('createJsonSchemaResolver', () => {
             assert.deepStrictEqual(JSON.parse(await resolve(alias.replace(/#$/, ''))), {})
         })
     })
-
-    it('logs an allowedSchemaHosts entry that can never match', () => {
-        createJsonSchemaResolver(DEFAULT_URL, ['resolver-entry.example.org:443'])
-
-        assert.ok(String(warnStub.firstCall.args[0]).includes('"resolver-entry.example.org:443"'))
-    })
 })

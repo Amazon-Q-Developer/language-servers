@@ -4,7 +4,6 @@ import {
     SchemaUrlNotAllowedError,
     UriResolver,
     fetchAllowedSchema,
-    warnUnusableAllowedHosts,
 } from '@aws/lsp-core/out/base'
 import { CompletionList, Diagnostic, Hover, Position, Range, TextEdit } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
@@ -37,7 +36,6 @@ export class YamlLanguageService implements AwsLanguageService {
         if (props.uriResolver) {
             resolveUri = props.uriResolver
         } else {
-            warnUnusableAllowedHosts(props.allowedSchemaHosts)
             resolveUri = url => this.fetchSchema(url)
         }
 
