@@ -4727,7 +4727,8 @@ export class AgenticChatController implements ChatHandlers {
 
     /**
      * The full lines of the first cursor position or selection in the document, or undefined when the request has no
-     * document or cursor, or when the lines cannot be read
+     * document or cursor, or when the lines cannot be read. A selection that ends at character 0 of a later line does
+     * not include that line.
      */
     async #getInlineChatSelectedLines(params: InlineChatParams): Promise<string | undefined> {
         const cursor = params.cursorState?.[0]
@@ -4737,9 +4738,10 @@ export class AgenticChatController implements ChatHandlers {
         try {
             const document = await this.#triggerContext.getTextDocumentFromUri(params.textDocument.uri)
             const { start, end } = 'range' in cursor ? cursor.range : { start: cursor.position, end: cursor.position }
+            const endLine = end.character === 0 && end.line > start.line ? end.line : end.line + 1
             return document?.getText({
                 start: { line: start.line, character: 0 },
-                end: { line: end.line + 1, character: 0 },
+                end: { line: endLine, character: 0 },
             })
         } catch (err) {
             this.#log(`Could not read the inline chat selection: ${getErrorMsg(err as Error)}`)

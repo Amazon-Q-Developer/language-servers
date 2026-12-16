@@ -3032,6 +3032,45 @@ describe('AgenticChatController', () => {
                 assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"')
             })
 
+            it('keep their invisible characters from a selection that ends at the start of a line, without that line', async () => {
+                testFeatures.openDocument(
+                    TextDocument.create(
+                        'file:///end.py',
+                        'python',
+                        1,
+                        'before\nx = "a\u200Bb"\ny = 1\nx = "a\u200Cb"\nafter\n'
+                    )
+                )
+                generateAssistantResponseStub.callsFake(() =>
+                    Promise.resolve({
+                        $metadata: { requestId: mockMessageId },
+                        generateAssistantResponseResponse: createIterableResponse([
+                            { assistantResponseEvent: { content: 'x = "ab"\ny = 2' } },
+                        ]),
+                    })
+                )
+
+                for (const [end, body] of [
+                    // Line 3 is not selected, and its shown form is that of line 1
+                    [{ line: 3, character: 0 }, 'x = "a\u200Bb"\ny = 2'],
+                    // Line 3 is selected, so two selected lines have that shown form
+                    [{ line: 3, character: 1 }, 'x = "ab"\ny = 2'],
+                    // An empty selection reads its line, as a cursor position does
+                    [{ line: 1, character: 0 }, 'x = "a\u200Bb"\ny = 2'],
+                ] as const) {
+                    const result = await chatController.onInlineChatPrompt(
+                        {
+                            prompt: { prompt: 'Change y' },
+                            textDocument: { uri: 'file:///end.py' },
+                            cursorState: [{ range: { start: { line: 1, character: 0 }, end } }],
+                        },
+                        mockCancellationToken
+                    )
+
+                    assert.strictEqual((result as InlineChatResult).body, body, `selection end ${JSON.stringify(end)}`)
+                }
+            })
+
             it('need no restorer when the selection has no invisible characters', async () => {
                 const restorer = sinon.spy(sharedUtils, 'createLineRestorer')
 
