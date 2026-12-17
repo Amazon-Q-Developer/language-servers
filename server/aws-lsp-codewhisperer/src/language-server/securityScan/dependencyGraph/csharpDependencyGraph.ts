@@ -90,7 +90,9 @@ export class CsharpDependencyGraph extends DependencyGraph {
                     throw new Error('"undefined" is invalid for queued file.')
                 }
                 this._pickedSourceFiles.add(currentFilePath)
-                this._totalSize += (await this.workspace.fs.getFileSize(currentFilePath)).size
+                const fileSize = (await this.workspace.fs.getFileSize(currentFilePath)).size
+                this._totalSize += fileSize
+                const totalLinesBefore = this._totalLines
 
                 const content = await this.workspace.fs.readFile(currentFilePath)
 
@@ -101,6 +103,8 @@ export class CsharpDependencyGraph extends DependencyGraph {
                         q.push(dependency)
                     })
                 }
+                // copyFilesToTmpDir takes these off the totals when it does not copy the file
+                this.recordAddedToTotals(currentFilePath, fileSize, this._totalLines - totalLinesBefore)
             }
         }
         return this._pickedSourceFiles

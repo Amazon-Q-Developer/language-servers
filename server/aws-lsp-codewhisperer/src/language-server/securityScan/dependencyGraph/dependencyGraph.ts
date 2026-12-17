@@ -42,6 +42,8 @@ export abstract class DependencyGraph {
     protected _tmpDir = ''
     protected _truncDir = ''
     protected _totalLines = 0
+    // The size and the line count that recordAddedToTotals recorded for each picked file
+    private _addedToTotals = new Map<string, { size: number; lines: number }>()
     protected logging: Logging
     protected _workspaceFolderPath: string
 
@@ -166,7 +168,16 @@ export abstract class DependencyGraph {
     }
 
     /**
-     * copy list of file to temp dir
+     * Records that the scan added `size` to _totalSize and `lines` to _totalLines for `filePath`
+     */
+    protected recordAddedToTotals(filePath: string, size: number, lines: number) {
+        const added = this._addedToTotals.get(filePath) ?? { size: 0, lines: 0 }
+        this._addedToTotals.set(filePath, { size: added.size + size, lines: added.lines + lines })
+    }
+
+    /**
+     * copy list of file to temp dir. A file that copyFileToTmp does not copy is removed from _pickedSourceFiles, and
+     * the size and the line count recorded for it with recordAddedToTotals are taken off _totalSize and _totalLines.
      */
     protected async copyFilesToTmpDir(files: Set<string> | string[], dir: string) {
         // Convert Set to an array for compatibility with Promise.all
@@ -175,26 +186,40 @@ export abstract class DependencyGraph {
         // Use Promise.all to asynchronously copy all files
         await Promise.all(
             fileArray.map(async filePath => {
-                await this.copyFileToTmp(filePath, dir)
+                if (!(await this.copyFileToTmp(filePath, dir))) {
+                    this.removePickedFile(filePath)
+                }
             })
         )
+    }
+
+    private removePickedFile(filePath: string) {
+        this._pickedSourceFiles.delete(filePath)
+        const added = this._addedToTotals.get(filePath)
+        if (added) {
+            this._totalSize -= added.size
+            this._totalLines -= added.lines
+            this._addedToTotals.delete(filePath)
+        }
     }
 
     /**
      * copy input file in temp dir (destDir) with same relative path of srcFile in destDir.
      * A file is not copied, and a warning is logged, when its copy would be destDir itself or a path not below destDir,
      * or when its real path is not below the real path of the folder that getProjectPath returns for it, or when either
-     * of those real paths cannot be resolved. The scan goes on with the other files in each of those cases.
+     * of those real paths cannot be resolved. The scan goes on with the other files in each of those cases, and
+     * copyFilesToTmpDir removes the file from _pickedSourceFiles.
      * @param srcFilePath file path to be copied
      * @param destDir destination directory path
+     * @returns whether the file was copied
      */
-    protected async copyFileToTmp(srcFilePath: string, destDir: string) {
+    protected async copyFileToTmp(srcFilePath: string, destDir: string): Promise<boolean> {
         const sourceWorkspacePath = await this.getProjectPath(srcFilePath)
         const fileRelativePath = path.relative(sourceWorkspacePath, srcFilePath)
         const destinationFileAbsolutePath = path.join(destDir, fileRelativePath)
         if (!relativePathWithin(destDir, destinationFileAbsolutePath)) {
             this.logging.warn('File not copied for the scan, as its copy would not be below the destination folder')
-            return
+            return false
         }
         // copyFile copies the file that a symbolic link points to. getFiles leaves out each link that it reads, but not
         // a link in the path of the folder that it is given, and the file to scan does not come from getFiles.
@@ -202,9 +227,10 @@ export abstract class DependencyGraph {
             this.logging.warn(
                 'File not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved'
             )
-            return
+            return false
         }
         await this.workspace.fs.copyFile(srcFilePath, destinationFileAbsolutePath, { ensureDir: true })
+        return true
     }
 
     /**

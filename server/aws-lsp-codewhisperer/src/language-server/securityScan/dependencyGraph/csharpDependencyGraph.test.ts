@@ -7,6 +7,7 @@ import * as path from 'path'
 import * as Sinon from 'sinon'
 import { StubbedInstance, stubInterface } from 'ts-sinon'
 import { CsharpDependencyGraph, importRegex } from './csharpDependencyGraph'
+import { Truncation } from './dependencyGraph'
 
 describe('Test CsharpDependencyGraph', () => {
     let csharpDependencyGraph: CsharpDependencyGraph
@@ -750,13 +751,14 @@ bld/
             mockedFs.isFile.reset()
             mockedFs.isFile.resolves(true)
             mockedFs.readFile.reset()
-            mockedFs.readFile.resolves('')
+            // Two lines and no import
+            mockedFs.readFile.resolves('class X {}\n')
             mockedFs.exists.reset()
             mockedFs.exists.resolves(false)
             mockedFs.readdir.reset()
         })
 
-        // Scans `filePath`, the only file in its folder, and returns the truncation folder and each copy destination
+        // Scans `filePath`, the only file in its folder, and returns the truncation and each copy destination
         async function scanCopyDestinations(filePath: string) {
             mockedFs.readdir.callsFake(async (dirPath: string) =>
                 dirPath === path.dirname(filePath)
@@ -784,13 +786,17 @@ bld/
                     `${destination} is not in the truncation folder ${truncation.rootDir}`
                 )
             }
-            return { rootDir: truncation.rootDir, destinations }
+            return { rootDir: truncation.rootDir, destinations, truncation }
         }
 
         it('copies a file below the workspace folder to its path relative to the workspace folder', async () => {
-            const { rootDir, destinations } = await scanCopyDestinations(path.join(workspaceFolder, 'App', 'x.cs'))
+            const filePath = path.join(workspaceFolder, 'App', 'x.cs')
+            const { rootDir, destinations, truncation } = await scanCopyDestinations(filePath)
 
             assert.deepStrictEqual(destinations, [path.join(rootDir, 'App', 'x.cs')])
+            assert.deepStrictEqual(truncation.scannedFiles, new Set([filePath]))
+            assert.strictEqual(truncation.srcPayloadSizeInBytes, 100)
+            assert.strictEqual(truncation.lines, 2)
         })
 
         it('copies a file in a sibling folder whose name starts with the workspace folder name into the truncation folder', async () => {
@@ -799,24 +805,30 @@ bld/
             assert.deepStrictEqual(destinations, [path.join(rootDir, 'x.cs')])
         })
 
-        it('does not copy a file whose path relative to its workspace folder leaves the truncation folder', async () => {
+        it('does not copy a file whose path relative to its workspace folder leaves the truncation folder, and leaves it out of the scanned files and the totals', async () => {
             // getWorkspaceFolder returns a workspace folder that does not hold the file
             mockedGetWorkspaceFolder.returns({ uri: workspaceFolder, name: 'project' })
 
-            const { destinations } = await scanCopyDestinations(path.resolve('/work/project-other/x.cs'))
+            const { destinations, truncation } = await scanCopyDestinations(path.resolve('/work/project-other/x.cs'))
 
             assert.deepStrictEqual(destinations, [])
             assert.strictEqual(mockedLogging.warn.callCount, 1)
+            assert.deepStrictEqual(truncation.scannedFiles, new Set())
+            assert.strictEqual(truncation.srcPayloadSizeInBytes, 0)
+            assert.strictEqual(truncation.lines, 0)
         })
 
-        it('does not copy a file whose copy would be the truncation folder itself', async () => {
+        it('does not copy a file whose copy would be the truncation folder itself, and leaves it out of the scanned files and the totals', async () => {
             // isFile is false, so getProjectPath returns the scanned path itself
             mockedFs.isFile.resolves(false)
 
-            const { destinations } = await scanCopyDestinations(path.resolve('/elsewhere/x.cs'))
+            const { destinations, truncation } = await scanCopyDestinations(path.resolve('/elsewhere/x.cs'))
 
             assert.deepStrictEqual(destinations, [])
             assert.strictEqual(mockedLogging.warn.callCount, 1)
+            assert.deepStrictEqual(truncation.scannedFiles, new Set())
+            assert.strictEqual(truncation.srcPayloadSizeInBytes, 0)
+            assert.strictEqual(truncation.lines, 0)
         })
     })
 
@@ -876,6 +888,23 @@ bld/
                 return [...files].filter(([, content]) => content.includes('outside secret')).map(([name]) => name)
             }
 
+            // The source path in ws of each file in the zip
+            function zipSourcePaths(files: Map<string, string>): Set<string> {
+                return new Set([...files.keys()].map(name => path.join(ws, ...name.split('/'))))
+            }
+
+            // The scanned files are those in the zip, and the size and the line count are those of App/Program.cs only
+            function assertOnlyProgramScanned(truncation: Truncation) {
+                const files = zipFiles(truncation.zipFileBuffer)
+                assert.deepStrictEqual([...files.keys()], ['App/Program.cs'])
+                assert.deepStrictEqual(truncation.scannedFiles, zipSourcePaths(files))
+                assert.strictEqual(
+                    truncation.srcPayloadSizeInBytes,
+                    Buffer.byteLength('namespace App { class Program {} }\n')
+                )
+                assert.strictEqual(truncation.lines, 2)
+            }
+
             it('leaves a symbolic link in the scanned folder out of the scanned files and the zip', async () => {
                 fs.symlinkSync('../../outside/secret.txt', path.join(ws, 'App', 'Leak.cs'))
                 const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
@@ -898,13 +927,88 @@ bld/
 
                 const files = zipFiles(truncation.zipFileBuffer)
                 assert.deepStrictEqual(zipPathsWithSecret(files), [])
-                assert.deepStrictEqual([...files.keys()], ['App/Program.cs'])
+                assertOnlyProgramScanned(truncation)
                 assert.deepStrictEqual(
                     mockedLogging.warn.getCalls().map(call => call.args[0]),
                     [
                         'File not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved',
                     ]
                 )
+            })
+
+            it('leaves a file whose copy would not be below the truncation folder out of the scanned files and the totals', async () => {
+                const mainPath = path.join(ws, 'App', 'Main.cs')
+                fs.writeFileSync(mainPath, 'namespace App {\n    class Main {}\n}\n')
+                // The workspace folder returned for Main.cs does not hold it
+                const otherFolder = path.join(tempDir, 'other')
+                diskWorkspace.getWorkspaceFolder = (uri: string) =>
+                    uri === mainPath ? { uri: otherFolder, name: 'other' } : undefined
+                const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
+
+                const truncation = await graph.generateTruncation(mainPath)
+
+                assertOnlyProgramScanned(truncation)
+                assert.deepStrictEqual(
+                    mockedLogging.warn.getCalls().map(call => call.args[0]),
+                    ['File not copied for the scan, as its copy would not be below the destination folder']
+                )
+            })
+
+            it('leaves a file whose real path cannot be resolved out of the scanned files and the totals', async () => {
+                const mainPath = path.join(ws, 'App', 'Main.cs')
+                fs.writeFileSync(mainPath, 'namespace App {\n    class Main {}\n}\n')
+                const realpathNative = fs.realpathSync.native
+                const realpathStub = Sinon.stub(fs.realpathSync, 'native').callsFake(((filePath: fs.PathLike) => {
+                    if (filePath === mainPath) {
+                        throw Object.assign(new Error(`ENOENT: no such file or directory, realpath '${mainPath}'`), {
+                            code: 'ENOENT',
+                        })
+                    }
+                    return realpathNative(filePath)
+                }) as typeof fs.realpathSync.native)
+                try {
+                    const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
+
+                    const truncation = await graph.generateTruncation(mainPath)
+
+                    assertOnlyProgramScanned(truncation)
+                    assert.deepStrictEqual(
+                        mockedLogging.warn.getCalls().map(call => call.args[0]),
+                        [
+                            'File not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved',
+                        ]
+                    )
+                } finally {
+                    realpathStub.restore()
+                }
+            })
+
+            it('takes off the totals the size and the lines of each pick of a file that is not copied', async () => {
+                const contents: Record<string, string> = {
+                    'Program.cs': 'using Lib;\nusing Helpers;\nnamespace App {}\n',
+                    'Helpers.cs': 'using Lib;\nnamespace Helpers {}\n',
+                    'Lib.cs': 'namespace Lib {}\n',
+                }
+                for (const [name, content] of Object.entries(contents)) {
+                    fs.writeFileSync(path.join(ws, 'App', name), content)
+                }
+                // Program.cs and Helpers.cs both import Lib, so the scan picks Lib.cs twice
+                const libPath = path.join(ws, 'App', 'Lib.cs')
+                diskWorkspace.getWorkspaceFolder = (uri: string) =>
+                    uri === libPath ? { uri: path.join(tempDir, 'other'), name: 'other' } : undefined
+                const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
+
+                const truncation = await graph.generateTruncation(path.join(ws, 'App', 'Program.cs'))
+
+                const files = zipFiles(truncation.zipFileBuffer)
+                assert.deepStrictEqual([...files.keys()].sort(), ['App/Helpers.cs', 'App/Program.cs'])
+                assert.deepStrictEqual(truncation.scannedFiles, zipSourcePaths(files))
+                assert.strictEqual(
+                    truncation.srcPayloadSizeInBytes,
+                    Buffer.byteLength(contents['Program.cs']) + Buffer.byteLength(contents['Helpers.cs'])
+                )
+                // 4 lines in Program.cs and 3 in Helpers.cs
+                assert.strictEqual(truncation.lines, 7)
             })
         })
     }
