@@ -913,7 +913,7 @@ bld/
             }
 
             it('leaves a symbolic link in the scanned folder out of the scanned files and the zip', async () => {
-                fs.symlinkSync('../../outside/secret.txt', path.join(ws, 'App', 'Leak.cs'))
+                fs.symlinkSync('../../outside/secret.txt', path.join(ws, 'App', 'Linked.cs'))
                 const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
 
                 const truncation = await graph.generateTruncation(path.join(ws, 'App', 'Program.cs'))
@@ -926,7 +926,7 @@ bld/
                 assert.strictEqual(mockedLogging.warn.callCount, 0)
                 Sinon.assert.calledWith(
                     mockedLogging.debug,
-                    `Symbolic link left out of the scan: ${path.join(ws, 'App', 'Leak.cs')}`
+                    `Symbolic link left out of the scan: ${path.join(ws, 'App', 'Linked.cs')}`
                 )
             })
 

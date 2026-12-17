@@ -374,8 +374,8 @@ describe('ArtifactManager', () => {
                 it('does not read the symbolic links inside a new directory', async () => {
                     const { ws, folder } = createTreeWithLinkedDirectory(tempDir)
                     // A link to a file and a link to a folder, both outside the workspace folder
-                    fs.symlinkSync(path.join(tempDir, 'outside', 'secret.ts'), path.join(ws, 'src', 'leak.ts'))
-                    fs.symlinkSync(path.join(tempDir, 'outside'), path.join(ws, 'src', 'linked'))
+                    fs.symlinkSync(path.join(tempDir, 'outside', 'secret.ts'), path.join(ws, 'src', 'linkedfile.ts'))
+                    fs.symlinkSync(path.join(tempDir, 'outside'), path.join(ws, 'src', 'linkeddir'))
                     const manager = new ArtifactManager({} as Workspace, logging, [folder])
 
                     const result = await manager.addNewDirectories([URI.file(path.join(ws, 'src'))], folder)
