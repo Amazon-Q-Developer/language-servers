@@ -285,6 +285,80 @@ describe('WorkspaceContext Server', () => {
                 )
             })
 
+            for (const order of ['before', 'after'] as const) {
+                it(`processes a created file ${order} a file of the same event that is a link to a missing file`, async () => {
+                    fs.symlinkSync(path.join(tempDir, 'missing.ts'), path.join(ws, 'src', 'dangling.ts'))
+                    fs.writeFileSync(path.join(ws, 'src', 'valid.ts'), 'export const valid = 1\n')
+                    const danglingFile = { uri: URI.file(path.join(ws, 'src', 'dangling.ts')).toString() }
+                    const validFile = { uri: URI.file(path.join(ws, 'src', 'valid.ts')).toString() }
+                    const files = order === 'before' ? [validFile, danglingFile] : [danglingFile, validFile]
+
+                    await features.lsp.workspace.onDidCreateFiles.firstCall.args[0]({ files })
+
+                    assert.deepStrictEqual(
+                        fileUploadJobManager.jobQueue.map(job => [
+                            job.eventType,
+                            job.file,
+                            job.fileMetadata.relativePath,
+                        ]),
+                        [
+                            [
+                                FileUploadJobType.DID_CREATE_FILE,
+                                validFile,
+                                path.join('ws', 'src', 'valid.ts', 'files.zip'),
+                            ],
+                        ]
+                    )
+                    sinon.assert.calledWith(
+                        features.logging.warn,
+                        sinon.match((message: string) =>
+                            message.startsWith(`Error processing created file ${danglingFile.uri}: Error: ENOENT`)
+                        )
+                    )
+                    sinon.assert.neverCalledWith(features.logging.error, sinon.match(/Error handling create event/))
+                })
+
+                it(`processes a renamed file ${order} a file of the same event renamed to a link to a missing file`, async () => {
+                    fs.symlinkSync(path.join(tempDir, 'missing.ts'), path.join(ws, 'src', 'dangling.ts'))
+                    fs.writeFileSync(path.join(ws, 'src', 'valid.ts'), 'export const valid = 1\n')
+                    const danglingRename = {
+                        oldUri: URI.file(path.join(ws, 'src', 'old-dangling.ts')).toString(),
+                        newUri: URI.file(path.join(ws, 'src', 'dangling.ts')).toString(),
+                    }
+                    const validRename = {
+                        oldUri: URI.file(path.join(ws, 'src', 'old-valid.ts')).toString(),
+                        newUri: URI.file(path.join(ws, 'src', 'valid.ts')).toString(),
+                    }
+                    const files = order === 'before' ? [validRename, danglingRename] : [danglingRename, validRename]
+
+                    await features.lsp.workspace.onDidRenameFiles.firstCall.args[0]({ files })
+
+                    assert.deepStrictEqual(
+                        fileUploadJobManager.jobQueue.map(job => [
+                            job.eventType,
+                            job.file,
+                            job.fileMetadata.relativePath,
+                        ]),
+                        [
+                            [
+                                FileUploadJobType.DID_RENAME_FILE,
+                                validRename,
+                                path.join('ws', 'src', 'valid.ts', 'files.zip'),
+                            ],
+                        ]
+                    )
+                    sinon.assert.calledWith(
+                        features.logging.warn,
+                        sinon.match((message: string) =>
+                            message.startsWith(
+                                `Error processing renamed file ${danglingRename.oldUri} to ${danglingRename.newUri}: Error: ENOENT`
+                            )
+                        )
+                    )
+                    sinon.assert.neverCalledWith(features.logging.error, sinon.match(/Error handling rename event/))
+                })
+            }
+
             it('processes a created directory whose name has no file extension', async () => {
                 fs.writeFileSync(path.join(ws, 'src', 'real.ts'), 'export const real = 1\n')
                 const addNewDirectories = sinon.spy(ArtifactManager.prototype, 'addNewDirectories')
