@@ -59,10 +59,12 @@ export class CsharpDependencyGraph extends DependencyGraph {
             await sleep(1000)
             const truncDirPath = this.getTruncDirPath()
             await this.copyFilesToTmpDir(this._pickedSourceFiles, truncDirPath)
-            // copyFilesToTmpDir removes each file that it does not copy. The scan fails, and removes the copies of the
-            // other files, when the file to scan is one of them.
+            // copyFilesToTmpDir removes each file that it does not copy. When the file to scan is one of them, the scan
+            // removes the copies of the other files and fails; a failure of that removal is logged, not thrown.
             if (!this._pickedSourceFiles.has(filePath)) {
-                await this.removeTmpFiles()
+                await this.removeTmpFiles().catch(error =>
+                    this.logging.warn(`Copies of the files to scan not removed: ${error}`)
+                )
                 throw new Error(fileToScanNotCopied)
             }
             const { zipFileBuffer, zipFileSize } = this.createZip(truncDirPath)

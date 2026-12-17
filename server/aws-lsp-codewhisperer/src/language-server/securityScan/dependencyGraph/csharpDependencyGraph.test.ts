@@ -953,6 +953,23 @@ bld/
                 }
             })
 
+            it('fails with the same error when the copies of the other files cannot be removed', async () => {
+                const linkPath = path.join(ws, 'App', 'Main.cs')
+                fs.symlinkSync('../../outside/secret.txt', linkPath)
+                ;(diskWorkspace.fs as any).rm = async () => {
+                    throw new Error('EBUSY: resource busy or locked')
+                }
+                const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
+
+                await assert.rejects(graph.generateTruncation(linkPath), { message: fileToScanNotCopied })
+
+                assert.ok(
+                    mockedLogging.warn.calledWith(
+                        'Copies of the files to scan not removed: Error: EBUSY: resource busy or locked'
+                    )
+                )
+            })
+
             it('leaves a file whose copy would not be below the truncation folder out of the scanned files and the totals', async () => {
                 const mainPath = path.join(ws, 'App', 'Main.cs')
                 fs.writeFileSync(mainPath, 'namespace App {\n    class Main {}\n}\n')
