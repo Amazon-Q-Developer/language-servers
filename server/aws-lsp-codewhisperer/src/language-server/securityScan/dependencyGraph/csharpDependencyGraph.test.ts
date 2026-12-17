@@ -1,5 +1,8 @@
 import { Logging, Workspace } from '@aws/language-server-runtimes/server-interface'
+import * as admZip from 'adm-zip'
 import * as assert from 'assert'
+import * as fs from 'fs'
+import * as os from 'os'
 import * as path from 'path'
 import * as Sinon from 'sinon'
 import { StubbedInstance, stubInterface } from 'ts-sinon'
@@ -131,6 +134,7 @@ describe('Test CsharpDependencyGraph', () => {
                             {
                                 isFile: () => false,
                                 isDirectory: () => true,
+                                isSymbolicLink: () => false,
                                 name: 'src',
                                 path: projectPathUri,
                             },
@@ -140,12 +144,14 @@ describe('Test CsharpDependencyGraph', () => {
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'sample.cs',
                                 path: path.join(projectPathUri, 'src'),
                             },
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'model.cs',
                                 path: path.join(projectPathUri, 'src'),
                             },
@@ -293,6 +299,7 @@ describe('Test CsharpDependencyGraph', () => {
                             {
                                 isFile: () => false,
                                 isDirectory: () => true,
+                                isSymbolicLink: () => false,
                                 name: 'src',
                                 path: projectPathUri,
                             },
@@ -302,18 +309,21 @@ describe('Test CsharpDependencyGraph', () => {
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'sample.cs',
                                 path: path.join(projectPathUri, 'src'),
                             },
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'model.cs',
                                 path: path.join(projectPathUri, 'src'),
                             },
                             {
                                 isFile: () => false,
                                 isDirectory: () => true,
+                                isSymbolicLink: () => false,
                                 name: 'props',
                                 path: path.join(projectPathUri, 'src'),
                             },
@@ -323,12 +333,14 @@ describe('Test CsharpDependencyGraph', () => {
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'scan.cs',
                                 path: path.join(projectPathUri, 'src', 'props'),
                             },
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'recommendation.cs',
                                 path: path.join(projectPathUri, 'src', 'props'),
                             },
@@ -475,6 +487,8 @@ namespace Amazon.Toolkit.Demo {
                 zipFileBuffer,
                 zipFileSize: zipSize,
             })
+            // The real-path check of copyFileToTmp reads the disk, and the paths of this test do not exist
+            Sinon.stub(csharpDependencyGraph as any, 'isRealPathBelow').returns(true)
             const expectedResult = {
                 rootDir: path.join(tempDirPath, 'codewhisperer_scan_111111111'),
                 zipFileBuffer,
@@ -505,6 +519,7 @@ namespace Amazon.Toolkit.Demo {
                             {
                                 isFile: () => false,
                                 isDirectory: () => true,
+                                isSymbolicLink: () => false,
                                 name: 'src',
                                 path: projectPathUri,
                             },
@@ -514,36 +529,42 @@ namespace Amazon.Toolkit.Demo {
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: '.gitignore',
                                 path: path.join(projectPathUri, 'src'),
                             },
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'sample.cs',
                                 path: path.join(projectPathUri, 'src'),
                             },
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'model.cs',
                                 path: path.join(projectPathUri, 'src'),
                             },
                             {
                                 isFile: () => false,
                                 isDirectory: () => true,
+                                isSymbolicLink: () => false,
                                 name: 'bin',
                                 path: path.join(projectPathUri, 'src'),
                             },
                             {
                                 isFile: () => false,
                                 isDirectory: () => true,
+                                isSymbolicLink: () => false,
                                 name: 'Obj',
                                 path: path.join(projectPathUri, 'src'),
                             },
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'ignoredFile1.cs',
                                 path: path.join(projectPathUri, 'src'),
                             },
@@ -551,12 +572,14 @@ namespace Amazon.Toolkit.Demo {
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'invite.ics',
                                 path: path.join(projectPathUri, 'src'),
                             },
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'topics',
                                 path: path.join(projectPathUri, 'src'),
                             },
@@ -566,6 +589,7 @@ namespace Amazon.Toolkit.Demo {
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'bin-file.cs',
                                 path: path.join(projectPathUri, 'src', 'bin'),
                             },
@@ -575,6 +599,7 @@ namespace Amazon.Toolkit.Demo {
                             {
                                 isFile: () => true,
                                 isDirectory: () => false,
+                                isSymbolicLink: () => false,
                                 name: 'obj-file.cs',
                                 path: path.join(projectPathUri, 'src', 'Obj'),
                             },
@@ -645,7 +670,12 @@ bld/
     if (process.platform !== 'win32') {
         describe('Test filterFiles with a file whose name ends with \\.gitignore', () => {
             const root = path.resolve('/names')
-            const entry = (name: string) => ({ isFile: () => true, isDirectory: () => false, name })
+            const entry = (name: string) => ({
+                isFile: () => true,
+                isDirectory: () => false,
+                isSymbolicLink: () => false,
+                name,
+            })
 
             beforeEach(() => {
                 mockedFs.readdir.reset()
@@ -684,6 +714,7 @@ bld/
         const entry = (name: string, isDirectory: boolean) => ({
             isFile: () => !isDirectory,
             isDirectory: () => isDirectory,
+            isSymbolicLink: () => false,
             name,
         })
         // The active file is /proj/src/App/Program.cs, so the scan root is /proj/src/App
@@ -894,11 +925,20 @@ bld/
         async function scanCopyDestinations(filePath: string) {
             mockedFs.readdir.callsFake(async (dirPath: string) =>
                 dirPath === path.dirname(filePath)
-                    ? [{ isFile: () => true, isDirectory: () => false, name: path.basename(filePath) }]
+                    ? [
+                          {
+                              isFile: () => true,
+                              isDirectory: () => false,
+                              isSymbolicLink: () => false,
+                              name: path.basename(filePath),
+                          },
+                      ]
                     : []
             )
             const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, workspaceFolder)
             graph.createZip = Sinon.stub().returns({ zipFileBuffer: Buffer.from(''), zipFileSize: 0 })
+            // The real-path check of copyFileToTmp reads the disk, and the paths of these tests do not exist
+            Sinon.stub(graph as any, 'isRealPathBelow').returns(true)
 
             const truncation = await graph.generateTruncation(filePath)
 
@@ -944,4 +984,91 @@ bld/
             assert.strictEqual(mockedLogging.warn.callCount, 1)
         })
     })
+
+    // Not run on Windows, where creating a symbolic link needs a privilege that a test run may not have
+    if (process.platform !== 'win32') {
+        describe('Test generateTruncation on a temporary directory tree', () => {
+            let tempDir: string
+            let ws: string
+            let diskWorkspace: Workspace
+
+            beforeEach(() => {
+                tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'csharp-dependency-graph-'))
+                // The workspace.fs methods that the scan calls, with the node calls of the standalone runtime and a
+                // temporary folder in tempDir
+                diskWorkspace = {
+                    getWorkspaceFolder: () => undefined,
+                    fs: {
+                        copyFile: async (src: string, dest: string) => {
+                            await fs.promises.mkdir(path.dirname(dest), { recursive: true })
+                            await fs.promises.copyFile(src, dest)
+                        },
+                        exists: (filePath: string) =>
+                            fs.promises.access(filePath).then(
+                                () => true,
+                                () => false
+                            ),
+                        getFileSize: (filePath: string) => fs.promises.stat(filePath),
+                        getTempDirPath: () => path.join(tempDir, 'tmp'),
+                        isFile: async (filePath: string) => (await fs.promises.stat(filePath)).isFile(),
+                        readdir: (dirPath: string) => fs.promises.readdir(dirPath, { withFileTypes: true }),
+                        readFile: (filePath: string) => fs.promises.readFile(filePath, 'utf-8'),
+                    },
+                } as unknown as Workspace
+                // The workspace folder ws, and next to it the folder outside
+                ws = path.join(tempDir, 'ws')
+                fs.mkdirSync(path.join(ws, 'App'), { recursive: true })
+                fs.writeFileSync(path.join(ws, 'App', 'Program.cs'), 'namespace App { class Program {} }\n')
+                fs.mkdirSync(path.join(tempDir, 'outside'))
+                fs.writeFileSync(path.join(tempDir, 'outside', 'secret.txt'), 'outside secret\n')
+            })
+
+            afterEach(() => {
+                fs.rmSync(tempDir, { recursive: true, force: true })
+            })
+
+            // The path and the content of each file in the zip
+            function zipFiles(zipFileBuffer: Buffer): Map<string, string> {
+                return new Map(
+                    new admZip(zipFileBuffer)
+                        .getEntries()
+                        .filter(entry => !entry.isDirectory)
+                        .map(entry => [entry.entryName, entry.getData().toString()])
+                )
+            }
+
+            function zipPathsWithSecret(files: Map<string, string>): string[] {
+                return [...files].filter(([, content]) => content.includes('outside secret')).map(([name]) => name)
+            }
+
+            it('leaves a symbolic link in the scanned folder out of the scanned files and the zip', async () => {
+                fs.symlinkSync('../../outside/secret.txt', path.join(ws, 'App', 'Leak.cs'))
+                const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
+
+                const truncation = await graph.generateTruncation(path.join(ws, 'App', 'Program.cs'))
+
+                const files = zipFiles(truncation.zipFileBuffer)
+                assert.deepStrictEqual(zipPathsWithSecret(files), [])
+                assert.deepStrictEqual([...files.keys()], ['App/Program.cs'])
+                assert.deepStrictEqual(truncation.scannedFiles, new Set([path.join(ws, 'App', 'Program.cs')]))
+            })
+
+            it('does not copy a file to scan that is a symbolic link to a file outside the workspace folder', async () => {
+                fs.symlinkSync('../../outside/secret.txt', path.join(ws, 'App', 'Main.cs'))
+                const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
+
+                // getFiles leaves the link out, but searchDependency adds the file to scan to the files that
+                // generateTruncation copies
+                const truncation = await graph.generateTruncation(path.join(ws, 'App', 'Main.cs'))
+
+                const files = zipFiles(truncation.zipFileBuffer)
+                assert.deepStrictEqual(zipPathsWithSecret(files), [])
+                assert.deepStrictEqual([...files.keys()], ['App/Program.cs'])
+                assert.deepStrictEqual(
+                    mockedLogging.warn.getCalls().map(call => call.args[0]),
+                    ['File not copied for the scan, as its real path is not below the real path of its project folder']
+                )
+            })
+        })
+    }
 })

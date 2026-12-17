@@ -1,6 +1,7 @@
 import { Logging, Workspace } from '@aws/language-server-runtimes/server-interface'
 import { gitIgnoreFilterUtils } from '@aws/lsp-core'
 import * as admZip from 'adm-zip'
+import * as fs from 'fs'
 import * as path from 'path'
 import * as CodeWhispererConstants from './constants'
 
@@ -114,7 +115,8 @@ export abstract class DependencyGraph {
     }
 
     /**
-     * find all the files inside `dir` recursively.
+     * find all the files inside `dir` recursively. An entry that workspace.fs.readdir reports as a symbolic link is left
+     * out.
      * @param dir folder path from where search for all the files.
      * @returns return a promise of list of absolute file paths
      */
@@ -123,6 +125,10 @@ export abstract class DependencyGraph {
         const files = await Promise.all(
             subdirs.map(async subdir => {
                 const res = path.resolve(dir, subdir.name)
+                // The scan reads and copies the file that a link points to, which can be outside the workspace folder
+                if (subdir.isSymbolicLink()) {
+                    return []
+                }
                 return subdir.isDirectory() ? await this.getFiles(res) : [res]
             })
         )
@@ -227,7 +233,9 @@ export abstract class DependencyGraph {
 
     /**
      * copy input file in temp dir (destDir) with same relative path of srcFile in destDir.
-     * A file is not copied, and a warning is logged, when its copy would be destDir itself or a path not below destDir.
+     * A file is not copied, and a warning is logged, when its copy would be destDir itself or a path not below destDir,
+     * or when its real path is not below the real path of the folder that getProjectPath returns for it. That real-path
+     * check throws when a path cannot be resolved, for example when it does not exist.
      * @param srcFilePath file path to be copied
      * @param destDir destination directory path
      */
@@ -239,7 +247,24 @@ export abstract class DependencyGraph {
             this.logging.warn('File not copied for the scan, as its copy would not be below the destination folder')
             return
         }
+        // copyFile copies the file that a symbolic link points to. getFiles leaves out each link that it reads, but not
+        // a link in the path of the folder that it is given, and the file to scan does not come from getFiles.
+        if (!this.isRealPathBelow(sourceWorkspacePath, srcFilePath)) {
+            this.logging.warn(
+                'File not copied for the scan, as its real path is not below the real path of its project folder'
+            )
+            return
+        }
         await this.workspace.fs.copyFile(srcFilePath, destinationFileAbsolutePath, { ensureDir: true })
+    }
+
+    /**
+     * Whether the real path of `filePath` is below the real path of `folderPath`. Both paths are resolved with
+     * fs.realpathSync.native, which asks the operating system for the real path. Throws when a path cannot be resolved,
+     * for example when it does not exist.
+     */
+    private isRealPathBelow(folderPath: string, filePath: string): boolean {
+        return !!relativePathWithin(fs.realpathSync.native(folderPath), fs.realpathSync.native(filePath))
     }
 
     /**
