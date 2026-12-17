@@ -51,7 +51,7 @@ export class SchemaUrlNotAllowedError extends Error {
 
     constructor(url: string) {
         super(
-            `${SCHEMA_URL_NOT_ALLOWED}: the host of ${url} is not allowed by this editor, so the schema was not loaded.`
+            `${SCHEMA_URL_NOT_ALLOWED}: ${url} is not allowed by this server's schema rules, so the schema was not loaded.`
         )
         this.name = 'SchemaUrlNotAllowedError'
     }

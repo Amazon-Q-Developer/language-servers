@@ -10,8 +10,8 @@ under the default schema's folder, subfolders included. A default at the root of
 or `https://h.example/`) allows every path on that site.
 
 A URL that is not allowed is not loaded and makes no request. The document shows a warning with the code
-`SCHEMA_URL_NOT_ALLOWED` and the URL: `Unable to load schema from '<url>': SCHEMA_URL_NOT_ALLOWED: the host of <url> is
-not allowed by this editor, so the schema was not loaded.` The diagnostic's own `code` is the library's schema-load
+`SCHEMA_URL_NOT_ALLOWED` and the URL: `Unable to load schema from '<url>': SCHEMA_URL_NOT_ALLOWED: <url> is
+not allowed by this server's schema rules, so the schema was not loaded.` The diagnostic's own `code` is the library's schema-load
 code (768), so the stable code is in the message; `SchemaUrlNotAllowedError.code` and the exported constant
 `SCHEMA_URL_NOT_ALLOWED` in `@aws/lsp-core` carry it for a host that writes its own resolver. The reason (the URL and
 the rule) is also written to the console once per default schema. The warning is at the `$schema` value; for a `$ref`

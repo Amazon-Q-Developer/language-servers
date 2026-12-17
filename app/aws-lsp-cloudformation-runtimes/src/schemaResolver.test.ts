@@ -7,6 +7,8 @@ import * as path from 'path'
 import * as url from 'url'
 import sinon from 'ts-sinon'
 import { NoRedirectHttpRequester, SCHEMA_URL_NOT_ALLOWED, SchemaUrlNotAllowedError } from '@aws/lsp-core'
+import { createCloudFormationService } from '@aws/lsp-cloudformation'
+import { TextDocument } from 'vscode-languageserver-textdocument'
 import { createJsonSchemaResolver } from './schemaResolver'
 
 const DEFAULT_URL = 'https://raw.githubusercontent.com/aws/serverless-application-model/main/schema/schema.json'
@@ -67,8 +69,8 @@ describe('createJsonSchemaResolver', () => {
 
             await assert.rejects(resolve(url), (error: SchemaUrlNotAllowedError) => {
                 assert.strictEqual(error.code, SCHEMA_URL_NOT_ALLOWED)
-                assert.ok(error.message.startsWith('SCHEMA_URL_NOT_ALLOWED: the host of '), error.message)
-                assert.ok(error.message.includes('is not allowed by this editor'), error.message)
+                assert.ok(error.message.startsWith('SCHEMA_URL_NOT_ALLOWED: '), error.message)
+                assert.ok(error.message.includes("is not allowed by this server's schema rules"), error.message)
                 return true
             })
             assert.deepStrictEqual(requestedUrls(), [])
@@ -225,4 +227,78 @@ describe('createJsonSchemaResolver', () => {
             assert.deepStrictEqual(JSON.parse(await resolve(alias.replace(/#$/, ''))), {})
         })
     })
+})
+
+// The runtime builds the JSON + YAML composite with this resolver, so the YAML service gets the error from the
+// resolver (a class from the '@aws/lsp-core' entry point) and checks it with its own import ('@aws/lsp-core/out/base').
+describe('the CloudFormation runtime service with a refused $schema', () => {
+    const realHome = process.env.HOME
+    let requestStub: sinon.SinonStub
+    let fetchStub: sinon.SinonStub
+    let resolverCalls: string[]
+
+    beforeEach(() => {
+        process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cfn-resolver-test-'))
+        requestStub = sinon.stub(NoRedirectHttpRequester.prototype, 'request').callsFake(async () => {
+            throw new Error('unexpected request')
+        })
+        fetchStub = sinon.stub(globalThis, 'fetch').callsFake(async () => {
+            throw new Error('unexpected fetch')
+        })
+        sinon.stub(console, 'warn')
+        resolverCalls = []
+    })
+
+    afterEach(() => {
+        sinon.restore()
+        process.env.HOME = realHome
+    })
+
+    const createService = () => {
+        const resolve = createJsonSchemaResolver(DEFAULT_URL)
+        return createCloudFormationService({
+            displayName: 'test',
+            defaultSchemaUri: DEFAULT_URL,
+            uriResolver: async (uri: string) => {
+                resolverCalls.push(uri)
+                return resolve(uri)
+            },
+        })
+    }
+
+    let count = 0
+    const yamlDocument = (schemaUrl: string) =>
+        TextDocument.create(
+            `file:///cfn-${++count}.yaml`,
+            'yaml',
+            1,
+            `# yaml-language-server: $schema=${schemaUrl}\nResources: {}\n`
+        )
+
+    for (const schemaUrl of ['https://other.example.net/schema.json', 'http://json-schema.org/draft-07/schema#']) {
+        it(`shows the warning for ${schemaUrl} once per request, with no request and no loop`, async () => {
+            const service = createService()
+            const document = yamlDocument(schemaUrl)
+
+            const first = await service.doValidation(document)
+            const callsAfterFirst = resolverCalls.length
+            const second = await service.doValidation(document)
+
+            const refused = (diagnostics: { message: string }[]) =>
+                diagnostics.filter(d => d.message.includes('SCHEMA_URL_NOT_ALLOWED'))
+            if (schemaUrl.startsWith('https://other')) {
+                assert.strictEqual(first.length, 1, JSON.stringify(first))
+                assert.strictEqual(refused(first).length, 1, JSON.stringify(first))
+                assert.strictEqual(refused(second).length, 1, JSON.stringify(second))
+            } else {
+                // The resolver serves the draft-07 alias as an empty schema, so there is no warning to show.
+                assert.deepStrictEqual(first, [])
+            }
+            assert.strictEqual(requestStub.callCount, 0)
+            assert.strictEqual(fetchStub.callCount, 0)
+            // A refusal is final: the second validation does not configure the service or ask the resolver again.
+            assert.ok(callsAfterFirst <= 3, JSON.stringify(resolverCalls))
+            assert.strictEqual(resolverCalls.length, callsAfterFirst, JSON.stringify(resolverCalls))
+        })
+    }
 })

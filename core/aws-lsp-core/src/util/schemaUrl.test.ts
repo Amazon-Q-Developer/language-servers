@@ -176,7 +176,7 @@ describe('fetchAllowedSchema', function () {
                 assert.strictEqual(error.code, 'SCHEMA_URL_NOT_ALLOWED')
                 assert.strictEqual(
                     error.message,
-                    'SCHEMA_URL_NOT_ALLOWED: the host of https://schemas.example.com/other-user/x.json is not allowed by this editor, so the schema was not loaded.'
+                    'SCHEMA_URL_NOT_ALLOWED: https://schemas.example.com/other-user/x.json is not allowed by this server\'s schema rules, so the schema was not loaded.'
                 )
                 return true
             }

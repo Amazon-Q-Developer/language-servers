@@ -1,6 +1,7 @@
 import {
     AwsLanguageService,
     MutuallyExclusiveLanguageService,
+    SCHEMA_URL_NOT_ALLOWED,
     SchemaUrlNotAllowedError,
     UriResolver,
     fetchAllowedSchema,
@@ -104,7 +105,11 @@ export class YamlLanguageService implements AwsLanguageService {
             }
             return content
         } catch (error) {
-            if (error instanceof SchemaUrlNotAllowedError) {
+            // The code check also covers a copy of the class from a second install of @aws/lsp-core.
+            if (
+                error instanceof SchemaUrlNotAllowedError ||
+                (error as { code?: unknown })?.code === SCHEMA_URL_NOT_ALLOWED
+            ) {
                 // A refused URL is shown as a warning on the document (the library prints the error message). It is
                 // final, so it does not set schemaLoadFailed: nothing would change on a second try.
                 throw error

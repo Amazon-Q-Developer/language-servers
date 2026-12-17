@@ -177,7 +177,7 @@ describe('YamlLanguageService schema loading', () => {
         assert.strictEqual(refused[0].severity, 2)
         assert.ok(
             refused[0].message.includes(
-                `${SCHEMA_URL_NOT_ALLOWED}: the host of https://other.example.net/schema.json is not allowed by this editor`
+                `${SCHEMA_URL_NOT_ALLOWED}: https://other.example.net/schema.json is not allowed by this server's schema rules`
             ),
             refused[0].message
         )
@@ -192,7 +192,7 @@ describe('YamlLanguageService schema loading', () => {
         const diagnostics = await service.doValidation(yamlDocument('price: abc\n'))
 
         assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
-        assert.ok(diagnostics[0].message.includes(`${SCHEMA_URL_NOT_ALLOWED}: the host of ${ref} is not allowed`))
+        assert.ok(diagnostics[0].message.includes(`${SCHEMA_URL_NOT_ALLOWED}: ${ref} is not allowed`))
         assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
     })
 
