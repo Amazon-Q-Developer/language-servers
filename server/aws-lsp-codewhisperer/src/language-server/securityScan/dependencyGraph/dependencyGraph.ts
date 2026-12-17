@@ -234,8 +234,8 @@ export abstract class DependencyGraph {
     /**
      * copy input file in temp dir (destDir) with same relative path of srcFile in destDir.
      * A file is not copied, and a warning is logged, when its copy would be destDir itself or a path not below destDir,
-     * or when its real path is not below the real path of the folder that getProjectPath returns for it. That real-path
-     * check throws when a path cannot be resolved, for example when it does not exist.
+     * or when its real path is not below the real path of the folder that getProjectPath returns for it, or when either
+     * of those real paths cannot be resolved. The scan goes on with the other files in each of those cases.
      * @param srcFilePath file path to be copied
      * @param destDir destination directory path
      */
@@ -251,7 +251,7 @@ export abstract class DependencyGraph {
         // a link in the path of the folder that it is given, and the file to scan does not come from getFiles.
         if (!this.isRealPathBelow(sourceWorkspacePath, srcFilePath)) {
             this.logging.warn(
-                'File not copied for the scan, as its real path is not below the real path of its project folder'
+                'File not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved'
             )
             return
         }
@@ -260,11 +260,15 @@ export abstract class DependencyGraph {
 
     /**
      * Whether the real path of `filePath` is below the real path of `folderPath`. Both paths are resolved with
-     * fs.realpathSync.native, which asks the operating system for the real path. Throws when a path cannot be resolved,
-     * for example when it does not exist.
+     * fs.realpathSync.native, which asks the operating system for the real path. A path that cannot be resolved, for
+     * example when it does not exist, counts as not below, because the file is then not known to be in the folder.
      */
     private isRealPathBelow(folderPath: string, filePath: string): boolean {
-        return !!relativePathWithin(fs.realpathSync.native(folderPath), fs.realpathSync.native(filePath))
+        try {
+            return !!relativePathWithin(fs.realpathSync.native(folderPath), fs.realpathSync.native(filePath))
+        } catch {
+            return false
+        }
     }
 
     /**

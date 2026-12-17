@@ -1066,7 +1066,9 @@ bld/
                 assert.deepStrictEqual([...files.keys()], ['App/Program.cs'])
                 assert.deepStrictEqual(
                     mockedLogging.warn.getCalls().map(call => call.args[0]),
-                    ['File not copied for the scan, as its real path is not below the real path of its project folder']
+                    [
+                        'File not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved',
+                    ]
                 )
             })
         })
