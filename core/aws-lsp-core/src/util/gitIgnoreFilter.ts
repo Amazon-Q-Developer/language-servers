@@ -20,7 +20,7 @@ export class GitIgnoreFilter {
      * @param gitIgnoreFiles Absolute paths of the .gitignore files to apply. build rejects a relative path and a file
      * that is not named `.gitignore`, such as `.git/info/exclude`. Each file applies to its normalized folder:
      * `/r/sub/../.gitignore` applies to `/r`. A file named `.gitignore` whose folder holds none of the files passed to
-     * filterFiles, such as a global excludes file, excludes nothing and raises no error.
+     * filterFiles excludes nothing and raises no error.
      */
     public static async build(
         rootPath: string,
