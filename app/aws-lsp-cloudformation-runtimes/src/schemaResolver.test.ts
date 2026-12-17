@@ -11,16 +11,28 @@ import { createCloudFormationService } from '@aws/lsp-cloudformation'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { createJsonSchemaResolver } from './schemaResolver'
 
+// The content cache lives under os.homedir(), which reads HOME on Linux and macOS but USERPROFILE on Windows.
+function useTempHome() {
+    process.env.HOME = process.env.USERPROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'cfn-resolver-test-'))
+}
+
+function restoreHome(saved: { HOME?: string; USERPROFILE?: string }) {
+    for (const key of ['HOME', 'USERPROFILE'] as const) {
+        if (saved[key] === undefined) delete process.env[key]
+        else process.env[key] = saved[key]
+    }
+}
+
 const DEFAULT_URL = 'https://raw.githubusercontent.com/aws/serverless-application-model/main/schema/schema.json'
 
 describe('createJsonSchemaResolver', () => {
-    const realHome = process.env.HOME
+    const realHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
     let requestStub: sinon.SinonStub
     let warnStub: sinon.SinonStub
 
     beforeEach(() => {
         // The content cache lives under the home directory.
-        process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cfn-resolver-test-'))
+        useTempHome()
         requestStub = sinon
             .stub(NoRedirectHttpRequester.prototype, 'request')
             .callsFake(async () => ({ responseText: '{"type":"object"}', headers: { etag: 'e1' }, status: 200 }) as any)
@@ -29,7 +41,7 @@ describe('createJsonSchemaResolver', () => {
 
     afterEach(() => {
         sinon.restore()
-        process.env.HOME = realHome
+        restoreHome(realHome)
     })
 
     const requestedUrls = () => requestStub.getCalls().map(call => String(call.args[0]))
@@ -232,13 +244,13 @@ describe('createJsonSchemaResolver', () => {
 // The runtime builds the JSON + YAML composite with this resolver, so the YAML service gets the error from the
 // resolver (a class from the '@aws/lsp-core' entry point) and checks it with its own import ('@aws/lsp-core/out/base').
 describe('the CloudFormation runtime service with a refused $schema', () => {
-    const realHome = process.env.HOME
+    const realHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
     let requestStub: sinon.SinonStub
     let fetchStub: sinon.SinonStub
     let resolverCalls: string[]
 
     beforeEach(() => {
-        process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cfn-resolver-test-'))
+        useTempHome()
         requestStub = sinon.stub(NoRedirectHttpRequester.prototype, 'request').callsFake(async () => {
             throw new Error('unexpected request')
         })
@@ -251,7 +263,7 @@ describe('the CloudFormation runtime service with a refused $schema', () => {
 
     afterEach(() => {
         sinon.restore()
-        process.env.HOME = realHome
+        restoreHome(realHome)
     })
 
     const createService = () => {
@@ -306,7 +318,7 @@ describe('the CloudFormation runtime service with a refused $schema', () => {
 // A refused $ref in a schema that loaded must not turn off the rest of that schema's checks, in the JSON and the YAML
 // service of the runtime, which both get their schemas from this resolver.
 describe('the CloudFormation runtime service with a refused $ref in the default schema', () => {
-    const realHome = process.env.HOME
+    const realHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
     const REFUSED = 'https://apigateway.example.net/models/Price'
     const schema = {
         type: 'object',
@@ -317,7 +329,7 @@ describe('the CloudFormation runtime service with a refused $ref in the default 
     let fetchStub: sinon.SinonStub
 
     beforeEach(() => {
-        process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cfn-resolver-test-'))
+        useTempHome()
         requestStub = sinon
             .stub(NoRedirectHttpRequester.prototype, 'request')
             .callsFake(
@@ -331,7 +343,7 @@ describe('the CloudFormation runtime service with a refused $ref in the default 
 
     afterEach(() => {
         sinon.restore()
-        process.env.HOME = realHome
+        restoreHome(realHome)
     })
 
     const createService = () =>
