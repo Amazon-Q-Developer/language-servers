@@ -805,6 +805,14 @@ bld/
             assert.deepStrictEqual(destinations, [path.join(rootDir, 'x.cs')])
         })
 
+        it('copies a file in a folder whose name starts with .. to its path relative to the workspace folder', async () => {
+            const filePath = path.join(workspaceFolder, '..cache', 'x.cs')
+            const { rootDir, destinations, truncation } = await scanCopyDestinations(filePath)
+
+            assert.deepStrictEqual(destinations, [path.join(rootDir, '..cache', 'x.cs')])
+            assert.deepStrictEqual(truncation.scannedFiles, new Set([filePath]))
+        })
+
         it('does not copy a file whose path relative to its workspace folder leaves the truncation folder, and leaves it out of the scanned files and the totals', async () => {
             // getWorkspaceFolder returns a workspace folder that does not hold the file
             mockedGetWorkspaceFolder.returns({ uri: workspaceFolder, name: 'project' })
