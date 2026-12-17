@@ -129,7 +129,7 @@ export abstract class DependencyGraph {
                 const res = path.resolve(dir, subdir.name)
                 // The scan reads and copies the file that a link points to, which can be outside the workspace folder
                 if (subdir.isSymbolicLink()) {
-                    this.logging.debug(`Symbolic link left out of the scan: ${res}`)
+                    this.logging.debug(`Symbolic link left out of the files listed in ${dir}: ${res}`)
                     return []
                 }
                 return subdir.isDirectory() ? await this.getFiles(res) : [res]

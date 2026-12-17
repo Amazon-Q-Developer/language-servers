@@ -926,7 +926,7 @@ bld/
                 assert.strictEqual(mockedLogging.warn.callCount, 0)
                 assert.ok(
                     mockedLogging.debug.calledWith(
-                        `Symbolic link left out of the scan: ${path.join(ws, 'App', 'Linked.cs')}`
+                        `Symbolic link left out of the files listed in ${path.join(ws, 'App')}: ${path.join(ws, 'App', 'Linked.cs')}`
                     )
                 )
             })
