@@ -55,9 +55,9 @@ export const IGNORE_PATTERNS = [
 const matchesIgnorePatterns: (relativePath: string) => boolean = require('picomatch')(IGNORE_PATTERNS)
 
 /**
- * The path of `uri` with the `.` and `..` segments and the repeated separators removed from the text, with / as the
- * separator. A new file or directory is checked and read by this one string, so that the checks and the read do not
- * resolve a `..` of the URI path in different ways.
+ * The URI path of `uri` as path.posix.normalize returns it: the `.` and `..` segments are resolved in the text and
+ * repeated separators are removed. The lstat and real-path checks of a new file or directory and its read use this one
+ * string, so that they do not resolve a `..` of the URI path in different ways.
  */
 function normalizedUriPath(uri: URI): string {
     return path.posix.normalize(uri.path)
@@ -264,13 +264,14 @@ export class ArtifactManager {
     }
 
     /**
-     * Processes the file `filePath`, a URI, as part of `currentWorkspace`. The file is checked and read by its
-     * normalized URI path. Rejects a file of an unsupported language, a file that is a symbolic link and a file whose
-     * real path is not in the real path of `currentWorkspace`. Rejects with the error of a check or read that throws.
+     * Processes the file `filePath`, a URI, as part of `currentWorkspace`. The lstat and real-path checks, the relative
+     * path and the read use its normalized URI path; the language is read from `filePath`. Rejects a file of an
+     * unsupported language, a file that is a symbolic link and a file whose real path is not in the real path of
+     * `currentWorkspace`, and rejects with the error of any step that throws.
      */
     async processNewFile(currentWorkspace: WorkspaceFolder, filePath: string): Promise<FileMetadata> {
         const workspaceUri = URI.parse(currentWorkspace.uri)
-        // The checks, the relative path and the read below all use this one string
+        // The lstat and real-path checks, the relative path and the read below use this one string
         const newFilePath = normalizedUriPath(URI.parse(filePath))
         const relativePath = path.relative(workspaceUri.path, newFilePath)
 
