@@ -594,12 +594,14 @@ export class ArtifactManager {
     }
 
     /**
-     * Whether the real path of `targetPath` is the real path of `workspacePath` or below it. Both paths are resolved, so
-     * that a workspace folder that is opened through a symbolic link keeps the paths below it. Throws when a path cannot
-     * be resolved, for example when it does not exist.
+     * Whether the real path of `targetPath` is the real path of `workspacePath` or below it. Both paths are resolved
+     * with fs.realpathSync.native, which asks the operating system for the real path, so a `..` after a symbolic link
+     * goes up from the target of the link. fs.realpathSync removes that `..` and the name before it from the path text
+     * before it resolves the link. Resolving both paths keeps the paths below a workspace folder that is opened through
+     * a symbolic link. Throws when a path cannot be resolved, for example when it does not exist.
      */
     private isRealPathInWorkspaceFolder(workspacePath: string, targetPath: string): boolean {
-        const relativePath = path.relative(fs.realpathSync(workspacePath), fs.realpathSync(targetPath))
+        const relativePath = path.relative(fs.realpathSync.native(workspacePath), fs.realpathSync.native(targetPath))
         return relativePath !== '..' && !relativePath.startsWith('..' + path.sep) && !path.isAbsolute(relativePath)
     }
 

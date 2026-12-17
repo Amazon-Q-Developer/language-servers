@@ -49,6 +49,31 @@ describe('ArtifactManager', () => {
         return { ws, folder: { uri: URI.file(ws).toString(), name: 'ws' } }
     }
 
+    /**
+     * Creates the workspace folder ws and next to it the folder other. ws/linkdir links to ../other/deep, and ws/x links
+     * to linkdir/../realdir. ws/realdir and other/realdir each hold app.ts and sub/app.ts. The operating system applies
+     * the .. after linkdir to other/deep, so ws/x is other/realdir. fs.realpathSync removes linkdir/.. from the link text,
+     * so it does not resolve linkdir and gives ws/realdir.
+     */
+    function createTreeWithLinkThroughLinkedDirectory(tempDir: string): { ws: string; folder: WorkspaceFolder } {
+        const ws = path.join(tempDir, 'ws')
+        const other = path.join(tempDir, 'other')
+        for (const folder of [ws, other]) {
+            const name = path.basename(folder)
+            fs.mkdirSync(path.join(folder, 'realdir', 'sub'), { recursive: true })
+            fs.writeFileSync(path.join(folder, 'realdir', 'app.ts'), `export const where = '${name}/realdir/app.ts'\n`)
+            fs.writeFileSync(
+                path.join(folder, 'realdir', 'sub', 'app.ts'),
+                `export const where = '${name}/realdir/sub/app.ts'\n`
+            )
+        }
+        fs.mkdirSync(path.join(other, 'deep'))
+        // Link texts as written, as path.join would remove the ..
+        fs.symlinkSync('../other/deep', path.join(ws, 'linkdir'))
+        fs.symlinkSync('linkdir/../realdir', path.join(ws, 'x'))
+        return { ws, folder: { uri: URI.file(ws).toString(), name: 'ws' } }
+    }
+
     afterEach(() => {
         sinon.restore()
     })
@@ -274,6 +299,34 @@ describe('ArtifactManager', () => {
         }
     })
 
+    describe('processNewFile', () => {
+        // Not run on Windows, where creating a directory symbolic link needs a privilege that a test run may not have
+        if (process.platform !== 'win32') {
+            describe('on a temporary directory tree', () => {
+                let tempDir: string
+
+                beforeEach(() => {
+                    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-manager-'))
+                })
+
+                afterEach(() => {
+                    fs.rmSync(tempDir, { recursive: true, force: true })
+                })
+
+                it('rejects a file below a link whose target has a .. after a linked directory', async () => {
+                    const { ws, folder } = createTreeWithLinkThroughLinkedDirectory(tempDir)
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    await assert.rejects(
+                        manager.processNewFile(folder, URI.file(path.join(ws, 'x', 'app.ts')).toString()),
+                        (error: unknown) => error === 'real path outside the workspace folder'
+                    )
+                    assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                })
+            })
+        }
+    })
+
     describe('handleRename', () => {
         it('processes a renamed directory with the workspace folder of its new path', async () => {
             sinon.stub(util, 'isDirectory').returns(true)
@@ -320,6 +373,25 @@ describe('ArtifactManager', () => {
 
                     assert.deepStrictEqual(result, [])
                     assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                })
+
+                it('returns no file metadata for a directory renamed to a path below a link whose target has a .. after a linked directory', async () => {
+                    const { ws, folder } = createTreeWithLinkThroughLinkedDirectory(tempDir)
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+                    const debug = sinon.spy(logging, 'debug')
+
+                    const result = await manager.handleRename(
+                        folder,
+                        URI.file(path.join(ws, 'old')).toString(),
+                        URI.file(path.join(ws, 'x', 'sub')).toString()
+                    )
+
+                    assert.deepStrictEqual(result, [])
+                    assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
+                    sinon.assert.calledWith(
+                        debug,
+                        `Skipped new directory ${path.join(ws, 'x', 'sub')}: its real path is outside the workspace folder`
+                    )
                 })
 
                 it('returns no file metadata for a file renamed to a link to a file outside the workspace folder', async () => {
