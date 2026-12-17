@@ -49,6 +49,16 @@ describe('FsReplace Tool', function () {
         await tempFolder.delete()
     })
 
+    it('says in the spec when it drops characters that are not shown before #! at the start of the file', function () {
+        const { description } = new FsReplace(features).getSpec()
+
+        assert.ok(
+            description.includes(
+                '- After all diffs, when the file starts with characters that are not shown, which you cannot see, directly followed by `#!`, and it did not start that way before the diffs, those characters are dropped so that the file starts with `#!`\n'
+            )
+        )
+    })
+
     describe('handleReplace', async function () {
         before(async function () {
             tempFolder = await testFolder.TestFolder.create()

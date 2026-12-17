@@ -88,12 +88,12 @@ describe('FsWrite Tool', function () {
         assert.ok(!stream.locked)
     })
 
-    it('says in the spec which lines of an overwritten file keep characters that are not shown, when it keeps a byte-order mark, and which fileText is refused', function () {
+    it('says in the spec which lines of an overwritten file keep characters that are not shown, when it keeps a byte-order mark, when it drops characters before #!, and which fileText is refused', function () {
         const { description } = new FsWrite(features).getSpec()
 
         assert.ok(
             description.includes(
-                'If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file keeps the characters of that line that are not shown. The file keeps a byte-order mark at its start only when `fileText` is not empty and the new first line is the same as the old first line after the mark, including the characters that are not shown. Otherwise the mark is dropped. You cannot see these characters. To remove them, use a shell command, or fsReplace with an `oldStr` that includes them. A `fileText` that equals the file, or the file as shown, is refused.'
+                'If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file, read without a byte-order mark at its start, keeps the characters of that line that are not shown, also when it becomes the first line. A byte-order mark at the start of the file stays there only when `fileText` is not empty and the new first line is the same as the old first line after the mark, including the characters that are not shown. Otherwise that mark is dropped, but the new first line can still start with characters that it kept. Then, when the new text starts with characters that are not shown directly followed by `#!`, and the old file did not start that way, those characters are dropped so that the file starts with `#!`. You cannot see these characters. To remove them, use a shell command, or fsReplace with an `oldStr` that includes them. A `fileText` that equals the file, or the file as shown, is refused.'
             )
         )
         assert.ok(!description.includes('it will be overwritten'))
@@ -671,6 +671,26 @@ describe('FsWrite Tool', function () {
                         'File created successfully. 1 line kept characters that are not shown: 1.'
                     )
                 }
+            })
+
+            it('keeps the characters of a kept line that becomes the first line without #!, and drops the old mark, as the spec says', async function () {
+                const { description } = new FsWrite(features).getSpec()
+                assert.ok(
+                    description.includes(
+                        'read without a byte-order mark at its start, keeps the characters of that line that are not shown, also when it becomes the first line.'
+                    )
+                )
+                assert.ok(
+                    description.includes(
+                        'Otherwise that mark is dropped, but the new first line can still start with characters that it kept.'
+                    )
+                )
+
+                const { written, output } = await rewrite('\uFEFFnotes\n\uFEFFx = 1\n', 'x = 1\n')
+
+                // The one U+FEFF is the one of the old second line: the old first line changed, so its mark is dropped
+                assert.strictEqual(written, '\uFEFFx = 1\n')
+                assert.strictEqual(output, 'File created successfully. 1 line kept characters that are not shown: 1.')
             })
         })
 
