@@ -370,6 +370,22 @@ describe('ArtifactManager', () => {
                         `Skipped new directory ${path.join(ws, 'inlink')}: it is a symbolic link`
                     )
                 })
+
+                it('does not read the symbolic links inside a new directory', async () => {
+                    const { ws, folder } = createTreeWithLinkedDirectory(tempDir)
+                    // A link to a file and a link to a folder, both outside the workspace folder
+                    fs.symlinkSync(path.join(tempDir, 'outside', 'secret.ts'), path.join(ws, 'src', 'leak.ts'))
+                    fs.symlinkSync(path.join(tempDir, 'outside'), path.join(ws, 'src', 'linked'))
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    const result = await manager.addNewDirectories([URI.file(path.join(ws, 'src'))], folder)
+
+                    assert.deepStrictEqual(
+                        result.map(metadata => metadata.relativePath),
+                        [path.join('ws', 'src', 'files.zip')]
+                    )
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [path.join(ws, 'src', 'real.ts')])
+                })
             })
         }
     })
