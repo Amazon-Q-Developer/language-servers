@@ -791,6 +791,85 @@ describe('FsReplace Tool', function () {
                     assert.deepStrictEqual(keptLogs, [])
                 })
 
+                it('counts a kept line that becomes line 1 when the rest of it still has such a character, and says so', async function () {
+                    const lineOne = 'Line 1 still has one or more characters that are not shown'
+                    for (const [fileText, oldStr, newStr, expected] of [
+                        [
+                            'notes\n\u200B#!/bin/s\u200Ch\necho ok\n',
+                            'notes\n#!/bin/sh',
+                            '#!/bin/sh',
+                            '#!/bin/s\u200Ch\necho ok\n',
+                        ],
+                        [
+                            'notes\n\u200B#!/usr/bin/env bash\u200B\necho ok\n',
+                            'notes\n#!/usr/bin/env bash\necho ok',
+                            '#!/usr/bin/env bash\necho ok',
+                            '#!/usr/bin/env bash\u200B\necho ok\n',
+                        ],
+                    ]) {
+                        const { output, keptLogs, content } = await replaceWithOutput(fileText, [{ oldStr, newStr }])
+
+                        assert.strictEqual(content, expected)
+                        assert.strictEqual(
+                            output,
+                            `File updated successfully. 1 line of the new text kept characters that are not shown. ${dropped}. ${lineOne}.`
+                        )
+                        assert.deepStrictEqual(keptLogs, [
+                            'fsReplace: 1 line of the new text kept characters that are not shown',
+                        ])
+                    }
+                })
+
+                it('says that line 1 still has such a character also when no counted line has it', async function () {
+                    for (const [fileText, oldStr, newStr, expected] of [
+                        // newStr puts the characters there, in an exact match
+                        [
+                            'import os\n',
+                            'import os',
+                            '\u200B#!/bin/s\u200Ch\nimport os',
+                            '#!/bin/s\u200Ch\nimport os\n',
+                        ],
+                        // The U+200B after "bash" is after the match, so it is not part of the kept line
+                        [
+                            'notes\n\u200B#!/usr/bin/env bash\u200B\necho ok\n',
+                            'notes\n#!/usr/bin/env bash',
+                            '#!/usr/bin/env bash',
+                            '#!/usr/bin/env bash\u200B\necho ok\n',
+                        ],
+                    ]) {
+                        const { output, keptLogs, content } = await replaceWithOutput(fileText, [{ oldStr, newStr }])
+
+                        assert.strictEqual(content, expected)
+                        assert.strictEqual(
+                            output,
+                            `File updated successfully. ${dropped}. Line 1 still has one or more characters that are not shown.`
+                        )
+                        assert.deepStrictEqual(keptLogs, [])
+                    }
+                })
+
+                it('gives the same count and notes for two calls that write the same file', async function () {
+                    const fileText = 'notes\n\u200B#!/bin/s\u200Ch\necho ok\n'
+                    // One diff that removes the first line in the text that the model reads, so the kept line starts at
+                    // offset 0; or a diff that removes it exactly, then a match that starts after the U+200B
+                    const oneDiff = await replaceWithOutput(fileText, [
+                        { oldStr: 'notes\n#!/bin/sh', newStr: '#!/bin/sh' },
+                    ])
+                    const threeDiffs = await replaceWithOutput(fileText, [
+                        { oldStr: 'notes\n', newStr: '' },
+                        { oldStr: '#!/bin/sh\necho ok', newStr: '#!/bin/sh\necho ko' },
+                        { oldStr: 'echo ko', newStr: 'echo ok' },
+                    ])
+
+                    assert.strictEqual(oneDiff.content, '#!/bin/s\u200Ch\necho ok\n')
+                    assert.deepStrictEqual(threeDiffs.bytes, oneDiff.bytes)
+                    assert.strictEqual(threeDiffs.output, oneDiff.output)
+                    assert.strictEqual(
+                        oneDiff.output,
+                        `File updated successfully. 1 line of the new text kept characters that are not shown. ${dropped}. Line 1 still has one or more characters that are not shown.`
+                    )
+                })
+
                 it('does not count a kept line that starts inside the dropped characters', async function () {
                     // The match starts after the U+FEFF, so the kept line "<U+200B>#!/bin/sh" starts at offset 1
                     const { output, keptLogs, content, bytes } = await replaceWithOutput(

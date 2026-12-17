@@ -67,7 +67,7 @@ export class FsReplace {
      * The requested `params.path` is not resolved again.
      */
     public async invoke(params: FsReplaceParams, targetPath: CheckedTarget): Promise<InvokeOutput> {
-        const { fileUpdate, restoredLineCount, droppedBeforeShebang } = await this.handleReplace(params, targetPath)
+        const { fileUpdate, restoredLineCount, shebangNotes } = await this.handleReplace(params, targetPath)
         const notes = ['File updated successfully']
         if (restoredLineCount > 0) {
             const lines = restoredLineCount === 1 ? '1 line' : `${restoredLineCount} lines`
@@ -75,9 +75,7 @@ export class FsReplace {
             this.logging.debug(`fsReplace: ${kept}`)
             notes.push(kept)
         }
-        if (droppedBeforeShebang) {
-            notes.push(droppedBeforeShebangNote)
-        }
+        notes.push(...shebangNotes)
         const content = notes.length > 1 ? `${notes.join('. ')}.` : notes[0]
 
         return {
@@ -103,20 +101,20 @@ export class FsReplace {
 
     private async handleReplace(params: ReplaceParams, targetPath: CheckedTarget) {
         let restoredLineCount = 0
-        let droppedBeforeShebang = false
+        let shebangNotes: string[] = []
         const fileUpdate = await updateCheckedFile(
             this.workspace,
             targetPath,
             fileContent => {
                 const replaced = getReplaceContent(params, fileContent)
                 restoredLineCount = replaced.restoredLineCount
-                droppedBeforeShebang = replaced.droppedBeforeShebang
+                shebangNotes = shebangDropNotes(replaced.content, replaced.droppedBeforeShebang)
                 return replaced.content
             },
             {},
             this.logging
         )
-        return { fileUpdate, restoredLineCount, droppedBeforeShebang }
+        return { fileUpdate, restoredLineCount, shebangNotes }
     }
 
     public getSpec() {
@@ -180,8 +178,9 @@ export class FsReplace {
 
 /**
  * The new file content; whether dropHiddenRunBeforeShebang dropped characters from its start; and the number of lines
- * of the diffs' new text that got back characters that are not shown and that neither the match of a later diff nor
- * those dropped characters overlap
+ * of the diffs' new text that got back characters that are not shown and that the match of a later diff does not
+ * overlap. A line that those dropped characters overlap is counted only when the rest of it still has a character
+ * that sanitizeInput removes.
  */
 const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
     const originalContent = fileContent
@@ -251,14 +250,41 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         fileContent = fileContent.substring(0, startIndex) + replacement + fileContent.substring(endIndex)
     }
     const { text, dropped } = dropHiddenRunBeforeShebang(fileContent, originalContent)
-    // A counted line that starts before the end of the dropped characters lost some of them, so it is no longer whole
-    keptLines = keptLines.filter(line => line.start >= dropped)
+    // A counted line that starts before the end of the dropped characters lost some of them. It stays counted only when
+    // the rest of it still has a character that sanitizeInput removes
+    keptLines = keptLines.filter(
+        line => line.start >= dropped || hasRemovedCharacters(fileContent.slice(dropped, line.end))
+    )
     return { content: text, restoredLineCount: keptLines.length, droppedBeforeShebang: dropped > 0 }
 }
 
 /** The tool output note for a call where dropHiddenRunBeforeShebang dropped characters */
 export const droppedBeforeShebangNote =
     'The characters that are not shown before #! at the start of the file were dropped, so the file starts with #!'
+
+/**
+ * The tool output note after droppedBeforeShebangNote when the first line of the written text still has a character
+ * that sanitizeInput removes
+ */
+export const firstLineStillHiddenNote = 'Line 1 still has one or more characters that are not shown'
+
+/** True when the first line of `text`, up to its first \r or \n, has a character that sanitizeInput removes */
+export const firstLineHasRemovedCharacters = (text: string) => hasRemovedCharacters(text.split(/\r|\n/, 1)[0])
+
+/**
+ * The tool output notes for `written`, the text that a call wrote, when `dropped` says whether
+ * dropHiddenRunBeforeShebang dropped characters from its start: none when it did not; otherwise
+ * droppedBeforeShebangNote, then firstLineStillHiddenNote when the first line of `written` has a character that
+ * sanitizeInput removes
+ */
+export const shebangDropNotes = (written: string, dropped: boolean): string[] => {
+    if (!dropped) {
+        return []
+    }
+    return firstLineHasRemovedCharacters(written)
+        ? [droppedBeforeShebangNote, firstLineStillHiddenNote]
+        : [droppedBeforeShebangNote]
+}
 
 /**
  * The number of UTF-16 units before the first #! in `text`, when `text` has a #! and `sanitizeInput` removes all of

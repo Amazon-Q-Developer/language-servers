@@ -648,6 +648,26 @@ describe('FsWrite Tool', function () {
                 }
             })
 
+            it('lists a kept line 1 when it still has such a character after the drop, and says so', async function () {
+                const lineOne = 'Line 1 still has one or more characters that are not shown'
+                for (const [fileContent, fileText, expected] of [
+                    ['notes\n\u200B#!/bin/s\u200Ch\necho ok\n', '#!/bin/sh\necho ok\n', '#!/bin/s\u200Ch\necho ok\n'],
+                    [
+                        'notes\n\u200B#!/usr/bin/env bash\u200B\necho ok\n',
+                        '#!/usr/bin/env bash\necho ok\n',
+                        '#!/usr/bin/env bash\u200B\necho ok\n',
+                    ],
+                ]) {
+                    const { written, output } = await rewrite(fileContent, fileText)
+
+                    assert.strictEqual(written, expected)
+                    assert.strictEqual(
+                        output,
+                        `File created successfully. 1 line kept characters that are not shown: 1. ${dropped}. ${lineOne}.`
+                    )
+                }
+            })
+
             it('still lists the other kept lines', async function () {
                 const { written, output } = await rewrite(
                     'notes\n\u200B#!/bin/sh\nx = "a\u200Bb"\n',
@@ -744,6 +764,34 @@ describe('FsWrite Tool', function () {
                     assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
                     assert.strictEqual(written, '#!/bin/sh\necho ok\n')
                     assert.strictEqual(output, `File created successfully. ${dropped}.`)
+                }
+            })
+
+            it('says when line 1 of a new file or an append still has such a character after the drop', async function () {
+                const lineOne = 'Line 1 still has one or more characters that are not shown'
+                // Line 1 ends at the first \r or \n, so the U+200B of line 2 is not on line 1
+                for (const [fileText, expected, notes] of [
+                    ['\u200B#!/bin/s\u200Ch\necho ok\n', '#!/bin/s\u200Ch\necho ok\n', `${dropped}. ${lineOne}.`],
+                    [
+                        '\u200B#!/bin/s\u200Ch\r\necho ok\r\n',
+                        '#!/bin/s\u200Ch\r\necho ok\r\n',
+                        `${dropped}. ${lineOne}.`,
+                    ],
+                    ['\u200B#!/bin/sh\r\nx = "a\u200Bb"\r\n', '#!/bin/sh\r\nx = "a\u200Bb"\r\n', `${dropped}.`],
+                ]) {
+                    const newPath = path.join(tempFolder.path, 'new.sh')
+                    await fs.rm(newPath, { force: true })
+                    const created = await write({ command: 'create', fileText, path: newPath })
+                    const appended = await write({
+                        command: 'append',
+                        fileText,
+                        path: await tempFolder.write('empty.sh', ''),
+                    })
+
+                    assert.strictEqual(created.written, expected)
+                    assert.strictEqual(created.output, `File created successfully. ${notes}`)
+                    assert.strictEqual(appended.written, expected)
+                    assert.strictEqual(appended.output, `File appended successfully. ${notes}`)
                 }
             })
 

@@ -17,7 +17,7 @@ import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import { LocalProjectContextController } from '../../../shared/localProjectContextController'
 import { URI } from 'vscode-uri'
 import { createLineRestorer, hasRemovedCharacters, sanitizeInput } from '../../../shared/utils'
-import { dropHiddenRunBeforeShebang, droppedBeforeShebangNote } from './fsReplace'
+import { dropHiddenRunBeforeShebang, firstLineHasRemovedCharacters, shebangDropNotes } from './fsReplace'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -107,19 +107,14 @@ export class FsWrite {
                 if (created.keptByteOrderMark) {
                     notes.push('The file kept the byte-order mark at its start')
                 }
-                if (created.droppedBeforeShebang) {
-                    notes.push(droppedBeforeShebangNote)
-                }
+                notes.push(...created.shebangNotes)
                 content = joinNotes(notes)
                 break
             }
             case 'append': {
                 const appended = await this.handleAppend(params, targetPath)
                 fileUpdate = appended.fileUpdate
-                const notes = ['File appended successfully']
-                if (appended.droppedBeforeShebang) {
-                    notes.push(droppedBeforeShebangNote)
-                }
+                const notes = ['File appended successfully', ...appended.shebangNotes]
                 content = joinNotes(notes)
                 break
             }
@@ -164,7 +159,7 @@ export class FsWrite {
         let readDone = false
         let restoredLines: number[] = []
         let keptByteOrderMark = false
-        let droppedBeforeShebang = false
+        let shebangNotes: string[] = []
         const write = (readExisting: boolean) =>
             updateCheckedFile(
                 this.workspace,
@@ -174,7 +169,7 @@ export class FsWrite {
                     if (!readExisting) {
                         // A new file is written as fsWrite writes over an empty file
                         const written = dropHiddenRunBeforeShebang(content, '')
-                        droppedBeforeShebang = written.dropped > 0
+                        shebangNotes = shebangDropNotes(written.text, written.dropped > 0)
                         return written.text
                     }
                     // The restorer reads the file without a byte-order mark at the start, so it cannot move the mark
@@ -198,10 +193,10 @@ export class FsWrite {
                     // dropHiddenRunBeforeShebang drops depends only on the first lines of the two texts, so it drops
                     // nothing then
                     const written = dropHiddenRunBeforeShebang(keptByteOrderMark ? BOM + text : text, existing)
-                    droppedBeforeShebang = written.dropped > 0
-                    if (droppedBeforeShebang) {
-                        // The dropped characters were at the start of line 1, so a kept line 1 no longer has all of
-                        // its characters and is not counted
+                    shebangNotes = shebangDropNotes(written.text, written.dropped > 0)
+                    if (written.dropped > 0 && !firstLineHasRemovedCharacters(written.text)) {
+                        // The dropped characters were at the start of line 1, so a kept line 1 stays counted only when
+                        // it still has a character that sanitizeInput removes
                         restoredLines = restoredLines.filter(line => line !== 1)
                     }
                     return written.text
@@ -222,23 +217,23 @@ export class FsWrite {
             const filePath = URI.file(targetPath.path).fsPath
             return controller.updateIndexAndContextCommand([filePath], true)
         })
-        return { fileUpdate: outcome, restoredLines, keptByteOrderMark, droppedBeforeShebang }
+        return { fileUpdate: outcome, restoredLines, keptByteOrderMark, shebangNotes }
     }
 
     private async handleAppend(params: AppendParams, targetPath: CheckedTarget) {
-        let droppedBeforeShebang = false
+        let shebangNotes: string[] = []
         const fileUpdate = await updateCheckedFile(
             this.workspace,
             targetPath,
             fileContent => {
                 const written = dropHiddenRunBeforeShebang(getAppendContent(params, fileContent), fileContent)
-                droppedBeforeShebang = written.dropped > 0
+                shebangNotes = shebangDropNotes(written.text, written.dropped > 0)
                 return written.text
             },
             {},
             this.logging
         )
-        return { fileUpdate, droppedBeforeShebang }
+        return { fileUpdate, shebangNotes }
     }
 
     public getSpec() {
