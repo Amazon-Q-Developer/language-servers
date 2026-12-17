@@ -21,6 +21,8 @@ the rule) is also written to the console once per default schema.
 - A `$ref` to another file, inside a schema that did load, that is refused: every other check of that schema still runs,
   as before, and the warning is added. (A refused `$ref` with a `#/...` fragment is still reported by the library as
   unresolved, and the library skips the rest of that schema's checks for it.)
+- A host `uriResolver` that throws an error with `code` `SCHEMA_URL_NOT_ALLOWED` (such as `SchemaUrlNotAllowedError`)
+  is treated like a built-in refusal: an empty schema and the coded warning, not the library's load error.
 - A document only gets the warning for a refused URL that its own schema chain reaches, not for one reached by another
   document's schema.
 - A same-document `$ref` (`#/definitions/...`), the default schema and its folder, and the built-in draft-04 and

@@ -367,3 +367,54 @@ describe('YamlLanguageService schema loading', () => {
         })
     }
 })
+
+describe('YamlLanguageService refusal warnings follow the library', () => {
+    let fetchStub: sinon.SinonStub
+
+    beforeEach(() => {
+        fetchStub = sinon.stub(globalThis, 'fetch').callsFake(async () => schemaResponse({ type: 'object' }))
+        sinon.stub(console, 'warn')
+    })
+
+    afterEach(() => {
+        sinon.restore()
+    })
+
+    it('ignores a top-level $schema key, as the library does, and still warns for the default schema chain', async () => {
+        const ref = 'https://apigateway.example.net/models/Price'
+        fetchStub.callsFake(async () => schemaResponse({ type: 'object', properties: { price: { $ref: ref } } }))
+
+        const diagnostics = await createService().doValidation(
+            yamlDocument(`$schema: https://other.example.net/x.json\nprice: abc\n`)
+        )
+
+        assert.strictEqual(
+            diagnostics.filter(d => d.code === SCHEMA_URL_NOT_ALLOWED).length,
+            1,
+            JSON.stringify(diagnostics)
+        )
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+    })
+
+    it('warns for a refused modeline $schema that follows another option', async () => {
+        const url = 'https://other.example.net/schema.json'
+
+        const diagnostics = await createService().doValidation(
+            yamlDocument(`# yaml-language-server: foo=bar $schema=${url}\na: 1\n`)
+        )
+
+        assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+        assert.strictEqual(diagnostics[0].code, SCHEMA_URL_NOT_ALLOWED)
+        assert.ok(diagnostics[0].message.includes(url), diagnostics[0].message)
+        assert.ok(!fetchedUrls(fetchStub).includes(url))
+    })
+
+    it('warns for a refused modeline $schema with special characters', async () => {
+        const diagnostics = await createService().doValidation(
+            yamlDocument('# yaml-language-server: $schema=https://other.example.net/a(b).json\na: 1\n')
+        )
+
+        assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+        assert.strictEqual(diagnostics[0].code, SCHEMA_URL_NOT_ALLOWED)
+    })
+})

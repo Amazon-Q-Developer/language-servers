@@ -65,7 +65,7 @@ export class JsonLanguageService implements AwsLanguageService {
                 ? jsonDocument.root.properties.find(p => p.keyNode.value === '$schema')?.valueNode
                 : undefined
         const rootUrl = documentSchema?.type === 'string' ? documentSchema.value : this.props.defaultSchemaUri
-        return [...diagnostics, ...this.refusals.diagnostics(rootUrl, this.props.defaultSchemaUri)]
+        return [...diagnostics, ...this.refusals.diagnostics(rootUrl, this.props.defaultSchemaUri, textDocument.uri)]
     }
 
     public doComplete(textDocument: TextDocument, position: Position): Thenable<CompletionList | null> {

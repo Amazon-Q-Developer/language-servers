@@ -7,9 +7,12 @@ CloudFormation language server runtime.
 `createJsonSchemaResolver(defaultSchemaUri, allowedSchemaHosts?)` loads only the default schema, files in its folder,
 and https URLs on `allowedSchemaHosts` (exact host names). Everything else is refused without a request (the resolver
 throws `SchemaUrlNotAllowedError`). The JSON and YAML services answer the library with an empty schema, so every other
-check of the schema that named the URL still runs, and show a warning on the document with the code
+check of the schema that named the URL still runs (except for a `$ref` with a `#/...` fragment, which the library reports
+as unresolved and then skips that schema's other checks), and show a warning on the document with the code
 `SCHEMA_URL_NOT_ALLOWED`; the reason is also written to the console once. A template whose own `$schema` is refused is
-not validated at all, because a document's `$schema` replaces the default schema.
+not validated at all, because a document's `$schema` replaces the default schema. A resolver you pass to the JSON or
+YAML service that throws an error with `code` `SCHEMA_URL_NOT_ALLOWED` gets the same result: an empty schema and the
+coded warning, not the library's load error.
 
 - `file:` schemas no longer load. Before, a `$schema` of `file:///...` read a local file; an edited template must not be
   able to do that. A host that needs local schema files passes its own resolver.

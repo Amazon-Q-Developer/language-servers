@@ -13,7 +13,8 @@
  * raw.githubusercontent.com lets anyone publish a schema.
  *
  * A refused URL makes no request. The services answer it to the library with an empty schema, so every other check of
- * the schema that named it still runs, and show a warning on the document for it, with the code SCHEMA_URL_NOT_ALLOWED
+ * the schema that named it still runs (but not for a `$ref` with a `#/...` fragment: the library reports it unresolved
+ * and skips that schema's other checks), and show a warning on the document for it, with the code SCHEMA_URL_NOT_ALLOWED
  * and the URL (see SchemaRefusals). A document whose own `$schema` is refused is not validated against anything: the
  * libraries let a document's `$schema` replace the default schema, so it does not fall back to the default. The reason
  * is also written to the console once (see warnRefusedSchema).

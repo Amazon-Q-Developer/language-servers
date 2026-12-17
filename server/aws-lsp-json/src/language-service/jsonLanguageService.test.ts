@@ -428,3 +428,69 @@ describe('JsonLanguageService schema loading', () => {
         })
     }
 })
+
+describe('JsonLanguageService refusal warnings for URLs the library re-spells', () => {
+    let fetchStub: sinon.SinonStub
+
+    beforeEach(() => {
+        fetchStub = sinon.stub(globalThis, 'fetch').callsFake(async () => schemaResponse({ type: 'object' }))
+        sinon.stub(console, 'warn')
+    })
+
+    afterEach(() => {
+        sinon.restore()
+    })
+
+    // vscode-json-languageservice passes the loader vscode-uri's spelling of these characters, e.g. %28 for "(".
+    for (const url of ['https://other.example.net/a(b).json', "https://other.example.net/it's.json"]) {
+        it(`warns for a refused $schema with special characters: ${url}`, async () => {
+            const diagnostics = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, url)
+
+            assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+            assert.ok(diagnostics[0].message.includes(SCHEMA_URL_NOT_ALLOWED), diagnostics[0].message)
+            assert.deepStrictEqual(fetchedUrls(fetchStub), [])
+        })
+    }
+
+    it('warns for a refused $ref with special characters inside the default schema', async () => {
+        const ref = 'https://other.example.net/x(1).json'
+        fetchStub.callsFake(async () => schemaResponse({ type: 'object', properties: { a: { $ref: ref } } }))
+
+        const diagnostics = await new JsonLanguageService({ defaultSchemaUri: DEFAULT_SCHEMA_URI }).doValidation(
+            jsonDocument({ a: 1 })
+        )
+
+        assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+        assert.strictEqual(diagnostics[0].code, SCHEMA_URL_NOT_ALLOWED)
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+    })
+
+    it('warns for a relative $schema, which the library resolves against the document', async () => {
+        const diagnostics = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, 'rel/schema.json')
+
+        assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+        assert.ok(diagnostics[0].message.includes(SCHEMA_URL_NOT_ALLOWED), diagnostics[0].message)
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [])
+    })
+})
+
+describe('JsonLanguageService host resolver that refuses', () => {
+    afterEach(() => sinon.restore())
+
+    it('turns an error with the refusal code into an empty schema and the coded warning', async () => {
+        const uriResolver = async (url: string) => {
+            if (url === DEFAULT_SCHEMA_URI) {
+                return JSON.stringify({ type: 'object', properties: { a: { $ref: 'https://x.example.net/m.json' } } })
+            }
+            throw Object.assign(new Error('nope'), { code: SCHEMA_URL_NOT_ALLOWED })
+        }
+
+        const diagnostics = await new JsonLanguageService({
+            defaultSchemaUri: DEFAULT_SCHEMA_URI,
+            uriResolver,
+        }).doValidation(jsonDocument({ a: 1 }))
+
+        assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+        assert.strictEqual(diagnostics[0].code, SCHEMA_URL_NOT_ALLOWED)
+    })
+})

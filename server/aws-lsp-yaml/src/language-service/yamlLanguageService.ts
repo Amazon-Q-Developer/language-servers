@@ -89,7 +89,8 @@ export class YamlLanguageService implements AwsLanguageService {
             ...diagnostics,
             ...this.refusals.diagnostics(
                 documentSchemaUrl(document) ?? this.props.defaultSchemaUri,
-                this.props.defaultSchemaUri
+                this.props.defaultSchemaUri,
+                document.uri
             ),
         ]
     }
@@ -150,12 +151,14 @@ export class YamlLanguageService implements AwsLanguageService {
     }
 }
 
-// The document's own schema URL, which the library uses in place of the default: the modeline, or a top-level `$schema`.
+// The document's own schema URL, which the library uses in place of the default. Like yaml-language-server 1.13, only a
+// modeline counts (the first `# yaml-language-server:` comment, and the first `$schema=` in it); a `$schema` key is ignored.
 function documentSchemaUrl(document: TextDocument): string | undefined {
-    const text = document.getText()
-    const modeline = /^#\s*yaml-language-server\s*:\s*\$schema\s*=\s*(\S+)/m.exec(text)
-    const key = /^["']?\$schema["']?\s*:\s*["']?([^\s"']+)/m.exec(text)
-    return modeline?.[1] ?? key?.[1]
+    const modeline = document
+        .getText()
+        .split(/\r?\n/)
+        .find(line => /^#\s+yaml-language-server\s*:/.test(line))
+    return modeline?.match(/\$schema=(\S+)/)?.[1]
 }
 
 function isJson(content: string): boolean {
