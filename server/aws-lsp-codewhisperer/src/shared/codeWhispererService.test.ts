@@ -400,6 +400,9 @@ describe('CodeWhispererService', function () {
                 assert.strictEqual(withProfileArnStub.calledOnceWith(mockRequest), true)
             })
 
+            const leftText = 'const left = "left-marker-value"\nconst token = '
+            const rightText = '\nconst right = "right-marker-value"\n'
+
             async function generateAndReadLog(response: object) {
                 ;(service as any).client = {
                     send: sandbox.stub().resolves({ ...response, $metadata: { requestId: 'test-request-id' } }),
@@ -408,8 +411,8 @@ describe('CodeWhispererService', function () {
                     fileContext: {
                         filename: 'test.js',
                         programmingLanguage: { languageName: 'javascript' },
-                        leftFileContent: 'const token = ',
-                        rightFileContent: '',
+                        leftFileContent: leftText,
+                        rightFileContent: rightText,
                     },
                     maxResults: 1,
                 })
@@ -417,6 +420,10 @@ describe('CodeWhispererService', function () {
                     .getCalls()
                     .map((call: sinon.SinonSpyCall) => String(call.args[0]))
                     .join('\n')
+                // The file text of the request is logged only as its lengths
+                assert.ok(!logged.includes('left-marker-value') && !logged.includes('right-marker-value'), logged)
+                assert.ok(logged.includes(`"leftContextLength": ${leftText.length},`), logged)
+                assert.ok(logged.includes(`rightContextLength: ${rightText.length},`), logged)
                 return { result, logged }
             }
 
