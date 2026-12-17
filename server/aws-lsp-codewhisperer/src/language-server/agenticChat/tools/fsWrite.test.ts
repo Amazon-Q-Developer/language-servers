@@ -518,6 +518,36 @@ describe('FsWrite Tool', function () {
                 }
             })
 
+            it('keeps it at offset 0 when the first line stays the same, also before #!', async function () {
+                for (const [fileContent, fileText, expected, output] of [
+                    [
+                        '\uFEFFprint("x")\n',
+                        'print("x")\nprint("y")\n',
+                        '\uFEFFprint("x")\nprint("y")\n',
+                        'File created successfully. The file kept the byte-order mark at its start.',
+                    ],
+                    [
+                        '\uFEFF#!/bin/sh\necho a\n',
+                        '#!/bin/sh\necho b\n',
+                        '\uFEFF#!/bin/sh\necho b\n',
+                        'File created successfully. The file kept the byte-order mark at its start.',
+                    ],
+                    // The first line gets its U+200B back, so it is the old first line
+                    [
+                        '\uFEFF\u200B#!/bin/sh\necho a\n',
+                        '#!/bin/sh\necho b\n',
+                        '\uFEFF\u200B#!/bin/sh\necho b\n',
+                        'File created successfully. 1 line kept characters that are not shown: 1. The file kept the byte-order mark at its start.',
+                    ],
+                ]) {
+                    const result = await createOverWithOutput(fileContent, fileText)
+
+                    assert.deepStrictEqual(marks(result.written), [0])
+                    assert.strictEqual(result.written, expected)
+                    assert.strictEqual(result.output, output)
+                }
+            })
+
             it('keeps it when the first line stays the same in a file with CR line breaks, or with CRLF line breaks that fileText writes as LF', async function () {
                 // The first line ends at the first \r or \n, so it is "import os" in each file and each fileText
                 for (const [fileContent, fileText, expected] of [
@@ -528,6 +558,118 @@ describe('FsWrite Tool', function () {
 
                     assert.deepStrictEqual(marks(written), [0])
                     assert.strictEqual(written, expected)
+                }
+            })
+        })
+
+        describe('when the new text starts with characters that are not shown before #!', function () {
+            const dropped =
+                'The characters that are not shown before #! at the start of the file were dropped, so the file starts with #!'
+
+            // The written text, its bytes and the tool output
+            async function rewrite(fileContent: string, fileText: string) {
+                const filePath = await tempFolder.write('script.sh', fileContent)
+                const params: CreateParams = { command: 'create', fileText, path: filePath }
+                const fsWrite = new FsWrite(features)
+                const target = await resolveCanonicalPath(filePath)
+                await fsWrite.validate(params, target)
+                const result = await fsWrite.invoke(params, target)
+                return {
+                    written: await features.workspace.fs.readFile(filePath),
+                    bytes: await fs.readFile(filePath),
+                    output: result.output.content,
+                }
+            }
+
+            it('drops a U+FEFF that a kept line brings to the start of a file that does not start with one', async function () {
+                const { written, bytes, output } = await rewrite(
+                    'notes\n\uFEFF#!/bin/sh\necho ok\n',
+                    '#!/bin/sh\necho ok\n'
+                )
+
+                assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                assert.strictEqual(written, '#!/bin/sh\necho ok\n')
+                // Line 1 lost its U+FEFF, so it is not listed as a kept line
+                assert.strictEqual(output, `File created successfully. ${dropped}.`)
+            })
+
+            it('drops a U+FEFF that a kept line brings to the start of a file that starts with one', async function () {
+                const { written, bytes, output } = await rewrite(
+                    '\uFEFFnotes\n\uFEFF#!/bin/sh\necho ok\n',
+                    '#!/bin/sh\necho ok\n'
+                )
+
+                assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                assert.strictEqual(written, '#!/bin/sh\necho ok\n')
+                assert.strictEqual(output, `File created successfully. ${dropped}.`)
+            })
+
+            it('drops the whole run, of any characters that sanitizeInput removes, and fileText characters too', async function () {
+                for (const [fileContent, fileText] of [
+                    // A kept line that starts with U+200B
+                    ['notes\n\u200B#!/bin/sh\necho ok\n', '#!/bin/sh\necho ok\n'],
+                    // A kept line that starts with a tag character (two UTF-16 units), U+FEFF and U+200B
+                    ['notes\n\u{E0041}\uFEFF\u200B#!/bin/sh\necho ok\n', '#!/bin/sh\necho ok\n'],
+                    // fileText itself starts with U+FEFF
+                    ['print("x")\n', '\uFEFF#!/bin/sh\necho ok\n'],
+                ]) {
+                    const { written, bytes, output } = await rewrite(fileContent, fileText)
+
+                    assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                    assert.strictEqual(written, '#!/bin/sh\necho ok\n')
+                    assert.strictEqual(output, `File created successfully. ${dropped}.`)
+                }
+            })
+
+            it('still lists the other kept lines', async function () {
+                const { written, output } = await rewrite(
+                    'notes\n\u200B#!/bin/sh\nx = "a\u200Bb"\n',
+                    '#!/bin/sh\nx = "ab"\n'
+                )
+
+                assert.strictEqual(written, '#!/bin/sh\nx = "a\u200Bb"\n')
+                assert.strictEqual(
+                    output,
+                    `File created successfully. 1 line kept characters that are not shown: 2. ${dropped}.`
+                )
+            })
+
+            it('keeps the characters before #! when the old file started with such characters before #!', async function () {
+                // The old first line is a different line that starts with such characters before #!: a U+200B, or the
+                // byte-order mark that the old file starts with
+                for (const [fileContent, expected] of [
+                    ['\u200B#!/bin/bash\n\uFEFF#!/bin/sh\necho ok\n', '\uFEFF#!/bin/sh\necho ok\n'],
+                    ['\uFEFF#!/bin/bash\n\u200B#!/bin/sh\necho ok\n', '\u200B#!/bin/sh\necho ok\n'],
+                ]) {
+                    const { written, output } = await rewrite(fileContent, '#!/bin/sh\necho ok\n')
+
+                    assert.strictEqual(written, expected)
+                    assert.strictEqual(
+                        output,
+                        'File created successfully. 1 line kept characters that are not shown: 1.'
+                    )
+                }
+            })
+
+            it('keeps characters that are not shown at the start when #! does not directly follow them', async function () {
+                for (const [fileContent, fileText, expected] of [
+                    ['notes\n\u200Bx = 1\n', 'x = 1\n', '\u200Bx = 1\n'],
+                    // The text has no #!, and all of it but the last unit is a character that sanitizeInput removes
+                    ['notes\n\u200Bx', 'x', '\u200Bx'],
+                    // The kept line that becomes line 1 has a U+200C between # and !, so it has no #!
+                    [
+                        'notes\n\u200B#\u200C!/bin/sh\necho a\n',
+                        '#!/bin/sh\necho a\n',
+                        '\u200B#\u200C!/bin/sh\necho a\n',
+                    ],
+                ]) {
+                    const { written, output } = await rewrite(fileContent, fileText)
+
+                    assert.strictEqual(written, expected)
+                    assert.strictEqual(
+                        output,
+                        'File created successfully. 1 line kept characters that are not shown: 1.'
+                    )
                 }
             })
         })

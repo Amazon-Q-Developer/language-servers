@@ -17,6 +17,7 @@ import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import { LocalProjectContextController } from '../../../shared/localProjectContextController'
 import { URI } from 'vscode-uri'
 import { createLineRestorer, hasRemovedCharacters, sanitizeInput } from '../../../shared/utils'
+import { dropHiddenRunBeforeShebang, droppedBeforeShebangNote } from './fsReplace'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -106,6 +107,9 @@ export class FsWrite {
                 if (created.keptByteOrderMark) {
                     notes.push('The file kept the byte-order mark at its start')
                 }
+                if (created.droppedBeforeShebang) {
+                    notes.push(droppedBeforeShebangNote)
+                }
                 content = notes.length > 1 ? `${notes.join('. ')}.` : notes[0]
                 break
             }
@@ -154,6 +158,7 @@ export class FsWrite {
         let readDone = false
         let restoredLines: number[] = []
         let keptByteOrderMark = false
+        let droppedBeforeShebang = false
         const write = (readExisting: boolean) =>
             updateCheckedFile(
                 this.workspace,
@@ -180,7 +185,17 @@ export class FsWrite {
                     // line after the mark. Before another first line, such as a shebang, the mark can stop that line
                     // from working
                     keptByteOrderMark = hadBom && text !== '' && firstLine(text) === firstLine(withoutBom)
-                    return keptByteOrderMark ? BOM + text : text
+                    // With the mark back, the first line is the first line of `existing`. What
+                    // dropHiddenRunBeforeShebang drops depends only on the first lines of the two texts, so it drops
+                    // nothing then
+                    const written = dropHiddenRunBeforeShebang(keptByteOrderMark ? BOM + text : text, existing)
+                    droppedBeforeShebang = written.dropped > 0
+                    if (droppedBeforeShebang) {
+                        // The dropped characters were at the start of line 1, so a kept line 1 no longer has all of
+                        // its characters and is not counted
+                        restoredLines = restoredLines.filter(line => line !== 1)
+                    }
+                    return written.text
                 },
                 { create: true, readExisting },
                 this.logging
@@ -198,7 +213,7 @@ export class FsWrite {
             const filePath = URI.file(targetPath.path).fsPath
             return controller.updateIndexAndContextCommand([filePath], true)
         })
-        return { fileUpdate: outcome, restoredLines, keptByteOrderMark }
+        return { fileUpdate: outcome, restoredLines, keptByteOrderMark, droppedBeforeShebang }
     }
 
     private async handleAppend(params: AppendParams, targetPath: CheckedTarget) {

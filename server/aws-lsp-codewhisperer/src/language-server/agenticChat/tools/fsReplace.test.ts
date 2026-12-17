@@ -680,7 +680,8 @@ describe('FsReplace Tool', function () {
             })
 
             describe('when the file starts with a byte-order mark', function () {
-                const dropped = 'The byte-order mark at the start of the file was dropped, so the file starts with #!'
+                const dropped =
+                    'The characters that are not shown before #! at the start of the file were dropped, so the file starts with #!'
 
                 it('drops the mark when newStr puts #! right after it, so the file starts with #!, and says so', async function () {
                     for (const [fileText, oldStr, newStr, expected, expectedOutput] of [
@@ -727,6 +728,146 @@ describe('FsReplace Tool', function () {
                     assert.strictEqual(content, '#!/bin/sh\n')
                     assert.strictEqual(output, `File updated successfully. ${dropped}.`)
                     assert.deepStrictEqual(keptLogs, [])
+                })
+
+                it('keeps it at offset 0 when the diffs leave the first line as it is, also before #!', async function () {
+                    for (const [fileText, oldStr, newStr, expected] of [
+                        ['\uFEFFimport os\nx = 1\n', 'x = 1', 'x = 2', '\uFEFFimport os\nx = 2\n'],
+                        ['\uFEFF#!/bin/sh\necho a\n', 'echo a', 'echo b', '\uFEFF#!/bin/sh\necho b\n'],
+                        ['\uFEFF\u200B#!/bin/sh\necho a\n', 'echo a', 'echo b', '\uFEFF\u200B#!/bin/sh\necho b\n'],
+                    ]) {
+                        const { output, content } = await replaceWithOutput(fileText, [{ oldStr, newStr }])
+
+                        assert.strictEqual(content.indexOf('\uFEFF'), 0)
+                        assert.strictEqual(content, expected)
+                        assert.strictEqual(output, 'File updated successfully')
+                    }
+                })
+            })
+
+            describe('when the file after the diffs starts with characters that are not shown before #!', function () {
+                const dropped =
+                    'The characters that are not shown before #! at the start of the file were dropped, so the file starts with #!'
+
+                it('drops two U+FEFF that the file started with when newStr puts #! after them', async function () {
+                    const { output, content, bytes } = await replaceWithOutput('\uFEFF\uFEFFimport os\n', [
+                        { oldStr: 'import os', newStr: '#!/bin/sh\nimport os' },
+                    ])
+
+                    assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                    assert.strictEqual(content, '#!/bin/sh\nimport os\n')
+                    assert.strictEqual(output, `File updated successfully. ${dropped}.`)
+                })
+
+                it('drops a U+FEFF and a U+200B that the file started with when newStr puts #! after them', async function () {
+                    const { output, content, bytes } = await replaceWithOutput('\uFEFF\u200Bimport os\n', [
+                        { oldStr: 'import os', newStr: '#!/bin/sh\nimport os' },
+                    ])
+
+                    assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                    assert.strictEqual(content, '#!/bin/sh\nimport os\n')
+                    assert.strictEqual(output, `File updated successfully. ${dropped}.`)
+                })
+
+                it('drops the U+200B of a kept line that becomes line 1, and does not count that line', async function () {
+                    const { output, keptLogs, content, bytes } = await replaceWithOutput(
+                        'notes\n\u200B#!/bin/sh\necho ok\n',
+                        [{ oldStr: 'notes\n#!/bin/sh', newStr: '#!/bin/sh' }]
+                    )
+
+                    assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                    assert.strictEqual(content, '#!/bin/sh\necho ok\n')
+                    assert.strictEqual(output, `File updated successfully. ${dropped}.`)
+                    assert.deepStrictEqual(keptLogs, [])
+                })
+
+                it('does not count a kept line that starts inside the dropped characters', async function () {
+                    // The match starts after the U+FEFF, so the kept line "<U+200B>#!/bin/sh" starts at offset 1
+                    const { output, keptLogs, content, bytes } = await replaceWithOutput(
+                        '\uFEFFX\n\u200B#!/bin/sh\necho ok\n',
+                        [{ oldStr: 'X\n#!/bin/sh', newStr: '#!/bin/sh' }]
+                    )
+
+                    assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                    assert.strictEqual(content, '#!/bin/sh\necho ok\n')
+                    assert.strictEqual(output, `File updated successfully. ${dropped}.`)
+                    assert.deepStrictEqual(keptLogs, [])
+                })
+
+                it('still counts the other kept lines', async function () {
+                    const { output, content } = await replaceWithOutput('notes\n\u200B#!/bin/sh\nx = a\u200Bb\n', [
+                        { oldStr: 'notes\n#!/bin/sh\nx = ab', newStr: '#!/bin/sh\nx = ab' },
+                    ])
+
+                    assert.strictEqual(content, '#!/bin/sh\nx = a\u200Bb\n')
+                    assert.strictEqual(
+                        output,
+                        `File updated successfully. 1 line of the new text kept characters that are not shown. ${dropped}.`
+                    )
+                })
+
+                it('drops a run of any characters that sanitizeInput removes, and newStr characters too', async function () {
+                    for (const [fileText, newStr] of [
+                        // A tag character (two UTF-16 units)
+                        ['\u{E0041}import os\n', '#!/bin/sh\nimport os'],
+                        // A U+FE0F that no emoji is before, so sanitizeInput removes it
+                        ['\uFE0Fimport os\n', '#!/bin/sh\nimport os'],
+                        // newStr itself starts with U+FEFF, after the U+FEFF of the file
+                        ['\uFEFFimport os\n', '\uFEFF#!/bin/sh\nimport os'],
+                    ]) {
+                        const { output, content, bytes } = await replaceWithOutput(fileText, [
+                            { oldStr: 'import os', newStr },
+                        ])
+
+                        assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                        assert.strictEqual(content, '#!/bin/sh\nimport os\n')
+                        assert.strictEqual(output, `File updated successfully. ${dropped}.`)
+                    }
+                })
+
+                it('keeps characters that are not shown at the start when #! does not directly follow them', async function () {
+                    for (const [fileText, oldStr, newStr, expected, expectedOutput] of [
+                        // A kept line that starts with U+FEFF becomes line 1
+                        [
+                            'X\n\uFEFFfoo\n',
+                            'X\nfoo',
+                            'foo',
+                            '\uFEFFfoo\n',
+                            'File updated successfully. 1 line of the new text kept characters that are not shown.',
+                        ],
+                        // The kept line that becomes line 1 has a U+200C between # and !, so it has no #!
+                        [
+                            'X\n\u200B#\u200C!/bin/sh\n',
+                            'X\n#!/bin/sh',
+                            '#!/bin/sh',
+                            '\u200B#\u200C!/bin/sh\n',
+                            'File updated successfully. 1 line of the new text kept characters that are not shown.',
+                        ],
+                        // The text has no #!, and all of it but the last unit is a character that sanitizeInput removes
+                        ['x\u200Ba', 'x', '', '\u200Ba', 'File updated successfully'],
+                    ]) {
+                        const { output, content } = await replaceWithOutput(fileText, [{ oldStr, newStr }])
+
+                        assert.strictEqual(content, expected)
+                        assert.strictEqual(output, expectedOutput)
+                    }
+                })
+
+                it('keeps them when the file started with characters that are not shown before #!', async function () {
+                    for (const [fileText, oldStr, newStr, expected] of [
+                        ['\uFEFF#!/bin/sh\necho a\n', '#!/bin/sh', '#!/bin/bash', '\uFEFF#!/bin/bash\necho a\n'],
+                        [
+                            '\u200B#!/bin/sh\necho a\n',
+                            '#!/bin/sh',
+                            '\uFEFF#!/bin/sh',
+                            '\u200B\uFEFF#!/bin/sh\necho a\n',
+                        ],
+                    ]) {
+                        const { output, content } = await replaceWithOutput(fileText, [{ oldStr, newStr }])
+
+                        assert.strictEqual(content, expected)
+                        assert.strictEqual(output, 'File updated successfully')
+                    }
                 })
             })
         })

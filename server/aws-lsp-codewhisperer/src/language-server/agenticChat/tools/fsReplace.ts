@@ -67,7 +67,7 @@ export class FsReplace {
      * The requested `params.path` is not resolved again.
      */
     public async invoke(params: FsReplaceParams, targetPath: CheckedTarget): Promise<InvokeOutput> {
-        const { fileUpdate, restoredLineCount, droppedByteOrderMark } = await this.handleReplace(params, targetPath)
+        const { fileUpdate, restoredLineCount, droppedBeforeShebang } = await this.handleReplace(params, targetPath)
         const notes = ['File updated successfully']
         if (restoredLineCount > 0) {
             const lines = restoredLineCount === 1 ? '1 line' : `${restoredLineCount} lines`
@@ -75,8 +75,8 @@ export class FsReplace {
             this.logging.debug(`fsReplace: ${kept}`)
             notes.push(kept)
         }
-        if (droppedByteOrderMark) {
-            notes.push('The byte-order mark at the start of the file was dropped, so the file starts with #!')
+        if (droppedBeforeShebang) {
+            notes.push(droppedBeforeShebangNote)
         }
         const content = notes.length > 1 ? `${notes.join('. ')}.` : notes[0]
 
@@ -103,20 +103,20 @@ export class FsReplace {
 
     private async handleReplace(params: ReplaceParams, targetPath: CheckedTarget) {
         let restoredLineCount = 0
-        let droppedByteOrderMark = false
+        let droppedBeforeShebang = false
         const fileUpdate = await updateCheckedFile(
             this.workspace,
             targetPath,
             fileContent => {
                 const replaced = getReplaceContent(params, fileContent)
                 restoredLineCount = replaced.restoredLineCount
-                droppedByteOrderMark = replaced.droppedByteOrderMark
+                droppedBeforeShebang = replaced.droppedBeforeShebang
                 return replaced.content
             },
             {},
             this.logging
         )
-        return { fileUpdate, restoredLineCount, droppedByteOrderMark }
+        return { fileUpdate, restoredLineCount, droppedBeforeShebang }
     }
 
     public getSpec() {
@@ -178,9 +178,9 @@ export class FsReplace {
 }
 
 /**
- * The new file content; whether the byte-order mark at its start was dropped; and the number of lines of the diffs'
- * new text that got back characters that are not shown and that neither the match of a later diff nor that dropped
- * mark overlaps
+ * The new file content; whether dropHiddenRunBeforeShebang dropped characters from its start; and the number of lines
+ * of the diffs' new text that got back characters that are not shown and that neither the match of a later diff nor
+ * those dropped characters overlap
  */
 const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
     const originalContent = fileContent
@@ -249,15 +249,39 @@ const getReplaceContent = (params: ReplaceParams, fileContent: string) => {
         // Perform the replacement using string operations instead of regex
         fileContent = fileContent.substring(0, startIndex) + replacement + fileContent.substring(endIndex)
     }
-    // A byte-order mark before #! can stop the shebang from working. So when the file starts with the mark and #!
-    // after the diffs, and did not before them, the mark is dropped
-    const droppedByteOrderMark = fileContent.startsWith('\uFEFF#!') && !originalContent.startsWith('\uFEFF#!')
-    if (droppedByteOrderMark) {
-        fileContent = fileContent.substring(1)
-        // A counted line that starts with the mark is no longer whole
-        keptLines = keptLines.filter(line => line.start > 0)
+    const { text, dropped } = dropHiddenRunBeforeShebang(fileContent, originalContent)
+    // A counted line that starts before the end of the dropped characters lost some of them, so it is no longer whole
+    keptLines = keptLines.filter(line => line.start >= dropped)
+    return { content: text, restoredLineCount: keptLines.length, droppedBeforeShebang: dropped > 0 }
+}
+
+/** The tool output note for a call where dropHiddenRunBeforeShebang dropped characters */
+export const droppedBeforeShebangNote =
+    'The characters that are not shown before #! at the start of the file were dropped, so the file starts with #!'
+
+/**
+ * The number of UTF-16 units before the first #! in `text`, when `text` has a #! and `sanitizeInput` removes all of
+ * the text before the first one; otherwise 0. The result depends only on the first line of `text`, because
+ * sanitizeInput keeps line breaks.
+ */
+const hiddenRunBeforeShebang = (text: string) => {
+    const shebang = text.indexOf('#!')
+    return shebang > 0 && sanitizeInput(text.slice(0, shebang)) === '' ? shebang : 0
+}
+
+/**
+ * Characters that sanitizeInput removes, directly before #! at the start of a file, can stop the shebang from
+ * working. When `text` starts with one or more of them directly followed by #!, and `original` does not start that
+ * way, all of them are dropped. Returns the text to write and the number of UTF-16 units dropped from its start, 0
+ * when nothing is dropped. fsReplace calls this after it applies all diffs, and fsWrite when it overwrites an existing
+ * file, each on the text that it then writes.
+ */
+export const dropHiddenRunBeforeShebang = (text: string, original: string): { text: string; dropped: number } => {
+    const run = hiddenRunBeforeShebang(text)
+    if (run === 0 || hiddenRunBeforeShebang(original) > 0) {
+        return { text, dropped: 0 }
     }
-    return { content: fileContent, restoredLineCount: keptLines.length, droppedByteOrderMark }
+    return { text: text.slice(run), dropped: run }
 }
 
 /** The start and end, plus `offset`, of each line of `text` whose 1-based number is in `lineNumbers` */
