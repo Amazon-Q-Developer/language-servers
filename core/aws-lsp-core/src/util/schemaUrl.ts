@@ -14,17 +14,21 @@
  *
  * A refused URL makes no request. The services answer it to the library with an empty schema, so every other check of
  * the schema that named it still runs, and show a warning on the document for it, with the code SCHEMA_URL_NOT_ALLOWED
- * and the URL (see SchemaRefusals). A document whose own `$schema` is refused is not validated against anything: the
- * libraries let a document's `$schema` replace the default schema, so it does not fall back to the default. The reason
- * is also written to the console once (see warnRefusedSchema).
+ * and the URL (see SchemaRefusals). The exception is a refused `$ref` with a `#/...` fragment: the library reports it
+ * as unresolved and skips the rest of that schema's checks, as it did before the warning existed; the warning is still
+ * added. A host `uriResolver` that throws an error with `code` SCHEMA_URL_NOT_ALLOWED gets the same answer (an empty
+ * schema and the warning), not the library's load error. Some unusual URL spellings, relative schema paths and uncommon
+ * YAML modeline forms may be refused without a warning; they are never fetched. A document whose own `$schema` is
+ * refused is not validated against any schema (syntax is still checked): the libraries let a document's `$schema`
+ * replace the default schema, so it does not fall back to the default. The reason is also written to the console once
+ * (see warnRefusedSchema).
  * Redirects are not followed (`redirect: 'error'`), so an allowed URL that answers 3xx fails to load. Writing the
  * redirecting host in the list does not help: write the final URL in `$schema` or `defaultSchemaUri` and list that
  * host (json.schemastore.org answers 301 to www.schemastore.org).
- * The check and the request must use one string. Parsers disagree on odd input (a backslash ends the host for the
- * WHATWG URL parser, but vscode-uri and url.parse read on to the next slash), so a URL with a backslash, a tab, a new
- * line, a space or another control character is refused, and the URL that is requested is the one the check approved
- * in its canonical form. `isAllowedSchemaUrl` only answers yes or no: a host that writes its own resolver must call
- * `canonicalSchemaUrl` and request the string it returns, never the raw input.
+ * The check and the request must use one string, because URL parsers do not all read unusual input the same way. Such
+ * input is refused, and the URL that is requested is the one the check approved, in its canonical form.
+ * `isAllowedSchemaUrl` only answers yes or no: a host that writes its own resolver must call `canonicalSchemaUrl` and
+ * request the string it returns, never the raw input.
  * A default schema at the root of its site (`https://h.example/schema.json`, or just `https://h.example/`) allows
  * every path on that site.
  * The JSON language service serves the JSON Schema meta-schemas that vscode-json-languageservice ships (draft-04 and

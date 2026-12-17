@@ -29,15 +29,19 @@ not allowed by this server's schema rules, so the schema was not loaded.`), at t
 `SCHEMA_URL_NOT_ALLOWED` in `@aws/lsp-core` carry the same code for a host that writes its own resolver. The reason (the URL and
 the rule) is also written to the console once per default schema.
 
-- A document whose own `$schema` is refused is not validated against anything. The library lets a document's `$schema`
-  replace the default schema, so it does not fall back to the default.
+- A document whose own `$schema` is refused is not validated against any schema (syntax errors are still shown). The
+  library lets a document's `$schema` replace the default schema, so it does not fall back to the default.
 - A `$ref` to another file, inside a schema that did load, that is refused: every other check of that schema still runs,
-  as before, and the warning is added. (A refused `$ref` with a `#/...` fragment is still reported by the library as
-  unresolved, and the library skips the rest of that schema's checks for it.)
+  as before, and the warning is added. The exception is a refused `$ref` with a `#/...` fragment: the library reports
+  it as unresolved and skips the rest of that schema's checks, as it did before this warning existed. The warning is
+  added there too.
+- A host `uriResolver` that throws an error with `code` `SCHEMA_URL_NOT_ALLOWED` (such as `SchemaUrlNotAllowedError`)
+  is treated like a built-in refusal: an empty schema and the coded warning, not the library's load error. Any other
+  error from a host `uriResolver` is still shown as the library's load error.
 - A document only gets the warning for a refused URL that its own schema chain reaches, not for one reached by another
   document's schema.
-- Known gap: some URL spellings (for example special characters, a relative `$schema`, unusual modeline forms) may be
-  refused with no warning. They are never fetched.
+- Known gap: some unusual URL spellings, relative schema paths and uncommon YAML modeline forms may be refused without
+  a warning. They are never fetched.
 - A same-document `$ref` (`#/definitions/...`) and the default schema and its folder are not affected. The YAML service
   has no built-in meta-schemas, so a draft-04 or draft-07 `$schema` shows the warning too.
 - A default schema that is not an https URL is a host setting the user cannot change: it writes one error to the
