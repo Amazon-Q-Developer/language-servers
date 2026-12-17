@@ -110,13 +110,19 @@ export class FsWrite {
                 if (created.droppedBeforeShebang) {
                     notes.push(droppedBeforeShebangNote)
                 }
-                content = notes.length > 1 ? `${notes.join('. ')}.` : notes[0]
+                content = joinNotes(notes)
                 break
             }
-            case 'append':
-                fileUpdate = await this.handleAppend(params, targetPath)
-                content = 'File appended successfully'
+            case 'append': {
+                const appended = await this.handleAppend(params, targetPath)
+                fileUpdate = appended.fileUpdate
+                const notes = ['File appended successfully']
+                if (appended.droppedBeforeShebang) {
+                    notes.push(droppedBeforeShebangNote)
+                }
+                content = joinNotes(notes)
                 break
+            }
         }
 
         return {
@@ -166,7 +172,10 @@ export class FsWrite {
                 existing => {
                     readDone = true
                     if (!readExisting) {
-                        return content
+                        // A new file is written as fsWrite writes over an empty file
+                        const written = dropHiddenRunBeforeShebang(content, '')
+                        droppedBeforeShebang = written.dropped > 0
+                        return written.text
                     }
                     // The restorer reads the file without a byte-order mark at the start, so it cannot move the mark
                     // to another line
@@ -217,13 +226,19 @@ export class FsWrite {
     }
 
     private async handleAppend(params: AppendParams, targetPath: CheckedTarget) {
-        return updateCheckedFile(
+        let droppedBeforeShebang = false
+        const fileUpdate = await updateCheckedFile(
             this.workspace,
             targetPath,
-            fileContent => getAppendContent(params, fileContent),
+            fileContent => {
+                const written = dropHiddenRunBeforeShebang(getAppendContent(params, fileContent), fileContent)
+                droppedBeforeShebang = written.dropped > 0
+                return written.text
+            },
             {},
             this.logging
         )
+        return { fileUpdate, droppedBeforeShebang }
     }
 
     public getSpec() {
@@ -241,8 +256,9 @@ export class FsWrite {
                 '- When you need to modify or delete specific portions of a file (use fsReplace instead)\n' +
                 '- When you need to rename, move, or delete a file\n\n' +
                 '## Command details\n' +
-                '- `create`: Creates a new file at `path` with the specified `fileText` content. If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file, read without a byte-order mark at its start, keeps the characters of that line that are not shown, also when it becomes the first line. A byte-order mark at the start of the file stays there only when `fileText` is not empty and the new first line is the same as the old first line after the mark, including the characters that are not shown. Otherwise that mark is dropped, but the new first line can still start with characters that it kept. Then, when the new text starts with characters that are not shown directly followed by `#!`, and the old file did not start that way, those characters are dropped so that the file starts with `#!`. You cannot see these characters. To remove them, use a shell command, or fsReplace with an `oldStr` that includes them. A `fileText` that equals the file, or the file as shown, is refused. Use this command for initial file creation, scaffolding new projects, or replacing entire file contents.\n' +
-                '- `append`: Adds the specified `fileText` content to the end of an existing file at `path`. Automatically adds a newline if the file does not end with one. The file must exist before using this command.',
+                '- `create`: Creates a new file at `path` with the specified `fileText` content. If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file, read without a byte-order mark at its start, keeps the characters of that line that are not shown, also when it becomes the first line. A byte-order mark at the start of the file stays there only when `fileText` is not empty and the new first line is the same as the old first line after the mark, including the characters that are not shown. Otherwise that mark is dropped, but the new first line can still start with characters that it kept. You cannot see these characters. To remove them, use a shell command, or fsReplace with an `oldStr` that includes them. A `fileText` that equals the file, or the file as shown, is refused. Use this command for initial file creation, scaffolding new projects, or replacing entire file contents.\n' +
+                '- `append`: Adds the specified `fileText` content to the end of an existing file at `path`. Automatically adds a newline if the file does not end with one. The file must exist before using this command.\n' +
+                '- For `create`, on a new or an existing file, and for `append`: when the text that the command writes would start with characters that are not shown directly followed by `#!`, and the file did not start that way before the command, those characters are dropped so that the file starts with `#!`. A file that did not exist counts as empty.',
             inputSchema: {
                 type: 'object',
                 properties: {
@@ -272,6 +288,9 @@ export class FsWrite {
         } as const
     }
 }
+
+/** The tool output: the notes joined into sentences, or the first note alone when there is only one */
+const joinNotes = (notes: string[]) => (notes.length > 1 ? `${notes.join('. ')}.` : notes[0])
 
 /** The text before the first line break, which is all of `text` when it has none */
 const firstLine = (text: string) => text.split(/\r|\n/, 1)[0]

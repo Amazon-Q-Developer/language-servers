@@ -88,15 +88,26 @@ describe('FsWrite Tool', function () {
         assert.ok(!stream.locked)
     })
 
-    it('says in the spec which lines of an overwritten file keep characters that are not shown, when it keeps a byte-order mark, when it drops characters before #!, and which fileText is refused', function () {
+    it('says in the spec which lines of an overwritten file keep characters that are not shown, when it keeps a byte-order mark, and which fileText is refused', function () {
         const { description } = new FsWrite(features).getSpec()
 
         assert.ok(
             description.includes(
-                'If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file, read without a byte-order mark at its start, keeps the characters of that line that are not shown, also when it becomes the first line. A byte-order mark at the start of the file stays there only when `fileText` is not empty and the new first line is the same as the old first line after the mark, including the characters that are not shown. Otherwise that mark is dropped, but the new first line can still start with characters that it kept. Then, when the new text starts with characters that are not shown directly followed by `#!`, and the old file did not start that way, those characters are dropped so that the file starts with `#!`. You cannot see these characters. To remove them, use a shell command, or fsReplace with an `oldStr` that includes them. A `fileText` that equals the file, or the file as shown, is refused.'
+                'If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file, read without a byte-order mark at its start, keeps the characters of that line that are not shown, also when it becomes the first line. A byte-order mark at the start of the file stays there only when `fileText` is not empty and the new first line is the same as the old first line after the mark, including the characters that are not shown. Otherwise that mark is dropped, but the new first line can still start with characters that it kept. You cannot see these characters. To remove them, use a shell command, or fsReplace with an `oldStr` that includes them. A `fileText` that equals the file, or the file as shown, is refused.'
             )
         )
         assert.ok(!description.includes('it will be overwritten'))
+    })
+
+    it('says in the spec that create, on a new or an existing file, and append drop characters that are not shown before #! at the start', function () {
+        const { description } = new FsWrite(features).getSpec()
+
+        assert.ok(
+            description.includes(
+                '- For `create`, on a new or an existing file, and for `append`: when the text that the command writes would start with characters that are not shown directly followed by `#!`, and the file did not start that way before the command, those characters are dropped so that the file starts with `#!`. A file that did not exist counts as empty.'
+            )
+        )
+        assert.ok(!description.includes('Then, when the new text starts with'))
     })
 
     describe('handleCreate', function () {
@@ -305,7 +316,8 @@ describe('FsWrite Tool', function () {
 
             async function createOnWin32(
                 readFile: sinon.SinonStub,
-                writeFile: sinon.SinonSpy = sinon.spy(features.workspace.fs.writeFile)
+                writeFile: sinon.SinonSpy = sinon.spy(features.workspace.fs.writeFile),
+                fileText = modelView
             ) {
                 const filePath = path.join(tempFolder.path, 'gone.txt')
                 let error: NodeJS.ErrnoException | undefined
@@ -321,7 +333,7 @@ describe('FsWrite Tool', function () {
                         },
                     } as unknown as TestFeatures)
                     const result = await fsWrite.invoke(
-                        { command: 'create', fileText: modelView, path: filePath },
+                        { command: 'create', fileText, path: filePath },
                         { path: filePath, state: 'unverified' }
                     )
                     output = result.output.content
@@ -340,6 +352,21 @@ describe('FsWrite Tool', function () {
                 sinon.assert.calledOnceWithExactly(writeFile, filePath, modelView)
                 assert.strictEqual(await fs.readFile(filePath, 'utf-8'), modelView)
                 assert.strictEqual(output, 'File created successfully')
+            })
+
+            it('drops characters that are not shown before #! at the start when it creates the file that is gone', async function () {
+                const { error, writeFile, filePath, output } = await createOnWin32(
+                    sinon.stub().rejects(enoent()),
+                    undefined,
+                    '\u200B#!/bin/sh\necho ok\n'
+                )
+
+                assert.strictEqual(error, undefined)
+                sinon.assert.calledOnceWithExactly(writeFile, filePath, '#!/bin/sh\necho ok\n')
+                assert.strictEqual(
+                    output,
+                    'File created successfully. The characters that are not shown before #! at the start of the file were dropped, so the file starts with #!.'
+                )
             })
 
             it('fails and writes nothing for an EACCES read error', async function () {
@@ -691,6 +718,76 @@ describe('FsWrite Tool', function () {
                 // The one U+FEFF is the one of the old second line: the old first line changed, so its mark is dropped
                 assert.strictEqual(written, '\uFEFFx = 1\n')
                 assert.strictEqual(output, 'File created successfully. 1 line kept characters that are not shown: 1.')
+            })
+        })
+
+        describe('when a new file or an append starts with characters that are not shown before #!', function () {
+            const dropped =
+                'The characters that are not shown before #! at the start of the file were dropped, so the file starts with #!'
+
+            async function write(params: CreateParams | AppendParams) {
+                const result = await new FsWrite(features).invoke(params, await resolveCanonicalPath(params.path))
+                return {
+                    written: await features.workspace.fs.readFile(params.path),
+                    bytes: await fs.readFile(params.path),
+                    output: result.output.content,
+                }
+            }
+
+            it('drops them when it creates a new file', async function () {
+                for (const fileText of ['\u200B#!/bin/sh\necho ok\n', '\uFEFF\u{E0041}#!/bin/sh\necho ok\n']) {
+                    const filePath = path.join(tempFolder.path, 'new.sh')
+                    await fs.rm(filePath, { force: true })
+
+                    const { written, bytes, output } = await write({ command: 'create', fileText, path: filePath })
+
+                    assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                    assert.strictEqual(written, '#!/bin/sh\necho ok\n')
+                    assert.strictEqual(output, `File created successfully. ${dropped}.`)
+                }
+            })
+
+            it('writes a new file that starts with #! as given', async function () {
+                const filePath = path.join(tempFolder.path, 'new.sh')
+
+                const { written, output } = await write({
+                    command: 'create',
+                    fileText: '#!/bin/sh\necho ok\n',
+                    path: filePath,
+                })
+
+                assert.strictEqual(written, '#!/bin/sh\necho ok\n')
+                assert.strictEqual(output, 'File created successfully')
+            })
+
+            it('drops them when it appends to an empty file', async function () {
+                const filePath = await tempFolder.write('empty.sh', '')
+
+                const { written, bytes, output } = await write({
+                    command: 'append',
+                    fileText: '\u200B#!/bin/sh\n',
+                    path: filePath,
+                })
+
+                assert.deepStrictEqual([...bytes.subarray(0, 2)], [0x23, 0x21])
+                assert.strictEqual(written, '#!/bin/sh\n')
+                assert.strictEqual(output, `File appended successfully. ${dropped}.`)
+            })
+
+            it('appends as given to a file that is not empty, or that already started that way', async function () {
+                for (const [fileContent, fileText, expected] of [
+                    ['echo a\n', '\u200B#!/bin/sh\n', 'echo a\n\u200B#!/bin/sh\n'],
+                    // The old file is only a character that is not shown, so a line break goes before the new text
+                    ['\u200B', '#!/bin/sh\n', '\u200B\n#!/bin/sh\n'],
+                    ['\u200B#!/bin/sh\n', 'echo a\n', '\u200B#!/bin/sh\necho a\n'],
+                ]) {
+                    const filePath = await tempFolder.write('script.sh', fileContent)
+
+                    const { written, output } = await write({ command: 'append', fileText, path: filePath })
+
+                    assert.strictEqual(written, expected)
+                    assert.strictEqual(output, 'File appended successfully')
+                }
             })
         })
 

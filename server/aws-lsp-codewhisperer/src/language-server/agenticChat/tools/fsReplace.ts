@@ -274,8 +274,8 @@ const hiddenRunBeforeShebang = (text: string) => {
  * Characters that sanitizeInput removes, directly before #! at the start of a file, can stop the shebang from
  * working. When `text` starts with one or more of them directly followed by #!, and `original` does not start that
  * way, all of them are dropped. Returns the text to write and the number of UTF-16 units dropped from its start, 0
- * when nothing is dropped. fsReplace calls this after it applies all diffs, and fsWrite when it overwrites an existing
- * file, each on the text that it then writes.
+ * when nothing is dropped. fsReplace calls this after it applies all diffs, and fsWrite on each create and append,
+ * each on the text that it then writes and with the file text before the call as `original` ('' for a new file).
  */
 export const dropHiddenRunBeforeShebang = (text: string, original: string): { text: string; dropped: number } => {
     const run = hiddenRunBeforeShebang(text)
