@@ -924,6 +924,10 @@ bld/
                 assert.deepStrictEqual(truncation.scannedFiles, new Set([path.join(ws, 'App', 'Program.cs')]))
                 // getFiles leaves the link out, so the copy step does not get it and logs no warning
                 assert.strictEqual(mockedLogging.warn.callCount, 0)
+                Sinon.assert.calledWith(
+                    mockedLogging.debug,
+                    `Symbolic link left out of the scan: ${path.join(ws, 'App', 'Leak.cs')}`
+                )
             })
 
             it('fails when the file to scan is a symbolic link to a file outside the workspace folder, and removes the truncation folder', async () => {
@@ -941,7 +945,7 @@ bld/
                     assert.deepStrictEqual(
                         logging.warn.getCalls().map(call => call.args[0]),
                         [
-                            'File not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved',
+                            `File ${linkPath} not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved`,
                         ]
                     )
                     assert.strictEqual(fs.existsSync((graph as any).getTruncDirPath()), false)
@@ -963,7 +967,7 @@ bld/
                 assertOnlyProgramScanned(truncation)
                 assert.deepStrictEqual(
                     mockedLogging.warn.getCalls().map(call => call.args[0]),
-                    ['File not copied for the scan, as its copy would not be below the destination folder']
+                    [`File ${mainPath} not copied for the scan, as its copy would not be below the destination folder`]
                 )
             })
 
@@ -989,7 +993,7 @@ bld/
                     assert.deepStrictEqual(
                         mockedLogging.warn.getCalls().map(call => call.args[0]),
                         [
-                            'File not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved',
+                            `File ${mainPath} not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved`,
                         ]
                     )
                 } finally {
