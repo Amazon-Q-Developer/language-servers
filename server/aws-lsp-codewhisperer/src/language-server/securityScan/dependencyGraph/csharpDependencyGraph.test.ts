@@ -924,9 +924,10 @@ bld/
                 assert.deepStrictEqual(truncation.scannedFiles, new Set([path.join(ws, 'App', 'Program.cs')]))
                 // getFiles leaves the link out, so the copy step does not get it and logs no warning
                 assert.strictEqual(mockedLogging.warn.callCount, 0)
-                Sinon.assert.calledWith(
-                    mockedLogging.debug,
-                    `Symbolic link left out of the scan: ${path.join(ws, 'App', 'Linked.cs')}`
+                assert.ok(
+                    mockedLogging.debug.calledWith(
+                        `Symbolic link left out of the scan: ${path.join(ws, 'App', 'Linked.cs')}`
+                    )
                 )
             })
 
