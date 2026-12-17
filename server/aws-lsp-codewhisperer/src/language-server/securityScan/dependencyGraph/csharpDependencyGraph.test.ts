@@ -922,6 +922,8 @@ bld/
                 assert.deepStrictEqual(zipPathsWithSecret(files), [])
                 assert.deepStrictEqual([...files.keys()], ['App/Program.cs'])
                 assert.deepStrictEqual(truncation.scannedFiles, new Set([path.join(ws, 'App', 'Program.cs')]))
+                // getFiles leaves the link out, so the copy step does not get it and logs no warning
+                assert.strictEqual(mockedLogging.warn.callCount, 0)
             })
 
             it('fails when the file to scan is a symbolic link to a file outside the workspace folder, and removes the truncation folder', async () => {
