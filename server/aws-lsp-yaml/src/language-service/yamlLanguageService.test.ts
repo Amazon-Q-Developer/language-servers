@@ -417,4 +417,45 @@ describe('YamlLanguageService refusal warnings follow the library', () => {
         assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
         assert.strictEqual(diagnostics[0].code, SCHEMA_URL_NOT_ALLOWED)
     })
+
+    it('warns for a relative modeline $schema, which the library resolves against the document', async () => {
+        const document = TextDocument.create(
+            'file:///dir/sub/t.yaml',
+            'yaml',
+            1,
+            '# yaml-language-server: $schema=rel/schema.json\na: 1\n'
+        )
+
+        const diagnostics = await createService().doValidation(document)
+
+        assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+        assert.strictEqual(diagnostics[0].code, SCHEMA_URL_NOT_ALLOWED)
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [])
+    })
+
+    for (const [name, text] of [
+        ['an indented modeline', 'a:\n  # yaml-language-server: $schema=https://other.example.net/s.json\n'],
+        ['a trailing modeline', 'a: 1 # yaml-language-server: $schema=https://other.example.net/s.json\n'],
+        [
+            'the first of two modelines',
+            '# yaml-language-server: $schema=https://other.example.net/s.json\n# yaml-language-server: $schema=https://other2.example.net/s.json\na: 1\n',
+        ],
+    ]) {
+        it(`warns once for ${name}`, async () => {
+            const diagnostics = await createService().doValidation(yamlDocument(text))
+
+            assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+            assert.ok(diagnostics[0].message.includes('https://other.example.net/s.json'), diagnostics[0].message)
+            assert.deepStrictEqual(fetchedUrls(fetchStub), [])
+        })
+    }
+
+    it('ignores a comment without a space after the #, as the library does', async () => {
+        const diagnostics = await createService().doValidation(
+            yamlDocument('#yaml-language-server: $schema=https://other.example.net/s.json\na: 1\n')
+        )
+
+        assert.strictEqual(diagnostics.filter(d => d.code === SCHEMA_URL_NOT_ALLOWED).length, 0)
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+    })
 })

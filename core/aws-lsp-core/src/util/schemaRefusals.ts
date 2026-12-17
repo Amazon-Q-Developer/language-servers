@@ -27,13 +27,16 @@ import { SCHEMA_URL_NOT_ALLOWED, SchemaUrlNotAllowedError, canonicalSchemaUrl } 
  * (`(` as `%28`), while a document or a schema writes `(`, so both go through vscode-uri.
  */
 function urlKey(url: string, base?: string): string {
-    try {
-        const parsed = new URL(url, base)
-        parsed.hash = ''
-        return URI.parse(parsed.href).toString()
-    } catch {
-        return url.split('#')[0]
+    for (const resolveAgainst of [undefined, base]) {
+        try {
+            const parsed = new URL(url, resolveAgainst)
+            parsed.hash = ''
+            return URI.parse(parsed.href).toString()
+        } catch {
+            // An absolute URL needs no base; a relative one needs a valid base. Try the next.
+        }
     }
+    return url.split('#')[0]
 }
 
 // The code check also covers a copy of the error class from a second install of @aws/lsp-core.

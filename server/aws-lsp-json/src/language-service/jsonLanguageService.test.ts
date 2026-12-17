@@ -465,7 +465,24 @@ describe('JsonLanguageService refusal warnings for URLs the library re-spells', 
         assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
     })
 
-    it('warns for a relative $schema, which the library resolves against the document', async () => {
+    it('warns for a relative $schema in a sub-folder document, which the library resolves against the root', async () => {
+        const document = TextDocument.create(
+            'file:///dir/sub/t.json',
+            'json',
+            1,
+            JSON.stringify({ $schema: 'rel/schema.json', a: 1 })
+        )
+
+        const diagnostics = await new JsonLanguageService({ defaultSchemaUri: DEFAULT_SCHEMA_URI }).doValidation(
+            document
+        )
+
+        assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+        assert.ok(diagnostics[0].message.includes(SCHEMA_URL_NOT_ALLOWED), diagnostics[0].message)
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [])
+    })
+
+    it('warns for a relative $schema, which the library resolves against the root', async () => {
         const diagnostics = await validateWithSchema({ defaultSchemaUri: DEFAULT_SCHEMA_URI }, 'rel/schema.json')
 
         assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))

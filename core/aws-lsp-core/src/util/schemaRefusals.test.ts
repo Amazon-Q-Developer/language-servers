@@ -88,6 +88,18 @@ describe('SchemaRefusals', () => {
     })
 })
 
+describe('SchemaRefusals with a document URI that has no scheme', () => {
+    it('still matches an absolute refused URL written with special characters', async () => {
+        const url = 'https://other.example.net/a(b).json'
+        const refusals = new SchemaRefusals()
+        await refusals.wrap(async u => {
+            throw new SchemaUrlNotAllowedError(u)
+        })(url.replace('(', '%28').replace(')', '%29'))
+
+        assert.strictEqual(refusals.diagnostics(url, undefined, 'test.json').length, 1)
+    })
+})
+
 describe('reportRefusedDefaultSchema', () => {
     afterEach(() => sinon.restore())
 

@@ -153,11 +153,13 @@ export class YamlLanguageService implements AwsLanguageService {
 
 // The document's own schema URL, which the library uses in place of the default. Like yaml-language-server 1.13, only a
 // modeline counts (the first `# yaml-language-server:` comment, and the first `$schema=` in it); a `$schema` key is ignored.
+// The library reads comments from its YAML parser, so an indented or trailing comment counts too. shortcut: this scans
+// lines, so a `#` inside a quoted or block string also counts (an extra warning only); use the parser if that matters.
 function documentSchemaUrl(document: TextDocument): string | undefined {
     const modeline = document
         .getText()
         .split(/\r?\n/)
-        .find(line => /^#\s+yaml-language-server\s*:/.test(line))
+        .find(line => /(?:^|\s)#\s+yaml-language-server\s*:/.test(line))
     return modeline?.match(/\$schema=(\S+)/)?.[1]
 }
 

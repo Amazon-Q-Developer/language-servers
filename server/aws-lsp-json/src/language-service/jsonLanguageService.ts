@@ -11,6 +11,9 @@ import { JSONDocument, LanguageService, getLanguageService } from 'vscode-json-l
 import { CompletionList, Diagnostic, FormattingOptions, Hover, Range } from 'vscode-languageserver'
 import { Position, TextDocument, TextEdit } from 'vscode-languageserver-textdocument'
 
+// vscode-json-languageservice resolves a relative `$schema` against the workspace root, not the document's folder.
+const JSON_RELATIVE_BASE = 'file:///'
+
 export type JsonLanguageServiceProps = {
     defaultSchemaUri?: string
     /**
@@ -65,7 +68,7 @@ export class JsonLanguageService implements AwsLanguageService {
                 ? jsonDocument.root.properties.find(p => p.keyNode.value === '$schema')?.valueNode
                 : undefined
         const rootUrl = documentSchema?.type === 'string' ? documentSchema.value : this.props.defaultSchemaUri
-        return [...diagnostics, ...this.refusals.diagnostics(rootUrl, this.props.defaultSchemaUri, textDocument.uri)]
+        return [...diagnostics, ...this.refusals.diagnostics(rootUrl, this.props.defaultSchemaUri, JSON_RELATIVE_BASE)]
     }
 
     public doComplete(textDocument: TextDocument, position: Position): Thenable<CompletionList | null> {
