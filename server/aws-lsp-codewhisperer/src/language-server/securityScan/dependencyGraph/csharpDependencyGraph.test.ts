@@ -710,198 +710,33 @@ bld/
 
     describe('Test filterFiles with a .gitignore file above the scan root', () => {
         const proj = path.resolve('/proj')
-        const inProj = (...segments: string[]) => path.join(proj, ...segments)
-        const entry = (name: string, isDirectory: boolean) => ({
-            isFile: () => !isDirectory,
-            isDirectory: () => isDirectory,
-            isSymbolicLink: () => false,
-            name,
-        })
-        // The active file is /proj/src/App/Program.cs, so the scan root is /proj/src/App
-        const scanRoot = path.dirname(inProj('src', 'App', 'Program.cs'))
+        const scanRoot = path.join(proj, 'src', 'App')
 
         beforeEach(() => {
-            mockedFs.readdir.reset()
             mockedFs.readFile.reset()
             mockedFs.exists.reset()
-            mockedFs.readdir.callsFake(async (dirPath: string) => {
-                switch (dirPath) {
-                    case inProj('src', 'App'):
-                        return [entry('Program.cs', false), entry('bin', true)]
-                    case inProj('src', 'App', 'bin'):
-                        return [entry('Debug', true)]
-                    case inProj('src', 'App', 'bin', 'Debug'):
-                        return [entry('Gen.cs', false)]
-                    default:
-                        return []
-                }
-            })
-            // /proj/.gitignore is the only .gitignore file
-            mockedFs.exists.callsFake(async (filePath: string) => filePath === inProj('.gitignore'))
+            // /proj/.gitignore, in the workspace folder, excludes bin/
+            mockedFs.exists.callsFake(async (filePath: string) => filePath === path.join(proj, '.gitignore'))
             mockedFs.readFile.callsFake(async (filePath: string) => {
-                if (filePath === inProj('.gitignore')) {
+                if (filePath === path.join(proj, '.gitignore')) {
                     return 'bin/\n'
                 }
                 throw new Error(`unexpected read of ${filePath}`)
             })
         })
 
-        it('applies the .gitignore file of the workspace folder to a scan root below it', async () => {
+        it('applies no .gitignore file above the scan root and does not look for one', async () => {
             const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, proj)
-            const files = await graph.getFiles(scanRoot)
-
-            const kept = await graph.filterFiles(scanRoot, files)
-
-            assert.deepStrictEqual(files, [
-                inProj('src', 'App', 'Program.cs'),
-                inProj('src', 'App', 'bin', 'Debug', 'Gen.cs'),
-            ])
-            assert.deepStrictEqual(kept, [inProj('src', 'App', 'Program.cs')])
-        })
-
-        it('applies the .gitignore file of the workspace folder to a scan root in a folder whose name starts with ..', async () => {
-            const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, proj)
-            const cacheScanRoot = inProj('..cache', 'App')
-            const files = [path.join(cacheScanRoot, 'Program.cs'), path.join(cacheScanRoot, 'bin', 'Debug', 'Gen.cs')]
-
-            const kept = await graph.filterFiles(cacheScanRoot, files)
-
-            assert.deepStrictEqual(kept, [path.join(cacheScanRoot, 'Program.cs')])
-        })
-
-        it('does not apply a .gitignore file above the workspace folder', async () => {
-            const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, inProj('src'))
-            const files = await graph.getFiles(scanRoot)
+            const files = [path.join(scanRoot, 'Program.cs'), path.join(scanRoot, 'bin', 'Debug', 'Gen.cs')]
 
             const kept = await graph.filterFiles(scanRoot, files)
 
             assert.deepStrictEqual(kept, files)
-        })
-
-        it('skips a .gitignore path above the scan root that cannot be read as a file', async () => {
-            // exists is true for a folder named .gitignore, and reading it fails
-            mockedFs.readFile.callsFake(async (filePath: string) => {
-                if (filePath === inProj('.gitignore')) {
-                    throw Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' })
-                }
-                throw new Error(`unexpected read of ${filePath}`)
-            })
-            const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, proj)
-            const files = await graph.getFiles(scanRoot)
-
-            const kept = await graph.filterFiles(scanRoot, files)
-
-            assert.deepStrictEqual(kept, files)
-            const gitIgnoreLogs = mockedLogging.debug
-                .getCalls()
+            const gitIgnorePathsUsed = [...mockedFs.exists.getCalls(), ...mockedFs.readFile.getCalls()]
                 .map(call => String(call.args[0]))
-                .filter(message => message.includes('.gitignore'))
-            assert.deepStrictEqual(gitIgnoreLogs, [
-                '.gitignore file above the scan root skipped, as it could not be read: EISDIR',
-            ])
+                .filter(filePath => path.basename(filePath) === '.gitignore')
+            assert.deepStrictEqual(gitIgnorePathsUsed, [])
         })
-    })
-
-    describe('Test filterFiles in a repository below the workspace folder', () => {
-        const ws = path.resolve('/ws')
-        const inWs = (...segments: string[]) => path.join(ws, ...segments)
-        // /ws/.gitignore excludes all of /ws/external, and /ws/external/Lib is a repository of its own
-        const gitIgnoreContents: Record<string, string> = {
-            [inWs('.gitignore')]: '/external/\n',
-            [inWs('external', 'Lib', '.gitignore')]: 'Bar.cs\n',
-        }
-        let existingPaths: string[]
-
-        beforeEach(() => {
-            mockedFs.readFile.reset()
-            mockedFs.exists.reset()
-            mockedFs.exists.callsFake(async (filePath: string) => existingPaths.includes(filePath))
-            mockedFs.readFile.callsFake(async (filePath: string) => {
-                const content = gitIgnoreContents[filePath]
-                if (content === undefined) {
-                    throw new Error(`unexpected read of ${filePath}`)
-                }
-                return content
-            })
-        })
-
-        async function filterInScanRoot(scanRoot: string) {
-            const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, ws)
-            const files = [path.join(scanRoot, 'Foo.cs'), path.join(scanRoot, 'Bar.cs')]
-            return { files, kept: await graph.filterFiles(scanRoot, files) }
-        }
-
-        it('applies no .gitignore file above the folder that holds .git', async () => {
-            existingPaths = [inWs('.gitignore'), inWs('external', 'Lib', '.git')]
-
-            const { files, kept } = await filterInScanRoot(inWs('external', 'Lib', 'src'))
-
-            assert.deepStrictEqual(kept, files)
-            Sinon.assert.neverCalledWith(mockedFs.readFile, inWs('.gitignore'))
-        })
-
-        it('applies the .gitignore file of the folder that holds .git', async () => {
-            existingPaths = [inWs('.gitignore'), inWs('external', 'Lib', '.gitignore'), inWs('external', 'Lib', '.git')]
-
-            const { kept } = await filterInScanRoot(inWs('external', 'Lib', 'src'))
-
-            assert.deepStrictEqual(kept, [inWs('external', 'Lib', 'src', 'Foo.cs')])
-            Sinon.assert.neverCalledWith(mockedFs.readFile, inWs('.gitignore'))
-        })
-
-        it('applies no .gitignore file above a scan root that holds .git', async () => {
-            existingPaths = [inWs('.gitignore'), inWs('external', 'Lib', '.git')]
-
-            const { files, kept } = await filterInScanRoot(inWs('external', 'Lib'))
-
-            assert.deepStrictEqual(kept, files)
-            Sinon.assert.notCalled(mockedFs.readFile)
-        })
-    })
-
-    describe('Test filterFiles with a scan root that is not below the workspace folder', () => {
-        beforeEach(() => {
-            mockedFs.readFile.reset()
-            mockedFs.exists.reset()
-            // Every folder holds a .gitignore file that excludes all C# files, so a .gitignore file applied from a
-            // folder above the scan root would exclude Program.cs
-            mockedFs.exists.callsFake(async (filePath: string) => path.basename(filePath) === '.gitignore')
-            mockedFs.readFile.callsFake(async (filePath: string) => {
-                if (path.basename(filePath) === '.gitignore') {
-                    return '*.cs\n'
-                }
-                throw new Error(`unexpected read of ${filePath}`)
-            })
-        })
-
-        const cases = [
-            {
-                name: 'a sibling folder whose name starts with the workspace folder name',
-                workspaceFolder: path.resolve('/proj/src/Ap'),
-                scanRoot: path.resolve('/proj/src/App'),
-            },
-            {
-                name: 'outside the workspace folder',
-                workspaceFolder: path.resolve('/proj'),
-                scanRoot: path.resolve('/elsewhere/App'),
-            },
-            {
-                name: 'the parent of the workspace folder',
-                workspaceFolder: path.resolve('/proj/src'),
-                scanRoot: path.resolve('/proj'),
-            },
-        ]
-        for (const { name, workspaceFolder, scanRoot } of cases) {
-            it(`looks for no .gitignore file above a scan root that is ${name}`, async () => {
-                const graph = new CsharpDependencyGraph(mockedWorkspace, mockedLogging, workspaceFolder)
-                const files = [path.join(scanRoot, 'Program.cs')]
-
-                const kept = await graph.filterFiles(scanRoot, files)
-
-                assert.deepStrictEqual(kept, files)
-                Sinon.assert.notCalled(mockedFs.exists)
-            })
-        }
     })
 
     describe('Test generateTruncation copy destinations', () => {

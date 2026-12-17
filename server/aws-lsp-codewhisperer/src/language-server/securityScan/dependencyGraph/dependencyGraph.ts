@@ -136,21 +136,17 @@ export abstract class DependencyGraph {
     }
 
     /**
-     * Each .gitignore file in `files` applies only to the files in its own folder and below. When `rootPath` is below
-     * the workspace folder, the .gitignore files that getGitIgnoreFilesAbove finds above `rootPath` apply too. A file
-     * is kept only when every .gitignore file that covers it accepts it, so a `!` pattern in a .gitignore file does not
+     * Applies the .gitignore files in `files`. Each one applies only to the files in its own folder and below. A file is
+     * kept only when every .gitignore file that covers it accepts it, so a `!` pattern in a .gitignore file does not
      * include again a file that a .gitignore file in a folder above excludes. Git includes such a file again unless a
      * folder that holds it is excluded.
      * @param rootPath root folder of the scan
      * @returns list of files without those that are git ignored
      */
     async filterOutGitIgnoredFiles(rootPath: string, files: string[]): Promise<string[]> {
-        const gitIgnoreFiles = [
-            ...(await this.getGitIgnoreFilesAbove(rootPath)),
-            // The name check of GitIgnoreFilter.build. path.basename splits at a backslash only on Windows, so on Linux
-            // and macOS a file named x\.gitignore is not selected.
-            ...files.filter(file => path.basename(file) === '.gitignore'),
-        ]
+        // The name check of GitIgnoreFilter.build. path.basename splits at a backslash only on Windows, so on Linux and
+        // macOS a file named x\.gitignore is not selected.
+        const gitIgnoreFiles = files.filter(file => path.basename(file) === '.gitignore')
 
         if (gitIgnoreFiles.length === 0) {
             return files
@@ -167,53 +163,6 @@ export abstract class DependencyGraph {
             `.gitignore files applied: ${gitIgnoreFiles.length}; files excluded: ${files.length - keptFiles.length} of ${files.length}`
         )
         return keptFiles
-    }
-
-    /**
-     * Looks for a `.gitignore` file in each folder from the parent of `rootPath` up to and including the workspace
-     * folder. Git applies no ignore file of an outer repository inside a nested one, so the walk stops after the first
-     * folder that holds a `.git` folder or file, and finds nothing when `rootPath` itself holds one. A `.gitignore`
-     * path that is a symbolic link is followed, also to a file outside the workspace folder, as workspace.fs has no
-     * lstat. Git 2.32 and later ignore a `.gitignore` file that is a symbolic link.
-     * @returns each `.gitignore` path found for which a probe read with workspace.fs.readFile succeeded. A path for
-     * which workspace.fs.exists is true but the probe read fails, such as a folder or a file without read permission,
-     * is skipped with a debug line, as Git also goes on without an ignore file that it cannot read.
-     * GitIgnoreFilter.build reads each returned path again and applies what that read returns, or rejects when it
-     * fails. None when `rootPath` is the workspace folder or is not below it.
-     */
-    private async getGitIgnoreFilesAbove(rootPath: string): Promise<string[]> {
-        const workspaceFolderPath = path.resolve(this._workspaceFolderPath)
-        const resolvedRootPath = path.resolve(rootPath)
-        const relativeRootPath = relativePathWithin(workspaceFolderPath, resolvedRootPath)
-        if (relativeRootPath === undefined || relativeRootPath === '') {
-            return []
-        }
-        if (await this.workspace.fs.exists(path.join(resolvedRootPath, '.git'))) {
-            return []
-        }
-
-        const folderNames = relativeRootPath.split(path.sep)
-        const gitIgnoreFiles: string[] = []
-        // From the parent of rootPath up to the workspace folder
-        for (let depth = folderNames.length - 1; depth >= 0; depth--) {
-            const folderPath = path.join(workspaceFolderPath, ...folderNames.slice(0, depth))
-            const gitIgnoreFile = path.join(folderPath, '.gitignore')
-            if (await this.workspace.fs.exists(gitIgnoreFile)) {
-                try {
-                    // exists is true for a folder too, and GitIgnoreFilter.build rejects when it cannot read a file
-                    await this.workspace.fs.readFile(gitIgnoreFile)
-                    gitIgnoreFiles.push(gitIgnoreFile)
-                } catch (error) {
-                    this.logging.debug(
-                        `.gitignore file above the scan root skipped, as it could not be read: ${(error as NodeJS.ErrnoException)?.code ?? 'no error code'}`
-                    )
-                }
-            }
-            if (await this.workspace.fs.exists(path.join(folderPath, '.git'))) {
-                break
-            }
-        }
-        return gitIgnoreFiles
     }
 
     /**
