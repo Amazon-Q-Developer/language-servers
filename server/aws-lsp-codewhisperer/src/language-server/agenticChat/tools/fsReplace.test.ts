@@ -672,6 +672,63 @@ describe('FsReplace Tool', function () {
                 ])
             })
 
+            describe('which lines of a diff keep characters when a first or a last line would make one show', function () {
+                // The same text with CR LF line breaks, as the file has them; diffs use LF
+                const crlf = (text: string) => text.replace(/\n/g, '\r\n')
+                const counted = (lines: number) =>
+                    `File updated successfully. ${lines} lines of the new text kept characters that are not shown.`
+
+                async function check(
+                    fileText: string,
+                    oldStr: string,
+                    newStr: string,
+                    expected: string,
+                    lines: number
+                ) {
+                    for (const [file, result] of [
+                        [fileText, expected],
+                        [crlf(fileText), crlf(expected)],
+                    ]) {
+                        const { output, content } = await replaceWithOutput(file, [{ oldStr, newStr }])
+
+                        assert.strictEqual(content, result)
+                        assert.strictEqual(output, counted(lines))
+                    }
+                }
+
+                it('keeps the characters of the first, a middle and the last line when none of them would make one show', async function () {
+                    await check(
+                        'p = a\u200Bb\nq = c\u200Bd\nr = 1\ns = e\u200Bf\n',
+                        'p = ab\nq = cd\nr = 1\ns = ef',
+                        'p = ab\nq = cd\nr = 2\ns = ef',
+                        'p = a\u200Bb\nq = c\u200Bd\nr = 2\ns = e\u200Bf\n',
+                        3
+                    )
+                })
+
+                it('keeps the characters of a middle and the last line when only the first line would make one show', async function () {
+                    // Restored, the first line would put its U+FE0F after the warning sign, where it shows
+                    await check(
+                        '\u26A0X\n\uFE0F\u200Babc\nm = a\u200Bb\nsay("\uD83D\uDC69\u200D\uD83D\uDCBB")\n',
+                        'X\nabc\nm = ab\nsay("\uD83D\uDC69\uD83D\uDCBB")',
+                        'abc\nm = ab\nsay("\uD83D\uDC69\uD83D\uDCBB")',
+                        '\u26A0abc\nm = a\u200Bb\nsay("\uD83D\uDC69\u200D\uD83D\uDCBB")\n',
+                        2
+                    )
+                })
+
+                it('keeps the characters of the first and a middle line when only the last line would make one show', async function () {
+                    // Restored, the last line would put its U+FE0F before the U+20E3, where it shows
+                    await check(
+                        'say("\uD83D\uDC69\u200D\uD83D\uDCBB")\nm = a\u200Bb\na\u200B1\uFE0F\nX\u20E3\n',
+                        'say("\uD83D\uDC69\uD83D\uDCBB")\nm = ab\na1\nX',
+                        'say("\uD83D\uDC69\uD83D\uDCBB")\nm = ab\na1',
+                        'say("\uD83D\uDC69\u200D\uD83D\uDCBB")\nm = a\u200Bb\na1\u20E3\n',
+                        2
+                    )
+                })
+            })
+
             it('removes a U+FE0F that the model sees at the start or end of the match when newStr leaves it out', async function () {
                 // Each U+FE0F belongs to an emoji that the match cuts (the warning sign before it, or the U+20E3 after
                 // it), so the model sees it
