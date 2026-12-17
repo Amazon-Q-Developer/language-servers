@@ -1,7 +1,6 @@
 import {
     AwsLanguageService,
     MutuallyExclusiveLanguageService,
-    SchemaUrlNotAllowedError,
     builtInMetaSchema,
     UriResolver,
     fetchAllowedSchema,
@@ -89,20 +88,9 @@ async function fetchSchema(
     if (metaSchema) {
         return metaSchema
     }
-    let result
-    try {
-        result = await fetchAllowedSchema(url, defaultSchemaUri, allowedSchemaHosts)
-    } catch (error) {
-        if (error instanceof SchemaUrlNotAllowedError) {
-            // A refused URL gives an empty schema and no warning on the document. The reason is in the console.
-            // This is not the same as a document with no `$schema`: the library lets a document's `$schema` replace the
-            // default schema, so a document whose `$schema` is refused is not validated at all. A refused `$ref` to
-            // another file makes the library report that `$ref` as unresolved and skip the rest of that schema.
-            return '{}'
-        }
-        throw error
-    }
-    const { ok, content } = result
+    // A refused URL throws SchemaUrlNotAllowedError before any request. The library shows the message as a warning on
+    // the document: at the `$schema` value, or at the start of the document for a refused `$ref` in a loaded schema.
+    const { ok, content } = await fetchAllowedSchema(url, defaultSchemaUri, allowedSchemaHosts)
     if (!ok) {
         throw new Error(`Schema not loaded: ${url} (request failed)`)
     }

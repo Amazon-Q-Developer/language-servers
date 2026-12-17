@@ -1,6 +1,7 @@
 import * as assert from 'assert'
 import sinon from 'ts-sinon'
 import { TextDocument } from 'vscode-languageserver-textdocument'
+import { SCHEMA_URL_NOT_ALLOWED } from '@aws/lsp-core/out/base'
 import { YamlLanguageService, YamlLanguageServiceProps } from './yamlLanguageService'
 
 const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/aws/schema/default.json'
@@ -158,7 +159,7 @@ describe('YamlLanguageService schema loading', () => {
         assert.ok(fetchStub.callCount >= 2, `fetched ${fetchStub.callCount} time(s)`)
     })
 
-    it('does not fall back to the default schema when the $schema is refused, and shows no warning', async () => {
+    it('does not fall back to the default schema when the $schema is refused, and shows a coded warning', async () => {
         // A default that reports an error for any document without a "b", so the two cases differ.
         fetchStub.callsFake(async () => schemaResponse({ type: 'object', required: ['b'] }))
 
@@ -172,8 +173,27 @@ describe('YamlLanguageService schema loading', () => {
             withoutSchema.map(d => d.message),
             ['Missing property "b".']
         )
-        assert.deepStrictEqual(refused, [])
+        assert.strictEqual(refused.length, 1, JSON.stringify(refused))
+        assert.strictEqual(refused[0].severity, 2)
+        assert.ok(
+            refused[0].message.includes(
+                `${SCHEMA_URL_NOT_ALLOWED}: the host of https://other.example.net/schema.json is not allowed by this editor`
+            ),
+            refused[0].message
+        )
         assert.ok(!fetchedUrls(fetchStub).includes('https://other.example.net/schema.json'))
+    })
+
+    it('shows the same coded warning for a refused $ref to another host, with no request to it', async () => {
+        const ref = 'https://apigateway.example.net/models/Price'
+        fetchStub.callsFake(async () => schemaResponse({ type: 'object', properties: { price: { $ref: ref } } }))
+        const service = new YamlLanguageService({ displayName: 'test', defaultSchemaUri: DEFAULT_SCHEMA_URI })
+
+        const diagnostics = await service.doValidation(yamlDocument('price: abc\n'))
+
+        assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+        assert.ok(diagnostics[0].message.includes(`${SCHEMA_URL_NOT_ALLOWED}: the host of ${ref} is not allowed`))
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
     })
 
     describe('a default whose path needs one spelling', () => {

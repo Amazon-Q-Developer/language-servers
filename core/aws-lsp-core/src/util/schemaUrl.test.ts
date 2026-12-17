@@ -168,10 +168,18 @@ describe('fetchAllowedSchema', function () {
         assert.strictEqual(result.ok, false)
     })
 
-    it('refuses a URL outside the default schema folder without a request', async function () {
+    it('refuses a URL outside the default schema folder without a request, with a code and a message', async function () {
         await assert.rejects(
             fetchAllowedSchema('https://schemas.example.com/other-user/x.json', DEFAULT_SCHEMA_URI),
-            SchemaUrlNotAllowedError
+            (error: SchemaUrlNotAllowedError) => {
+                assert.ok(error instanceof SchemaUrlNotAllowedError)
+                assert.strictEqual(error.code, 'SCHEMA_URL_NOT_ALLOWED')
+                assert.strictEqual(
+                    error.message,
+                    'SCHEMA_URL_NOT_ALLOWED: the host of https://schemas.example.com/other-user/x.json is not allowed by this editor, so the schema was not loaded.'
+                )
+                return true
+            }
         )
         assert.strictEqual(fetchStub.callCount, 0)
     })

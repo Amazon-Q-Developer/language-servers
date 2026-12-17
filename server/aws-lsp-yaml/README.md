@@ -22,14 +22,20 @@ Without a `uriResolver`, the built-in loader fetches only https URLs. It allows 
 under the default schema's folder, subfolders included. A default at the root of its site (`https://h.example/schema.json`
 or `https://h.example/`) allows every path on that site.
 
-A URL that is not allowed is not loaded and is answered with an empty schema, with no warning on the document. The
-reason (the URL and the rule) is written to the console once per default schema. An empty schema is not the same as no
-`$schema`:
+A URL that is not allowed is not loaded and makes no request. The document shows a warning with the code
+`SCHEMA_URL_NOT_ALLOWED` and the URL: `Unable to load schema from '<url>': SCHEMA_URL_NOT_ALLOWED: the host of <url> is
+not allowed by this editor, so the schema was not loaded.` The diagnostic's own `code` is the library's schema-load
+code (768), so the stable code is in the message; `SchemaUrlNotAllowedError.code` and the exported constant
+`SCHEMA_URL_NOT_ALLOWED` in `@aws/lsp-core` carry it for a host that writes its own resolver. The reason (the URL and
+the rule) is also written to the console once per default schema. The warning is at the `$schema` value; for a `$ref`
+inside a schema that did load, the library puts it at the start of the document:
 
-- A document whose own `$schema` is refused is not validated at all (no errors, completion or hover). The library
-  lets a document's `$schema` replace the default schema, so it does not fall back to the default.
-- A `$ref` to another file, inside a schema that did load, that is refused: the library reports that `$ref` as
-  unresolved at the start of the document and skips the rest of that schema's checks.
+- A document whose own `$schema` is refused is not validated against anything. The library lets a document's `$schema`
+  replace the default schema, so it does not fall back to the default.
+- A `$ref` to another file, inside a schema that did load, that is refused: the warning is at the start of the document
+  and the library skips the rest of that schema's checks.
+- A same-document `$ref` (`#/definitions/...`), the default schema and its folder, and the built-in draft-04 and
+  draft-07 meta-schemas are not affected.
 
 A real load failure of an allowed URL (404, 500, a redirect) is shown on the document.
 

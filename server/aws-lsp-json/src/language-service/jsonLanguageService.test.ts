@@ -1,6 +1,7 @@
 import * as assert from 'assert'
 import sinon from 'ts-sinon'
 import { TextDocument } from 'vscode-languageserver-textdocument'
+import { SCHEMA_URL_NOT_ALLOWED } from '@aws/lsp-core/out/base'
 import { JsonLanguageService, JsonLanguageServiceProps } from './jsonLanguageService'
 
 const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/aws/schema/default.json'
@@ -20,6 +21,16 @@ function fetchedUrls(fetchStub: sinon.SinonStub): string[] {
 async function validateWithSchema(props: JsonLanguageServiceProps, schemaUrl: string | undefined) {
     const content = schemaUrl ? { $schema: schemaUrl, a: 1 } : { a: 1 }
     return new JsonLanguageService(props).doValidation(jsonDocument(content))
+}
+
+// The JSON library fixes the diagnostic code (768, schema load error), so the stable code is in the message.
+function assertRefusalWarning(diagnostics: { message: string; severity?: number }[], url: string) {
+    assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+    assert.strictEqual(diagnostics[0].severity, 2)
+    assert.ok(
+        diagnostics[0].message.includes(`${SCHEMA_URL_NOT_ALLOWED}: the host of ${url} is not allowed by this editor`),
+        diagnostics[0].message
+    )
 }
 
 describe('JsonLanguageService schema loading', () => {
@@ -175,7 +186,7 @@ describe('JsonLanguageService schema loading', () => {
         assert.ok(!diagnostics.some(d => /Expected "string"/.test(d.message)), JSON.stringify(diagnostics))
     })
 
-    it('does not fall back to the default schema when the $schema is refused, and shows no warning', async () => {
+    it('does not fall back to the default schema when the $schema is refused, and shows a coded warning', async () => {
         // A default that reports an error for any document without a "b", so the two cases differ.
         const requireB = { type: 'object', required: ['b'] }
         fetchStub.callsFake(async () => schemaResponse(requireB))
@@ -190,7 +201,7 @@ describe('JsonLanguageService schema loading', () => {
             withoutSchema.map(d => d.message),
             ['Missing property "b".']
         )
-        assert.deepStrictEqual(refused, [])
+        assertRefusalWarning(refused, 'https://other.example.net/schema.json')
         assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
     })
 
@@ -205,9 +216,38 @@ describe('JsonLanguageService schema loading', () => {
         const diagnostics = await service.doValidation(jsonDocument({ a: 1, b: 2 }))
 
         assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+        assert.strictEqual(diagnostics.length, 1)
+        assertRefusalWarning(diagnostics, 'https://other.example.net/x.json')
+    })
+
+    it('shows the same coded warning for a refused $ref to another host, with no request to it', async () => {
+        const schema = {
+            type: 'object',
+            properties: { price: { $ref: 'https://apigateway.example.net/models/Price' } },
+        }
+        fetchStub.callsFake(async () => schemaResponse(schema))
+        const service = new JsonLanguageService({ defaultSchemaUri: DEFAULT_SCHEMA_URI })
+
+        const diagnostics = await service.doValidation(jsonDocument({ price: 1 }))
+
+        assertRefusalWarning(diagnostics, 'https://apigateway.example.net/models/Price')
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+    })
+
+    it('does not warn for a same-document $ref', async () => {
+        const schema = {
+            type: 'object',
+            properties: { price: { $ref: '#/definitions/Price' } },
+            definitions: { Price: { type: 'number' } },
+        }
+        fetchStub.callsFake(async () => schemaResponse(schema))
+        const service = new JsonLanguageService({ defaultSchemaUri: DEFAULT_SCHEMA_URI })
+
+        const diagnostics = await service.doValidation(jsonDocument({ price: 'abc' }))
+
         assert.deepStrictEqual(
             diagnostics.map(d => d.message),
-            ["$ref '/definitions/A' in 'https://other.example.net/x.json' can not be resolved."]
+            ['Incorrect type. Expected "number".']
         )
     })
 
@@ -249,10 +289,10 @@ describe('JsonLanguageService schema loading', () => {
         })
     })
 
-    it('shows no diagnostics for a refused $schema when the default schema is empty', async () => {
+    it('shows a coded warning for a refused $schema when the default schema is empty', async () => {
         const diagnostics = await validateWithSchema({ defaultSchemaUri: '' }, 'https://other.example.net/s.json')
 
-        assert.deepStrictEqual(diagnostics, [])
+        assertRefusalWarning(diagnostics, 'https://other.example.net/s.json')
         assert.strictEqual(fetchStub.callCount, 0)
     })
 
@@ -309,7 +349,7 @@ describe('JsonLanguageService schema loading', () => {
             const diagnostics = await validateWithSchema({ defaultSchemaUri: '' }, metaSchemaUrl)
 
             assert.strictEqual(fetchStub.callCount, 0)
-            assert.deepStrictEqual(diagnostics, [])
+            assertRefusalWarning(diagnostics, metaSchemaUrl)
         })
     }
 })

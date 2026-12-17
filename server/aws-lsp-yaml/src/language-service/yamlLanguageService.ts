@@ -105,10 +105,9 @@ export class YamlLanguageService implements AwsLanguageService {
             return content
         } catch (error) {
             if (error instanceof SchemaUrlNotAllowedError) {
-                // A refused URL gives an empty schema and no warning on the document. The reason is in the console.
-                // This is not the same as a document with no schema line: a document's own `$schema` replaces the
-                // default schema, so a document whose `$schema` is refused is not validated at all.
-                return '{}'
+                // A refused URL is shown as a warning on the document (the library prints the error message). It is
+                // final, so it does not set schemaLoadFailed: nothing would change on a second try.
+                throw error
             }
             this.schemaLoadFailed = true
             throw error
@@ -116,6 +115,11 @@ export class YamlLanguageService implements AwsLanguageService {
     }
 
     private async fetchSchema(url: string): Promise<string> {
+        // An empty URL is a default schema that is not set (the '' consoles), not a refused URL: nothing to load,
+        // and no warning.
+        if (!url) {
+            return '{}'
+        }
         const { ok, content } = await fetchAllowedSchema(
             url,
             this.props.defaultSchemaUri,

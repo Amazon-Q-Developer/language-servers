@@ -12,12 +12,12 @@
  * is '' (nothing is loaded without it). Name only hosts that serve schemas of one owner: a shared host such as
  * raw.githubusercontent.com lets anyone publish a schema.
  *
- * A refused URL is not an error for the user: the services resolve it to an empty schema, with no warning on the
- * document, and the reason goes to the console once (see warnRefusedSchema). An empty schema is not the same as no
- * schema. A document whose own `$schema` is refused is not validated at all: the libraries let a document's `$schema`
- * replace the default schema, so it does not fall back to the default. A refused `$ref` to another file inside a
- * schema that did load makes the library report that `$ref` as unresolved at the start of the document and skip the
- * rest of that schema's checks.
+ * A refused URL makes no request and is shown to the user. The services let the library report the refusal as a
+ * warning on the document, at the `$schema` value (JSON, YAML) or, for a `$ref` inside a schema that did load, at the
+ * start of the document. The warning text holds the URL and the code SCHEMA_URL_NOT_ALLOWED (the libraries fix the
+ * diagnostic's own code, so the stable code is in the message). The reason is also written to the console once (see
+ * warnRefusedSchema). A document whose own `$schema` is refused is not validated against anything: the libraries let a
+ * document's `$schema` replace the default schema, so it does not fall back to the default.
  * Redirects are not followed (`redirect: 'error'`), so an allowed URL that answers 3xx fails to load. Writing the
  * redirecting host in the list does not help: write the final URL in `$schema` or `defaultSchemaUri` and list that
  * host (json.schemastore.org answers 301 to www.schemastore.org).
@@ -30,8 +30,8 @@
  * every path on that site.
  * The JSON language service serves the JSON Schema meta-schemas that vscode-json-languageservice ships (draft-04 and
  * draft-07) with no request, under their http and https forms, with or without the trailing `#` (builtInMetaSchema).
- * Draft 2019-09 and 2020-12 are not shipped, so they are refused like any other URL. The YAML service has no
- * built-in meta-schemas, so there they are refused too.
+ * Draft 2019-09 and 2020-12 are not shipped, so they are refused like any other URL (with the warning above). The YAML
+ * service has no built-in meta-schemas, so there they are refused too.
  */
 
 import { URI } from 'vscode-uri'
@@ -39,12 +39,20 @@ import { URI } from 'vscode-uri'
 const MAX_SCHEMA_BYTES = 64 * 1024 * 1024
 const SCHEMA_TIMEOUT_MS = 60_000
 
+/** Stable code of a refused schema URL. It is on `SchemaUrlNotAllowedError.code` and in the message the user sees. */
+export const SCHEMA_URL_NOT_ALLOWED = 'SCHEMA_URL_NOT_ALLOWED'
+
 /**
- * Thrown when a schema URL is refused.
+ * Thrown when a schema URL is refused, before any request. The message is shown to the user by the JSON and YAML
+ * libraries as a warning on the document, so it names the URL and the code and holds no detail about the rule.
  */
 export class SchemaUrlNotAllowedError extends Error {
+    readonly code = SCHEMA_URL_NOT_ALLOWED
+
     constructor(url: string) {
-        super(`Schema not loaded: ${url}`)
+        super(
+            `${SCHEMA_URL_NOT_ALLOWED}: the host of ${url} is not allowed by this editor, so the schema was not loaded.`
+        )
         this.name = 'SchemaUrlNotAllowedError'
     }
 }

@@ -6,7 +6,7 @@ import * as os from 'os'
 import * as path from 'path'
 import * as url from 'url'
 import sinon from 'ts-sinon'
-import { NoRedirectHttpRequester } from '@aws/lsp-core'
+import { NoRedirectHttpRequester, SCHEMA_URL_NOT_ALLOWED, SchemaUrlNotAllowedError } from '@aws/lsp-core'
 import { createJsonSchemaResolver } from './schemaResolver'
 
 const DEFAULT_URL = 'https://raw.githubusercontent.com/aws/serverless-application-model/main/schema/schema.json'
@@ -62,10 +62,15 @@ describe('createJsonSchemaResolver', () => {
         'https://raw.githubusercontent.com/aws/serverless-application-model/main/%2e%2e/%2e%2e/x.json',
         'https://raw.githubusercontent.com@example.net/aws/serverless-application-model/main/schema/schema.json',
     ]) {
-        it(`refuses ${url} quietly without a request`, async () => {
+        it(`refuses ${url} with SCHEMA_URL_NOT_ALLOWED and no request`, async () => {
             const resolve = createJsonSchemaResolver(DEFAULT_URL)
 
-            assert.strictEqual(await resolve(url), '{}')
+            await assert.rejects(resolve(url), (error: SchemaUrlNotAllowedError) => {
+                assert.strictEqual(error.code, SCHEMA_URL_NOT_ALLOWED)
+                assert.ok(error.message.startsWith('SCHEMA_URL_NOT_ALLOWED: the host of '), error.message)
+                assert.ok(error.message.includes('is not allowed by this editor'), error.message)
+                return true
+            })
             assert.deepStrictEqual(requestedUrls(), [])
             assert.strictEqual(warnStub.callCount, 1)
         })
@@ -74,8 +79,8 @@ describe('createJsonSchemaResolver', () => {
     it('logs a refusal once', async () => {
         const resolve = createJsonSchemaResolver(DEFAULT_URL)
 
-        await resolve('https://example.net/a.json')
-        await resolve('https://example.net/b.json')
+        await assert.rejects(resolve('https://example.net/a.json'), SchemaUrlNotAllowedError)
+        await assert.rejects(resolve('https://example.net/b.json'), SchemaUrlNotAllowedError)
 
         assert.strictEqual(warnStub.callCount, 1)
     })
@@ -85,14 +90,14 @@ describe('createJsonSchemaResolver', () => {
         await resolve('https://example.net/s/x.json')
         const other = createJsonSchemaResolver(DEFAULT_URL)
 
-        assert.strictEqual(await other('https://example.net/s/x.json'), '{}')
+        await assert.rejects(other('https://example.net/s/x.json'), SchemaUrlNotAllowedError)
     })
 
     it('loads every https URL on a host in allowedSchemaHosts', async () => {
         const resolve = createJsonSchemaResolver(DEFAULT_URL, ['json.example.org'])
 
         assert.strictEqual(await resolve('https://json.example.org/any/schema.json'), '{"type":"object"}')
-        assert.strictEqual(await resolve('https://other.example.net/schema.json'), '{}')
+        await assert.rejects(resolve('https://other.example.net/schema.json'), SchemaUrlNotAllowedError)
     })
 
     it('does not follow a redirect', async () => {
@@ -130,7 +135,7 @@ describe('createJsonSchemaResolver', () => {
             it(`makes no request for ${JSON.stringify(uri)}`, async () => {
                 const resolve = createJsonSchemaResolver(DEFAULT_URL, ['json.example.org'])
 
-                assert.strictEqual(await resolve(uri), '{}')
+                await assert.rejects(resolve(uri), SchemaUrlNotAllowedError)
                 assert.deepStrictEqual(requestedUrls(), [])
             })
         }
@@ -206,7 +211,7 @@ describe('createJsonSchemaResolver', () => {
             it(`still refuses ${url}`, async () => {
                 const resolve = createJsonSchemaResolver(DEFAULT_URL)
 
-                assert.strictEqual(await resolve(url), '{}')
+                await assert.rejects(resolve(url), SchemaUrlNotAllowedError)
                 assert.deepStrictEqual(requestedUrls(), [])
             })
         }
