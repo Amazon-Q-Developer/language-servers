@@ -28,7 +28,9 @@ function assertRefusalWarning(diagnostics: { message: string; severity?: number 
     assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
     assert.strictEqual(diagnostics[0].severity, 2)
     assert.ok(
-        diagnostics[0].message.includes(`${SCHEMA_URL_NOT_ALLOWED}: ${url} is not allowed by this server's schema rules`),
+        diagnostics[0].message.includes(
+            `${SCHEMA_URL_NOT_ALLOWED}: ${url} is not allowed by this server's schema rules`
+        ),
         diagnostics[0].message
     )
 }
