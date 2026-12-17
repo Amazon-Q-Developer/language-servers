@@ -33,33 +33,46 @@ export const string2TokenTypes: { [key: string]: SemanticTokenTypes } = {
 }
 
 export async function findNodes(sourceCode: string, nodeType: SemanticTokenTypes | string): Promise<SemanticToken[]> {
+    return findNodesOfTypes(sourceCode, [nodeType])
+}
+
+/**
+ * The tokens of the nodes of the given types in the source code, type by type. The source code is parsed once
+ * for all the types.
+ */
+export async function findNodesOfTypes(
+    sourceCode: string,
+    nodeTypes: (SemanticTokenTypes | string)[]
+): Promise<SemanticToken[]> {
     await ensureParserInitialized()
-    const tree = globalParser!.parse(sourceCode)
-    const nodeTypeString: string = nodeType
-    const query = globalParser!.getLanguage().query(`
-        (${nodeTypeString}) @${nodeTypeString}
-    `)
-
-    const captures = query.captures(tree.rootNode)
-
     const data: SemanticToken[] = []
-
-    for (const { node, name } of captures) {
-        const tokenType =
-            nodeTypeString in string2TokenTypes ? string2TokenTypes[nodeTypeString] : (nodeType as SemanticTokenTypes)
-        const startLine = node.startPosition.row
-        const startCharacter = node.startPosition.column
-        const endLine = node.endPosition.row
-        const endCharacter = node.endPosition.column
-        const token: SemanticToken = {
-            range: {
-                start: { line: startLine, character: startCharacter },
-                end: { line: endLine, character: endCharacter },
-            },
-            tokenType: tokenType,
-            tokenLength: node.text.length,
+    const tree = globalParser!.parse(sourceCode)
+    try {
+        for (const nodeType of nodeTypes) {
+            const query = globalParser!.getLanguage().query(`
+                (${nodeType}) @${nodeType}
+            `)
+            try {
+                const tokenType =
+                    nodeType in string2TokenTypes ? string2TokenTypes[nodeType] : (nodeType as SemanticTokenTypes)
+                for (const { node } of query.captures(tree.rootNode)) {
+                    data.push({
+                        range: {
+                            start: { line: node.startPosition.row, character: node.startPosition.column },
+                            end: { line: node.endPosition.row, character: node.endPosition.column },
+                        },
+                        tokenType,
+                        tokenLength: node.text.length,
+                    })
+                }
+            } finally {
+                query.delete()
+            }
         }
-        data.push(token)
+    } finally {
+        // The tree and the queries are in the memory of the WebAssembly module, which is not freed when their
+        // JavaScript objects are. Without this, the module runs out of memory after some requests and aborts.
+        tree.delete()
     }
     return data
 }

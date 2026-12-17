@@ -38,11 +38,11 @@ const ignoredTokens = [
     PartiQLParser.PERIOD,
 ]
 
-function initializePartiQLParser(content: string) {
-    const inputStream = CharStream.fromString(content)
-    const lexer = new PartiQLTokens(inputStream)
-    const tokenStream = new CommonTokenStream(lexer)
-    const parser = new PartiQLParser(tokenStream)
+// tokenStream holds the tokens of the content when they are made already, so that the content is read once
+function initializePartiQLParser(content: string, tokenStream?: CommonTokenStream) {
+    const parser = new PartiQLParser(
+        tokenStream ?? new CommonTokenStream(new PartiQLTokens(CharStream.fromString(content)))
+    )
     // Override error listener as we only want completion behavior.
     parser.removeErrorListeners()
     return parser
@@ -130,9 +130,17 @@ function getPosition(
     }
 }
 
-export function getSuggestions(content: string, position: { line: number; character: number }): CompletionList | null {
+/**
+ * The completions at a position of the content.
+ * @param tokenStream The tokens of the content, when they are made already.
+ */
+export function getSuggestions(
+    content: string,
+    position: { line: number; character: number },
+    tokenStream?: CommonTokenStream
+): CompletionList | null {
     position = getPosition(content, position)
-    const parser = initializePartiQLParser(content)
+    const parser = initializePartiQLParser(content, tokenStream)
     const tokenIndex = getTokenIndexFromParseTree(parser, position)
     const candidates = getCandidates(parser, tokenIndex)
     const items: CompletionItem[] = []
