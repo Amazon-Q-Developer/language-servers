@@ -574,6 +574,114 @@ describe('ArtifactManager', () => {
         }
     })
 
+    // Not run on Windows, where creating a directory symbolic link needs a privilege that a test run may not have
+    if (process.platform !== 'win32') {
+        describe('the workspace folder boundary on a temporary directory tree', () => {
+            let tempDir: string
+
+            beforeEach(() => {
+                tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'artifact-manager-'))
+            })
+
+            afterEach(() => {
+                fs.rmSync(tempDir, { recursive: true, force: true })
+            })
+
+            describe('a folder next to the workspace folder whose name starts with the workspace folder name', () => {
+                let ws: string
+                let folder: WorkspaceFolder
+
+                beforeEach(() => {
+                    // ws/l2 links to ws2, which holds a.ts and sub/b.ts
+                    ws = path.join(tempDir, 'ws')
+                    fs.mkdirSync(path.join(ws, 'src'), { recursive: true })
+                    fs.writeFileSync(path.join(ws, 'src', 'real.ts'), 'export const real = 1\n')
+                    fs.mkdirSync(path.join(tempDir, 'ws2', 'sub'), { recursive: true })
+                    fs.writeFileSync(path.join(tempDir, 'ws2', 'a.ts'), 'export const a = 1\n')
+                    fs.writeFileSync(path.join(tempDir, 'ws2', 'sub', 'b.ts'), 'export const b = 1\n')
+                    fs.symlinkSync('../ws2', path.join(ws, 'l2'))
+                    folder = { uri: URI.file(ws).toString(), name: 'ws' }
+                })
+
+                it('rejects a new file whose real path is in that folder', async () => {
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    await assert.rejects(
+                        manager.processNewFile(folder, URI.file(path.join(ws, 'l2', 'a.ts')).toString()),
+                        (error: unknown) => error === 'real path outside the workspace folder'
+                    )
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [])
+                })
+
+                it('returns no file metadata for a new directory whose real path is in that folder', async () => {
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    const result = await manager.addNewDirectories([URI.file(path.join(ws, 'l2', 'sub'))], folder)
+
+                    assert.deepStrictEqual(result, [])
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [])
+                })
+
+                it('returns no file metadata for a file renamed to a path whose real path is in that folder', async () => {
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    const result = await manager.handleRename(
+                        folder,
+                        URI.file(path.join(ws, 'src', 'old.ts')).toString(),
+                        URI.file(path.join(ws, 'l2', 'a.ts')).toString()
+                    )
+
+                    assert.deepStrictEqual(result, [])
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [])
+                })
+            })
+
+            describe('the parent folder of the workspace folder', () => {
+                let ws: string
+                let folder: WorkspaceFolder
+
+                beforeEach(() => {
+                    // The workspace folder is p/ws, next to p/other/c.ts. p/ws/lk links to ../.., the temporary
+                    // directory, so p/ws/lk/p is p.
+                    ws = path.join(tempDir, 'p', 'ws')
+                    fs.mkdirSync(path.join(ws, 'src'), { recursive: true })
+                    fs.writeFileSync(path.join(ws, 'src', 'real.ts'), 'export const real = 1\n')
+                    fs.mkdirSync(path.join(tempDir, 'p', 'other'))
+                    fs.writeFileSync(path.join(tempDir, 'p', 'other', 'c.ts'), 'export const c = 1\n')
+                    fs.symlinkSync('../..', path.join(ws, 'lk'))
+                    folder = { uri: URI.file(ws).toString(), name: 'ws' }
+                })
+
+                it('returns no file metadata for a new directory whose real path is that parent folder', async () => {
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+                    const debug = sinon.spy(logging, 'debug')
+
+                    const result = await manager.addNewDirectories([URI.file(path.join(ws, 'lk', 'p'))], folder)
+
+                    assert.deepStrictEqual(result, [])
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [])
+                    sinon.assert.calledWith(
+                        debug,
+                        `Skipped new directory ${path.join(ws, 'lk', 'p')}: its real path is outside the workspace folder`
+                    )
+                })
+
+                it('returns no file metadata for a directory renamed to a path whose real path is that parent folder', async () => {
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    const result = await manager.handleRename(
+                        folder,
+                        URI.file(path.join(ws, 'old')).toString(),
+                        URI.file(path.join(ws, 'lk', 'p')).toString()
+                    )
+
+                    assert.deepStrictEqual(result, [])
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [])
+                })
+            })
+        })
+    }
+
     describe('handleDeletedPathAndGetLanguages', () => {
         const inSrc = { filePath: '/work/proj/src/a.ts', language: 'typescript' } as FileMetadata
         const inSrc2 = { filePath: '/work/proj/src2/b.ts', language: 'typescript' } as FileMetadata
