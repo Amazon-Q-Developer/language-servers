@@ -7,6 +7,9 @@ import path = require('path')
 // A '.' between two names is matched as a literal dot, not as any character.
 export const importRegex = /((global\s+)?using\s+(static\s+)?)([A-Z]\w*\s*?=\s*)?([A-Z]\w*(\.[A-Z]\w*)*);/gm
 
+/** The message of the error of generateTruncation when copyFileToTmp does not copy the file to scan */
+export const fileToScanNotCopied = 'Error: File to scan could not be copied for the scan.'
+
 export class CsharpDependencyGraph extends DependencyGraph {
     // This contains a dictionary of namespace name and the set of filepaths, where namespace has been defined.
     namespaceToFilepathDirectory = new Map<string, Set<string>>()
@@ -56,6 +59,12 @@ export class CsharpDependencyGraph extends DependencyGraph {
             await sleep(1000)
             const truncDirPath = this.getTruncDirPath()
             await this.copyFilesToTmpDir(this._pickedSourceFiles, truncDirPath)
+            // copyFilesToTmpDir removes each file that it does not copy. The scan fails, and removes the copies of the
+            // other files, when the file to scan is one of them.
+            if (!this._pickedSourceFiles.has(filePath)) {
+                await this.removeTmpFiles()
+                throw new Error(fileToScanNotCopied)
+            }
             const { zipFileBuffer, zipFileSize } = this.createZip(truncDirPath)
 
             return {

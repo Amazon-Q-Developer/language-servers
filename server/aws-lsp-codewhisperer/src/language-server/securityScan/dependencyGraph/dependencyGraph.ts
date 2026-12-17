@@ -207,8 +207,9 @@ export abstract class DependencyGraph {
      * copy input file in temp dir (destDir) with same relative path of srcFile in destDir.
      * A file is not copied, and a warning is logged, when its copy would be destDir itself or a path not below destDir,
      * or when its real path is not below the real path of the folder that getProjectPath returns for it, or when either
-     * of those real paths cannot be resolved. The scan goes on with the other files in each of those cases, and
-     * copyFilesToTmpDir removes the file from _pickedSourceFiles.
+     * of those real paths cannot be resolved. In each of those cases copyFilesToTmpDir removes the file from
+     * _pickedSourceFiles, and the scan goes on with the other files, unless the file is the file to scan: then
+     * CsharpDependencyGraph.generateTruncation fails.
      * @param srcFilePath file path to be copied
      * @param destDir destination directory path
      * @returns whether the file was copied
