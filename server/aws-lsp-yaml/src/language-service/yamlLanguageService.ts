@@ -89,8 +89,7 @@ export class YamlLanguageService implements AwsLanguageService {
             ...diagnostics,
             ...this.refusals.diagnostics(
                 documentSchemaUrl(document) ?? this.props.defaultSchemaUri,
-                this.props.defaultSchemaUri,
-                document.uri
+                this.props.defaultSchemaUri
             ),
         ]
     }
@@ -151,16 +150,12 @@ export class YamlLanguageService implements AwsLanguageService {
     }
 }
 
-// The document's own schema URL, which the library uses in place of the default. Like yaml-language-server 1.13, only a
-// modeline counts (the first `# yaml-language-server:` comment, and the first `$schema=` in it); a `$schema` key is ignored.
-// The library reads comments from its YAML parser, so an indented or trailing comment counts too. shortcut: this scans
-// lines, so a `#` inside a quoted or block string also counts (an extra warning only); use the parser if that matters.
+// The document's own schema URL, which the library uses in place of the default: the modeline, or a top-level `$schema`.
 function documentSchemaUrl(document: TextDocument): string | undefined {
-    const modeline = document
-        .getText()
-        .split(/\r?\n/)
-        .find(line => /(?:^|\s)#\s+yaml-language-server\s*:/.test(line))
-    return modeline?.match(/\$schema=(\S+)/)?.[1]
+    const text = document.getText()
+    const modeline = /^#\s*yaml-language-server\s*:\s*\$schema\s*=\s*(\S+)/m.exec(text)
+    const key = /^["']?\$schema["']?\s*:\s*["']?([^\s"']+)/m.exec(text)
+    return modeline?.[1] ?? key?.[1]
 }
 
 function isJson(content: string): boolean {

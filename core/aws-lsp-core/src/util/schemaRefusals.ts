@@ -5,8 +5,7 @@
  * library that gets a throw from its loader reports the load error and skips every other check of that schema, so a
  * refused `$ref` in a schema that did load would turn off the rest of that schema's validation. So the services wrap
  * their loader with `SchemaRefusals.wrap`: a refusal is recorded and the loader answers '{}', as before the warning
- * existed, and the library validates as it always did. A resolver of the host that throws an error with the code
- * SCHEMA_URL_NOT_ALLOWED is handled the same way. After the library has validated, the service asks
+ * existed, and the library validates as it always did. After the library has validated, the service asks
  * `diagnostics(rootUrl)` for one warning per refused URL that the document's own schema chain reached.
  *
  * The chain is built from what the loader returned, not from the library: each loaded schema's external `$ref` targets
@@ -19,24 +18,17 @@
  */
 
 import { Diagnostic, DiagnosticSeverity } from 'vscode-languageserver-types'
-import { URI } from 'vscode-uri'
 import { SCHEMA_URL_NOT_ALLOWED, SchemaUrlNotAllowedError, canonicalSchemaUrl } from './schemaUrl'
 
-/**
- * One spelling of a URL for comparing, without the fragment. The JSON library passes the loader vscode-uri's spelling
- * (`(` as `%28`), while a document or a schema writes `(`, so both go through vscode-uri.
- */
-function urlKey(url: string, base?: string): string {
-    for (const resolveAgainst of [undefined, base]) {
-        try {
-            const parsed = new URL(url, resolveAgainst)
-            parsed.hash = ''
-            return URI.parse(parsed.href).toString()
-        } catch {
-            // An absolute URL needs no base; a relative one needs a valid base. Try the next.
-        }
+/** One spelling of a URL for comparing: absolute URLs in WHATWG form, without the fragment. */
+function urlKey(url: string): string {
+    try {
+        const parsed = new URL(url)
+        parsed.hash = ''
+        return parsed.href
+    } catch {
+        return url.split('#')[0]
     }
-    return url.split('#')[0]
 }
 
 // The code check also covers a copy of the error class from a second install of @aws/lsp-core.
@@ -102,17 +94,16 @@ export class SchemaRefusals {
     /**
      * One warning for each refused URL in the schema chain that starts at `rootUrl` (the document's own `$schema`, or the
      * default schema). `ignoreUrl`, the default schema, is never shown: a default that is refused is a host setting
-     * the user cannot change, and `reportRefusedDefaultSchema` tells the host developer once. A relative `rootUrl`
-     * is read against `documentUri`, as the libraries do.
+     * the user cannot change, and `reportRefusedDefaultSchema` tells the host developer once.
      */
-    diagnostics(rootUrl: string | undefined, ignoreUrl?: string, documentUri?: string): Diagnostic[] {
+    diagnostics(rootUrl: string | undefined, ignoreUrl?: string): Diagnostic[] {
         const diagnostics: Diagnostic[] = []
         if (!rootUrl) {
             return diagnostics
         }
         const ignored = ignoreUrl ? urlKey(ignoreUrl) : undefined
         const seen = new Set<string>()
-        const pending = [urlKey(rootUrl, documentUri)]
+        const pending = [urlKey(rootUrl)]
         while (pending.length) {
             const key = pending.pop()!
             if (seen.has(key)) {
