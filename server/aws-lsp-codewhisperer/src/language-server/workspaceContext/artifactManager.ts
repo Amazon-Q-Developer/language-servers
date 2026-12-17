@@ -54,6 +54,15 @@ export const IGNORE_PATTERNS = [
 // patterns in processDirectory with micromatch, which is built on picomatch. picomatch ships no type declarations.
 const matchesIgnorePatterns: (relativePath: string) => boolean = require('picomatch')(IGNORE_PATTERNS)
 
+/**
+ * The path of `uri` with the `.` and `..` segments and the repeated separators removed from the text, with / as the
+ * separator. A new file or directory is checked and read by this one string, so that the checks and the read do not
+ * resolve a `..` of the URI path in different ways.
+ */
+function normalizedUriPath(uri: URI): string {
+    return path.posix.normalize(uri.path)
+}
+
 const IGNORE_DEPENDENCY_PATTERNS = [
     // Package management and git
     '**/.git/**',
@@ -100,9 +109,10 @@ export class ArtifactManager {
 
     /**
      * Processes the files of each directory in `newDirectories` as part of `workspaceFolder`, the workspace folder that
-     * the file event handler found for them. A directory that is itself a symbolic link is skipped, as the initial sync
-     * does not follow one either, and so is a directory whose real path is not in the real path of `workspaceFolder`.
-     * A directory whose path in `workspaceFolder` matches IGNORE_PATTERNS, such as node_modules, is skipped too.
+     * the file event handler found for them. Each directory is checked and read by its normalized URI path. A directory
+     * that is itself a symbolic link is skipped, as the initial sync does not follow one either, and so is a directory
+     * whose real path is not in the real path of `workspaceFolder`. A directory whose path in `workspaceFolder` matches
+     * IGNORE_PATTERNS, such as node_modules, is skipped too.
      * The result holds the file metadata of every directory that was processed without an error.
      */
     async addNewDirectories(newDirectories: URI[], workspaceFolder: WorkspaceFolder): Promise<FileMetadata[]> {
@@ -115,32 +125,34 @@ export class ArtifactManager {
         }
 
         for (const directory of newDirectories) {
+            // The checks, the relative path, the ignore match and the read below all use this one string
+            const directoryPath = normalizedUriPath(directory)
             try {
                 // processDirectory would read the files of the folder that the link points to, which can be outside
                 // the workspace folder
-                if (fs.lstatSync(directory.path, { throwIfNoEntry: false })?.isSymbolicLink()) {
-                    this.logging.debug(`Skipped new directory ${directory.path}: it is a symbolic link`)
+                if (fs.lstatSync(directoryPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+                    this.logging.debug(`Skipped new directory ${directoryPath}: it is a symbolic link`)
                     continue
                 }
                 const workspacePath = URI.parse(workspaceFolder.uri).path
                 // A link above the directory, such as linkdir for linkdir/sub, has the same effect
-                if (!this.isRealPathInWorkspaceFolder(workspacePath, directory.path)) {
+                if (!this.isRealPathInWorkspaceFolder(workspacePath, directoryPath)) {
                     this.logging.debug(
-                        `Skipped new directory ${directory.path}: its real path is outside the workspace folder`
+                        `Skipped new directory ${directoryPath}: its real path is outside the workspace folder`
                     )
                     continue
                 }
-                const relativePath = path.relative(workspacePath, directory.path)
+                const relativePath = path.relative(workspacePath, directoryPath)
                 // processDirectory matches IGNORE_PATTERNS to the paths below the directory, so a directory such as
                 // node_modules is matched here by its path in the workspace folder
                 if (matchesIgnorePatterns(relativePath.split(path.sep).join('/'))) {
                     this.logging.debug(
-                        `Skipped new directory ${directory.path}: its path in the workspace folder matches an ignore pattern`
+                        `Skipped new directory ${directoryPath}: its path in the workspace folder matches an ignore pattern`
                     )
                     continue
                 }
 
-                const filesByLanguage = await this.processDirectory(workspaceFolder, directory.path, relativePath)
+                const filesByLanguage = await this.processDirectory(workspaceFolder, directoryPath, relativePath)
                 zipFileMetadata.push(
                     ...(await this.processFilesByLanguage(
                         workspaceFolder,
@@ -150,7 +162,7 @@ export class ArtifactManager {
                     ))
                 )
             } catch (error) {
-                this.logging.warn(`Error processing new directory ${directory.path}: ${error}`)
+                this.logging.warn(`Error processing new directory ${directoryPath}: ${error}`)
             }
         }
 
@@ -251,10 +263,16 @@ export class ArtifactManager {
         return fileMetadataList
     }
 
+    /**
+     * Processes the file `filePath`, a URI, as part of `currentWorkspace`. The file is checked and read by its
+     * normalized URI path. Rejects a file of an unsupported language, a file that is a symbolic link and a file whose
+     * real path is not in the real path of `currentWorkspace`. Rejects with the error of a check or read that throws.
+     */
     async processNewFile(currentWorkspace: WorkspaceFolder, filePath: string): Promise<FileMetadata> {
         const workspaceUri = URI.parse(currentWorkspace.uri)
-        const fileUri = URI.parse(filePath)
-        // const relativePath = path.join(currentWorkspace.name, path.relative(workspaceUri.path, fileUri.path))
+        // The checks, the relative path and the read below all use this one string
+        const newFilePath = normalizedUriPath(URI.parse(filePath))
+        const relativePath = path.relative(workspaceUri.path, newFilePath)
 
         const language = getCodeWhispererLanguageIdFromPath(filePath)
         if (!language || !SUPPORTED_WORKSPACE_CONTEXT_LANGUAGES.includes(language)) {
@@ -263,16 +281,16 @@ export class ArtifactManager {
 
         // createFileMetadata would read the file that a link points to, which can be outside the workspace folder. The
         // initial sync leaves file links out.
-        if (fs.lstatSync(fileUri.path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        if (fs.lstatSync(newFilePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
             return Promise.reject('symbolic link')
         }
-        if (!this.isRealPathInWorkspaceFolder(workspaceUri.path, fileUri.path)) {
+        if (!this.isRealPathInWorkspaceFolder(workspaceUri.path, newFilePath)) {
             return Promise.reject('real path outside the workspace folder')
         }
 
         const fileMetadata: FileMetadata = await this.createFileMetadata(
-            fileUri.path,
-            path.relative(workspaceUri.path, fileUri.path),
+            newFilePath,
+            relativePath,
             language,
             currentWorkspace
         )
@@ -299,12 +317,7 @@ export class ArtifactManager {
             files.push(fileMetadata)
         }
 
-        const zippedMetadata = await this.createZipForFile(
-            currentWorkspace,
-            language,
-            [fileMetadata],
-            path.relative(workspaceUri.path, fileUri.path)
-        )
+        const zippedMetadata = await this.createZipForFile(currentWorkspace, language, [fileMetadata], relativePath)
         return zippedMetadata
     }
 
