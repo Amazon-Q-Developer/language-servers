@@ -9,20 +9,24 @@ Without a `uriResolver`, the built-in loader fetches only https URLs. It allows 
 under the default schema's folder, subfolders included. A default at the root of its site (`https://h.example/schema.json`
 or `https://h.example/`) allows every path on that site.
 
-A URL that is not allowed is not loaded and makes no request. The document shows a warning with the code
-`SCHEMA_URL_NOT_ALLOWED` and the URL: `Unable to load schema from '<url>': SCHEMA_URL_NOT_ALLOWED: <url> is
-not allowed by this server's schema rules, so the schema was not loaded.` The diagnostic's own `code` is the library's schema-load
-code (768), so the stable code is in the message; `SchemaUrlNotAllowedError.code` and the exported constant
-`SCHEMA_URL_NOT_ALLOWED` in `@aws/lsp-core` carry it for a host that writes its own resolver. The reason (the URL and
-the rule) is also written to the console once per default schema. The warning is at the `$schema` value; for a `$ref`
-inside a schema that did load, the library puts it at the start of the document:
+A URL that is not allowed is not loaded and makes no request. The service answers the library with an empty schema
+and adds one warning to the document's diagnostics for each refused URL that the document's own schema chain reached:
+severity warning, `code` `SCHEMA_URL_NOT_ALLOWED`, `source` `aws-lsp-schema`, a message that names the URL (`SCHEMA_URL_NOT_ALLOWED: <url> is
+not allowed by this server's schema rules, so the schema was not loaded.`), at the start of the document. `SchemaUrlNotAllowedError.code` and the exported constant
+`SCHEMA_URL_NOT_ALLOWED` in `@aws/lsp-core` carry the same code for a host that writes its own resolver. The reason (the URL and
+the rule) is also written to the console once per default schema.
 
 - A document whose own `$schema` is refused is not validated against anything. The library lets a document's `$schema`
   replace the default schema, so it does not fall back to the default.
-- A `$ref` to another file, inside a schema that did load, that is refused: the warning is at the start of the document
-  and the library skips the rest of that schema's checks.
+- A `$ref` to another file, inside a schema that did load, that is refused: every other check of that schema still runs,
+  as before, and the warning is added. (A refused `$ref` with a `#/...` fragment is still reported by the library as
+  unresolved, and the library skips the rest of that schema's checks for it.)
+- A document only gets the warning for a refused URL that its own schema chain reaches, not for one reached by another
+  document's schema.
 - A same-document `$ref` (`#/definitions/...`), the default schema and its folder, and the built-in draft-04 and
   draft-07 meta-schemas are not affected.
+- A default schema that is not an https URL is a host setting the user cannot change: it writes one error to the
+  console for the host developer, and no document shows a warning for it.
 
 A real load failure of an allowed URL (404, 500, a redirect) is shown on the document.
 

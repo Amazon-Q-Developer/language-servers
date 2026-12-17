@@ -302,3 +302,68 @@ describe('the CloudFormation runtime service with a refused $schema', () => {
         })
     }
 })
+
+// A refused $ref in a schema that loaded must not turn off the rest of that schema's checks, in the JSON and the YAML
+// service of the runtime, which both get their schemas from this resolver.
+describe('the CloudFormation runtime service with a refused $ref in the default schema', () => {
+    const realHome = process.env.HOME
+    const REFUSED = 'https://apigateway.example.net/models/Price'
+    const schema = {
+        type: 'object',
+        required: ['Resources'],
+        properties: { price: { $ref: REFUSED }, count: { type: 'number' } },
+    }
+    let requestStub: sinon.SinonStub
+    let fetchStub: sinon.SinonStub
+
+    beforeEach(() => {
+        process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'cfn-resolver-test-'))
+        requestStub = sinon
+            .stub(NoRedirectHttpRequester.prototype, 'request')
+            .callsFake(
+                async () => ({ responseText: JSON.stringify(schema), headers: { etag: 'e1' }, status: 200 }) as any
+            )
+        fetchStub = sinon.stub(globalThis, 'fetch').callsFake(async () => {
+            throw new Error('unexpected fetch')
+        })
+        sinon.stub(console, 'warn')
+    })
+
+    afterEach(() => {
+        sinon.restore()
+        process.env.HOME = realHome
+    })
+
+    const createService = () =>
+        createCloudFormationService({
+            displayName: 'test',
+            defaultSchemaUri: DEFAULT_URL,
+            uriResolver: createJsonSchemaResolver(DEFAULT_URL),
+        })
+
+    const documents: Record<string, TextDocument> = {
+        json: TextDocument.create('file:///cfn-refs.json', 'json', 1, '{"price": 1, "count": "x"}'),
+        yaml: TextDocument.create('file:///cfn-refs.yaml', 'yaml', 1, 'price: 1\ncount: x\n'),
+    }
+
+    for (const language of ['json', 'yaml']) {
+        it(`${language}: still runs the other checks, warns with SCHEMA_URL_NOT_ALLOWED, and requests only allowed URLs`, async () => {
+            const service = createService()
+
+            for (const attempt of [1, 2]) {
+                const diagnostics = await service.doValidation(documents[language])
+
+                assert.deepStrictEqual(
+                    diagnostics.map(d => d.message).slice(0, 2),
+                    ['Missing property "Resources".', 'Incorrect type. Expected "number".'],
+                    `attempt ${attempt}: ${JSON.stringify(diagnostics)}`
+                )
+                assert.strictEqual(diagnostics.length, 3, JSON.stringify(diagnostics))
+                assert.strictEqual(diagnostics[2].code, SCHEMA_URL_NOT_ALLOWED)
+                assert.ok(diagnostics[2].message.includes(REFUSED))
+            }
+            assert.ok(requestStub.getCalls().every(call => String(call.args[0]) === DEFAULT_URL))
+            assert.strictEqual(fetchStub.callCount, 0)
+        })
+    }
+})

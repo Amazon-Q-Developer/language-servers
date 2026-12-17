@@ -1,10 +1,10 @@
 import {
     AwsLanguageService,
     MutuallyExclusiveLanguageService,
-    SCHEMA_URL_NOT_ALLOWED,
-    SchemaUrlNotAllowedError,
+    SchemaRefusals,
     UriResolver,
     fetchAllowedSchema,
+    reportRefusedDefaultSchema,
 } from '@aws/lsp-core/out/base'
 import { CompletionList, Diagnostic, Hover, Position, Range, TextEdit } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
@@ -31,14 +31,19 @@ export class YamlLanguageService implements AwsLanguageService {
     private yamlService: LanguageService
     private readonly settings: LanguageSettings
     private schemaLoadFailed = false
+    private readonly refusals = new SchemaRefusals()
 
     constructor(private readonly props: YamlLanguageServiceProps) {
         let resolveUri: (url: string) => Promise<string>
         if (props.uriResolver) {
             resolveUri = props.uriResolver
         } else {
+            reportRefusedDefaultSchema('@aws/lsp-yaml', props.defaultSchemaUri, props.allowedSchemaHosts)
             resolveUri = url => this.fetchSchema(url)
         }
+        // A refused URL is answered with an empty schema, so the library validates as it does for any schema, and is
+        // recorded: doValidation adds the warning for it.
+        resolveUri = this.refusals.wrap(resolveUri)
 
         const workspaceContext = {
             resolveRelativePath(relativePath: string, resource: string) {
@@ -77,9 +82,16 @@ export class YamlLanguageService implements AwsLanguageService {
         return document.languageId === 'yaml'
     }
 
-    public doValidation(document: TextDocument): Promise<Diagnostic[]> {
+    public async doValidation(document: TextDocument): Promise<Diagnostic[]> {
         this.retryFailedSchemaLoad()
-        return this.yamlService.doValidation(document, false)
+        const diagnostics = await this.yamlService.doValidation(document, false)
+        return [
+            ...diagnostics,
+            ...this.refusals.diagnostics(
+                documentSchemaUrl(document) ?? this.props.defaultSchemaUri,
+                this.props.defaultSchemaUri
+            ),
+        ]
     }
 
     public doComplete(document: TextDocument, position: Position): Promise<CompletionList> {
@@ -105,23 +117,13 @@ export class YamlLanguageService implements AwsLanguageService {
             }
             return content
         } catch (error) {
-            // The code check also covers a copy of the class from a second install of @aws/lsp-core.
-            if (
-                error instanceof SchemaUrlNotAllowedError ||
-                (error as { code?: unknown })?.code === SCHEMA_URL_NOT_ALLOWED
-            ) {
-                // A refused URL is shown as a warning on the document (the library prints the error message). It is
-                // final, so it does not set schemaLoadFailed: nothing would change on a second try.
-                throw error
-            }
             this.schemaLoadFailed = true
             throw error
         }
     }
 
     private async fetchSchema(url: string): Promise<string> {
-        // An empty URL is a default schema that is not set (the '' consoles), not a refused URL: nothing to load,
-        // and no warning.
+        // An empty URL is a default schema that is not set (the '' consoles): nothing to load, and no warning.
         if (!url) {
             return '{}'
         }
@@ -146,6 +148,14 @@ export class YamlLanguageService implements AwsLanguageService {
             this.yamlService.configure(this.settings)
         }
     }
+}
+
+// The document's own schema URL, which the library uses in place of the default: the modeline, or a top-level `$schema`.
+function documentSchemaUrl(document: TextDocument): string | undefined {
+    const text = document.getText()
+    const modeline = /^#\s*yaml-language-server\s*:\s*\$schema\s*=\s*(\S+)/m.exec(text)
+    const key = /^["']?\$schema["']?\s*:\s*["']?([^\s"']+)/m.exec(text)
+    return modeline?.[1] ?? key?.[1]
 }
 
 function isJson(content: string): boolean {

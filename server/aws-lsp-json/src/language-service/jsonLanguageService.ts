@@ -2,8 +2,10 @@ import {
     AwsLanguageService,
     MutuallyExclusiveLanguageService,
     builtInMetaSchema,
+    SchemaRefusals,
     UriResolver,
     fetchAllowedSchema,
+    reportRefusedDefaultSchema,
 } from '@aws/lsp-core/out/base'
 import { JSONDocument, LanguageService, getLanguageService } from 'vscode-json-languageservice'
 import { CompletionList, Diagnostic, FormattingOptions, Hover, Range } from 'vscode-languageserver'
@@ -27,10 +29,17 @@ export type JsonLanguageServiceProps = {
  */
 export class JsonLanguageService implements AwsLanguageService {
     private jsonService: LanguageService
+    private readonly refusals = new SchemaRefusals()
 
     constructor(private readonly props: JsonLanguageServiceProps) {
-        const resolveUri =
+        if (!props.uriResolver) {
+            reportRefusedDefaultSchema('@aws/lsp-json', props.defaultSchemaUri, props.allowedSchemaHosts)
+        }
+        // A refused URL is answered with an empty schema, so the library validates as it does for any schema, and is
+        // recorded: doValidation adds the warning for it.
+        const resolveUri = this.refusals.wrap(
             props.uriResolver ?? ((url: string) => fetchSchema(url, props.defaultSchemaUri, props.allowedSchemaHosts))
+        )
 
         this.jsonService = getLanguageService({
             schemaRequestService: resolveUri.bind(this),
@@ -46,10 +55,17 @@ export class JsonLanguageService implements AwsLanguageService {
         return languageId === 'json' || languageId === 'placeholder-test-json'
     }
 
-    public doValidation(textDocument: TextDocument): Thenable<Diagnostic[]> {
+    public async doValidation(textDocument: TextDocument): Promise<Diagnostic[]> {
         const jsonDocument = this.parse(textDocument)
 
-        return this.jsonService.doValidation(textDocument, jsonDocument)
+        const diagnostics = await this.jsonService.doValidation(textDocument, jsonDocument)
+        // The library replaces the default schema with the document's own `$schema`, so that is where the chain starts.
+        const documentSchema =
+            jsonDocument.root?.type === 'object'
+                ? jsonDocument.root.properties.find(p => p.keyNode.value === '$schema')?.valueNode
+                : undefined
+        const rootUrl = documentSchema?.type === 'string' ? documentSchema.value : this.props.defaultSchemaUri
+        return [...diagnostics, ...this.refusals.diagnostics(rootUrl, this.props.defaultSchemaUri)]
     }
 
     public doComplete(textDocument: TextDocument, position: Position): Thenable<CompletionList | null> {
@@ -88,8 +104,7 @@ async function fetchSchema(
     if (metaSchema) {
         return metaSchema
     }
-    // A refused URL throws SchemaUrlNotAllowedError before any request. The library shows the message as a warning on
-    // the document: at the `$schema` value, or at the start of the document for a refused `$ref` in a loaded schema.
+    // A refused URL throws SchemaUrlNotAllowedError before any request. SchemaRefusals answers it with an empty schema.
     const { ok, content } = await fetchAllowedSchema(url, defaultSchemaUri, allowedSchemaHosts)
     if (!ok) {
         throw new Error(`Schema not loaded: ${url} (request failed)`)

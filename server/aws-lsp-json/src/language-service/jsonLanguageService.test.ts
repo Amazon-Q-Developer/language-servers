@@ -207,7 +207,7 @@ describe('JsonLanguageService schema loading', () => {
         assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
     })
 
-    it('reports a refused cross-file $ref as unresolved and skips the rest of that schema', async () => {
+    it('keeps the library result for a refused $ref with a fragment (unresolved) and adds the coded warning', async () => {
         const schema = {
             type: 'object',
             properties: { a: { $ref: 'https://other.example.net/x.json#/definitions/A' }, b: { type: 'string' } },
@@ -218,8 +218,81 @@ describe('JsonLanguageService schema loading', () => {
         const diagnostics = await service.doValidation(jsonDocument({ a: 1, b: 2 }))
 
         assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
-        assert.strictEqual(diagnostics.length, 1)
-        assertRefusalWarning(diagnostics, 'https://other.example.net/x.json')
+        assert.strictEqual(diagnostics.length, 2, JSON.stringify(diagnostics))
+        assert.ok(diagnostics[0].message.includes('can not be resolved'), diagnostics[0].message)
+        assert.ok(diagnostics[1].message.startsWith(`${SCHEMA_URL_NOT_ALLOWED}: https://other.example.net/x.json `))
+    })
+
+    describe('a refused $ref inside a schema that loaded', () => {
+        const REFUSED = 'https://apigateway.example.net/models/Price'
+        const schema = {
+            type: 'object',
+            required: ['name'],
+            properties: { price: { $ref: REFUSED }, count: { type: 'number' } },
+        }
+        const other = 'https://schemas.example.com/aws/schema/other.json'
+
+        beforeEach(() => {
+            fetchStub.callsFake(async (url: string) =>
+                schemaResponse(
+                    String(url) === other ? { type: 'object', properties: { x: { type: 'string' } } } : schema
+                )
+            )
+        })
+
+        it('still runs every other check of the schema, and adds one coded warning', async () => {
+            const service = new JsonLanguageService({ defaultSchemaUri: DEFAULT_SCHEMA_URI })
+
+            const diagnostics = await service.doValidation(jsonDocument({ price: 1, count: 'x' }))
+
+            assert.deepStrictEqual(diagnostics.map(d => d.message).slice(0, 2), [
+                'Missing property "name".',
+                'Incorrect type. Expected "number".',
+            ])
+            assert.strictEqual(diagnostics.length, 3, JSON.stringify(diagnostics))
+            assert.strictEqual(diagnostics[2].code, SCHEMA_URL_NOT_ALLOWED)
+            assert.strictEqual(diagnostics[2].severity, 2)
+            assert.ok(diagnostics[2].source)
+            assert.ok(diagnostics[2].message.includes(REFUSED))
+            assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+        })
+
+        it('warns again on the second validation, when the library serves the schema from its cache', async () => {
+            const service = new JsonLanguageService({ defaultSchemaUri: DEFAULT_SCHEMA_URI })
+
+            const first = await service.doValidation(jsonDocument({ price: 1 }))
+            const second = await service.doValidation(jsonDocument({ price: 1 }))
+
+            assert.deepStrictEqual(second, first)
+            assert.strictEqual(second.filter(d => d.code === SCHEMA_URL_NOT_ALLOWED).length, 1)
+            assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+        })
+
+        it('warns only on a document whose own schema chain reaches the refused URL', async () => {
+            // Same service: the default schema reaches the refused URL, the document's own $schema (other.json) does not.
+            const service = new JsonLanguageService({ defaultSchemaUri: DEFAULT_SCHEMA_URI })
+            const withDefault = await service.doValidation(jsonDocument({ name: 'n' }))
+            const withOwn = await service.doValidation(jsonDocument({ $schema: other, x: 'y' }))
+            const withOwnAgain = await service.doValidation(jsonDocument({ $schema: other, x: 'y' }))
+
+            assert.strictEqual(withDefault.filter(d => d.code === SCHEMA_URL_NOT_ALLOWED).length, 1)
+            assert.deepStrictEqual(withOwn, [])
+            assert.deepStrictEqual(withOwnAgain, [])
+        })
+
+        it('does not warn for the default schema URL itself when it is refused (one console error instead)', async () => {
+            const errorStub = sinon.stub(console, 'error')
+            const bad = 'http://schemas.example.com/default.json'
+            const service = new JsonLanguageService({ defaultSchemaUri: bad })
+
+            const first = await service.doValidation(jsonDocument({ a: 1 }))
+            const second = await service.doValidation(jsonDocument({ a: 1 }))
+
+            assert.deepStrictEqual([first, second], [[], []])
+            assert.strictEqual(errorStub.callCount, 1)
+            assert.ok(String(errorStub.firstCall.args[0]).includes(bad))
+            assert.strictEqual(fetchStub.callCount, 0)
+        })
     })
 
     it('shows the same coded warning for a refused $ref to another host, with no request to it', async () => {

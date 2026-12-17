@@ -12,12 +12,11 @@
  * is '' (nothing is loaded without it). Name only hosts that serve schemas of one owner: a shared host such as
  * raw.githubusercontent.com lets anyone publish a schema.
  *
- * A refused URL makes no request and is shown to the user. The services let the library report the refusal as a
- * warning on the document, at the `$schema` value (JSON, YAML) or, for a `$ref` inside a schema that did load, at the
- * start of the document. The warning text holds the URL and the code SCHEMA_URL_NOT_ALLOWED (the libraries fix the
- * diagnostic's own code, so the stable code is in the message). The reason is also written to the console once (see
- * warnRefusedSchema). A document whose own `$schema` is refused is not validated against anything: the libraries let a
- * document's `$schema` replace the default schema, so it does not fall back to the default.
+ * A refused URL makes no request. The services answer it to the library with an empty schema, so every other check of
+ * the schema that named it still runs, and show a warning on the document for it, with the code SCHEMA_URL_NOT_ALLOWED
+ * and the URL (see SchemaRefusals). A document whose own `$schema` is refused is not validated against anything: the
+ * libraries let a document's `$schema` replace the default schema, so it does not fall back to the default. The reason
+ * is also written to the console once (see warnRefusedSchema).
  * Redirects are not followed (`redirect: 'error'`), so an allowed URL that answers 3xx fails to load. Writing the
  * redirecting host in the list does not help: write the final URL in `$schema` or `defaultSchemaUri` and list that
  * host (json.schemastore.org answers 301 to www.schemastore.org).
@@ -43,8 +42,8 @@ const SCHEMA_TIMEOUT_MS = 60_000
 export const SCHEMA_URL_NOT_ALLOWED = 'SCHEMA_URL_NOT_ALLOWED'
 
 /**
- * Thrown when a schema URL is refused, before any request. The message is shown to the user by the JSON and YAML
- * libraries as a warning on the document, so it names the URL and the code and holds no detail about the rule.
+ * Thrown when a schema URL is refused, before any request. The message is shown to the user as a warning on the
+ * document (see SchemaRefusals), so it names the URL and the code and holds no detail about the rule.
  */
 export class SchemaUrlNotAllowedError extends Error {
     readonly code = SCHEMA_URL_NOT_ALLOWED

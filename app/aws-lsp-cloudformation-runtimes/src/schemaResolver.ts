@@ -15,7 +15,8 @@ import {
  * JSON and YAML loaders, so a `$schema` written in an edited template cannot read local files or reach other hosts.
  * Only https URLs can pass that rule, so there is no file handler (a `file:` schema no longer loads), and nothing
  * loads if the default schema is not an https URL. Redirects are not followed (Node only). A refused URL is not
- * requested and is shown as a warning with the code SCHEMA_URL_NOT_ALLOWED. The draft-04 and draft-07 meta-schemas load
+ * requested: the resolver throws SchemaUrlNotAllowedError, and the JSON and YAML services answer the library with an
+ * empty schema and show a warning with the code SCHEMA_URL_NOT_ALLOWED. The draft-04 and draft-07 meta-schemas load
  * from the library's copy.
  */
 export function createJsonSchemaResolver(defaultSchemaUri: string, allowedSchemaHosts?: string[]): UriResolver {
@@ -47,8 +48,8 @@ export function createJsonSchemaResolver(defaultSchemaUri: string, allowedSchema
         // Request the canonical URL the check approved, not the raw string: the pipeline below parses it again.
         const canonicalUri = canonicalSchemaUrl(uri, defaultSchemaUri, allowedSchemaHosts)
         if (!canonicalUri) {
-            // Same result as the built-in loaders: the library shows the error as a warning on the document, and the
-            // reason is written to the console once.
+            // Same as the built-in loaders: the service turns the error into an empty schema and a warning on the
+            // document, and the reason is written to the console once.
             if (!warned) {
                 warned = true
                 console.warn(
