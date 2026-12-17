@@ -347,6 +347,29 @@ describe('ArtifactManager', () => {
                     )
                     assert.deepStrictEqual(storedFilePaths(manager, folder), [path.join(ws, 'src', 'real.ts')])
                 })
+
+                it('skips a new directory that is a symbolic link also when its URI path ends with a separator', async () => {
+                    const { ws, folder } = createTreeWithLinkedDirectory(tempDir)
+                    // A link to a folder in the workspace folder, so the real-path check accepts it
+                    fs.symlinkSync(path.join(ws, 'src'), path.join(ws, 'inlink'))
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+                    const debug = sinon.spy(logging, 'debug')
+
+                    const added = await manager.addNewDirectories([URI.file(`${ws}/inlink/`)], folder)
+                    const renamed = await manager.handleRename(
+                        folder,
+                        URI.file(path.join(ws, 'old')).toString(),
+                        URI.file(`${ws}/inlink/`).toString()
+                    )
+
+                    assert.deepStrictEqual(added, [])
+                    assert.deepStrictEqual(renamed, [])
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [])
+                    sinon.assert.calledWith(
+                        debug,
+                        `Skipped new directory ${path.join(ws, 'inlink')}: it is a symbolic link`
+                    )
+                })
             })
         }
     })

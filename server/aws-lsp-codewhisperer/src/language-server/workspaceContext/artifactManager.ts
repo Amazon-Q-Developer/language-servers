@@ -55,12 +55,14 @@ export const IGNORE_PATTERNS = [
 const matchesIgnorePatterns: (relativePath: string) => boolean = require('picomatch')(IGNORE_PATTERNS)
 
 /**
- * The URI path of `uri` as path.posix.normalize returns it: the `.` and `..` segments are resolved in the text and
- * repeated separators are removed. The lstat and real-path checks of a new file or directory and its read use this one
- * string, so that they do not resolve a `..` of the URI path in different ways.
+ * The URI path of `uri` as path.posix.normalize returns it, without a separator at the end unless the path is `/`:
+ * the `.` and `..` segments are resolved in the text and repeated separators are removed. The lstat and real-path
+ * checks of a new file or directory and its read use this one string, so that they do not resolve a `..` of the URI
+ * path in different ways. lstat follows a link whose path ends with a separator, so that separator is removed.
  */
 function normalizedUriPath(uri: URI): string {
-    return path.posix.normalize(uri.path)
+    const normalized = path.posix.normalize(uri.path)
+    return normalized.length > 1 && normalized.endsWith('/') ? normalized.slice(0, -1) : normalized
 }
 
 const IGNORE_DEPENDENCY_PATTERNS = [
