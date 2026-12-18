@@ -2968,7 +2968,7 @@ describe('AgenticChatController', () => {
                 assert.strictEqual(result.body, 'const m = 3\nconst who = "👩\u200D💻"')
             })
 
-            it('keep the text that each code reference covers', async () => {
+            it('leave a line that a code reference starts or ends inside as the model wrote it', async () => {
                 const modelBody = 'const who = "👩💻"\nconst word = "coop"\nconst m = 3'
                 const afterRestoredLine = { start: modelBody.indexOf('const m'), end: modelBody.length }
                 const insideLine = { start: modelBody.indexOf('word'), end: modelBody.indexOf('\nconst m') }

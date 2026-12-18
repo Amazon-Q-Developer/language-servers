@@ -415,7 +415,7 @@ describe('ArtifactManager', () => {
                     assert.strictEqual(manager.getLanguagesForWorkspaceFolder(folder), undefined)
                 })
 
-                it('checks and reads a new file by its URI path without the .. segments', async () => {
+                it('rejects a new file whose URI path without the .. segments has its real path outside the workspace folder', async () => {
                     const { ws, folder } = createTreeWithDotDotAfterLink(tempDir)
                     const manager = new ArtifactManager({} as Workspace, logging, [folder])
 
@@ -524,7 +524,7 @@ describe('ArtifactManager', () => {
                     assert.deepStrictEqual(storedFilePaths(manager, folder), [])
                 })
 
-                it('checks and reads a renamed file by its URI path without the .. segments', async () => {
+                it('returns no file metadata for a renamed file whose URI path without the .. segments has its real path outside the workspace folder', async () => {
                     const { ws, folder } = createTreeWithDotDotAfterLink(tempDir)
                     const manager = new ArtifactManager({} as Workspace, logging, [folder])
 

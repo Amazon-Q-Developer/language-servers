@@ -137,8 +137,8 @@ export abstract class DependencyGraph {
             subdirs.map(async subdir => {
                 const res = path.resolve(dir, subdir.name)
                 // The scan reads and copies the file that a link points to, which can be outside the workspace folder.
-                // readdir on Windows reports every reparse point as a link, such as a cloud file placeholder, which
-                // lstat reports as a file or folder
+                // readdir on Windows reports every reparse point as a link, such as a cloud file placeholder; an entry
+                // that lstat does not report as a link is kept, and a folder of that kind is not walked
                 if (subdir.isSymbolicLink() && (await isSymbolicLinkOrUnreadable(res))) {
                     this.logging.debug(
                         `Entry that readdir reports as a symbolic link left out of the files listed in ${dir}: ${res}`
