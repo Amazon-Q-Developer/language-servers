@@ -1057,6 +1057,55 @@ bld/
                 }
             })
 
+            it('fails when the real path of the project folder cannot be resolved, and names the file to scan in its warning', async () => {
+                const programPath = path.join(ws, 'App', 'Program.cs')
+                const realpathNative = fs.realpathSync.native
+                const realpathStub = Sinon.stub(fs.realpathSync, 'native').callsFake(((filePath: fs.PathLike) => {
+                    if (filePath === ws) {
+                        throw Object.assign(new Error(`ENOENT: no such file or directory, realpath '${ws}'`), {
+                            code: 'ENOENT',
+                        })
+                    }
+                    return realpathNative(filePath)
+                }) as typeof fs.realpathSync.native)
+                try {
+                    const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
+
+                    await assert.rejects(graph.generateTruncation(programPath), { message: fileToScanNotCopied })
+
+                    assert.deepStrictEqual(
+                        mockedLogging.warn.getCalls().map(call => call.args[0]),
+                        [
+                            `File ${programPath} not copied for the scan, as its real path is not below the real path of its project folder, or one of those real paths could not be resolved`,
+                        ]
+                    )
+                } finally {
+                    realpathStub.restore()
+                }
+            })
+
+            it('fails when the file to scan is below a link whose target has a .. after a linked directory', async () => {
+                // ws/linkdir links to ../other/deep, and ws/x links to linkdir/../realdir. The operating system applies
+                // the .. after linkdir to other/deep, so ws/x is other/realdir. fs.realpathSync removes linkdir/.. from
+                // the link text, so it does not resolve linkdir and gives ws/realdir.
+                const other = path.join(tempDir, 'other')
+                fs.mkdirSync(path.join(other, 'deep'), { recursive: true })
+                fs.mkdirSync(path.join(other, 'realdir'))
+                fs.writeFileSync(path.join(other, 'realdir', 'App.cs'), 'outside secret\n')
+                fs.mkdirSync(path.join(ws, 'realdir'))
+                fs.writeFileSync(path.join(ws, 'realdir', 'App.cs'), 'namespace App { class App {} }\n')
+                // Link texts as written, as path.join would remove the ..
+                fs.symlinkSync('../other/deep', path.join(ws, 'linkdir'))
+                fs.symlinkSync('linkdir/../realdir', path.join(ws, 'x'))
+                const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
+
+                await assert.rejects(graph.generateTruncation(path.join(ws, 'x', 'App.cs')), {
+                    message: fileToScanNotCopied,
+                })
+
+                assert.strictEqual(fs.existsSync((graph as any).getTruncDirPath()), false)
+            })
+
             it('takes off the totals the size and the lines of each pick of a file that is not copied', async () => {
                 const contents: Record<string, string> = {
                     'Program.cs': 'using Lib;\nusing Helpers;\nnamespace App {}\n',
