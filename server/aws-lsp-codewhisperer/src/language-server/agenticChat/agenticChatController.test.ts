@@ -3050,7 +3050,7 @@ describe('AgenticChatController', () => {
                 assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"')
             })
 
-            it('leave the body unchanged when the request has no selection', async () => {
+            it('leave the body unchanged when the request has no cursor state', async () => {
                 testFeatures.openDocument(TextDocument.create('file:///restore.ts', 'typescript', 1, selectedText))
                 generateAssistantResponseStub.callsFake(() =>
                     Promise.resolve({

@@ -244,7 +244,7 @@ describe('FsWrite Tool', function () {
                 )
             })
 
-            it('stays "File created successfully" with no debug line when no line kept such characters', async function () {
+            it('stays "File created successfully" with no debug line about characters that are not shown when no line kept such characters', async function () {
                 const changed = await createWithOutput('who = "x"\nn = 1\n', existing)
                 const plain = await createWithOutput('n = 2\n', 'n = 1\n')
 

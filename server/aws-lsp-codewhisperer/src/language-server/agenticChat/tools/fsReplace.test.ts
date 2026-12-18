@@ -569,7 +569,7 @@ describe('FsReplace Tool', function () {
                 }
             })
 
-            it('stays "File updated successfully" with no debug line when no line kept such characters', async function () {
+            it('stays "File updated successfully" with no debug line about characters that are not shown when no line kept such characters', async function () {
                 const sanitizedMatch = await replaceWithOutput('let x = "a\uFEFFb"\nnext', [
                     { oldStr: 'x = "ab"', newStr: 'x = "c"' },
                 ])
