@@ -779,7 +779,8 @@ export interface RestoredLines {
 
 /**
  * Returns a function that replaces each line of its `output` that equals the shown form of a line of `original`
- * with that original line, when exactly one distinct line of `original` has that form and the form is not blank.
+ * with that original line, when exactly one distinct line of `original` has that form and the form is not blank,
+ * that is, not empty after `trim()`.
  * The shown form of a line is its `sanitizeInput` form, except that, when `shown` is given, the first and the last
  * line of `original` take the first and the last line of `shown`. Pass as `shown` the `sanitizeInput` form of the
  * larger text at the place of `original` when `original` is cut from it, because a character just outside
