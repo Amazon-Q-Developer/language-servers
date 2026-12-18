@@ -86,6 +86,18 @@ describe('SchemaRefusals', () => {
         assert.strictEqual(await load(REFUSED), '{}')
         assert.strictEqual(refusals.diagnostics(REFUSED).length, 1)
     })
+
+    it('loads and walks a schema with a very large array of external $refs', async () => {
+        const refusals = new SchemaRefusals()
+        const anyOf = Array.from({ length: 200_000 }, (_, i) => ({ $ref: `https://schemas.example.com/s${i}.json` }))
+        anyOf.push({ $ref: REFUSED })
+        const content = JSON.stringify({ anyOf })
+        const wrapped = refusals.wrap(loader({ [ROOT]: content }))
+
+        assert.strictEqual(await wrapped(ROOT), content)
+        assert.strictEqual(await wrapped(REFUSED), '{}')
+        assert.strictEqual(refusals.diagnostics(ROOT).length, 1)
+    })
 })
 
 describe('reportRefusedDefaultSchema', () => {

@@ -52,7 +52,9 @@ function externalRefs(baseUrl: string, content: string): string[] {
     while (pending.length) {
         const node = pending.pop()
         if (Array.isArray(node)) {
-            pending.push(...node)
+            for (const item of node) {
+                pending.push(item)
+            }
         } else if (node && typeof node === 'object') {
             for (const [key, value] of Object.entries(node)) {
                 if (key === '$ref' && typeof value === 'string' && !value.startsWith('#')) {
@@ -125,7 +127,9 @@ export class SchemaRefusals {
                 }
                 continue
             }
-            pending.push(...(this.refs.get(key) ?? []))
+            for (const ref of this.refs.get(key) ?? []) {
+                pending.push(ref)
+            }
         }
         return diagnostics
     }
