@@ -105,6 +105,20 @@ describe('ArtifactManager', () => {
         fs.writeFileSync(path.join(ws, 'deep', 'src2', 'other.ts'), "export const where = 'ws/deep/src2'\n")
     }
 
+    /**
+     * Adds to a tree of createTreeWithDotDotAfterLink the folder ws/deep/lk/sub, with inside.ts, the folder outside/sub,
+     * with secret.ts, and the link ws/lk to outside. As ws/b links to ws/deep/er, the operating system reads
+     * ws/b/../lk/sub as ws/deep/lk/sub, a folder of the workspace folder. Without b/.. in the text, the path is
+     * ws/lk/sub, whose real path is outside/sub.
+     */
+    function addLinkAtDotDotAfterLink(ws: string, tempDir: string): void {
+        fs.mkdirSync(path.join(ws, 'deep', 'lk', 'sub'), { recursive: true })
+        fs.writeFileSync(path.join(ws, 'deep', 'lk', 'sub', 'inside.ts'), "export const where = 'ws/deep/lk/sub'\n")
+        fs.mkdirSync(path.join(tempDir, 'outside', 'sub'), { recursive: true })
+        fs.writeFileSync(path.join(tempDir, 'outside', 'sub', 'secret.ts'), "export const where = 'outside/sub'\n")
+        fs.symlinkSync(path.join(tempDir, 'outside'), path.join(ws, 'lk'))
+    }
+
     /** The paths of the files that `manager` stored for `folder`, in all languages */
     function storedFilePaths(manager: ArtifactManager, folder: WorkspaceFolder): string[] {
         return [...(manager.getLanguagesForWorkspaceFolder(folder)?.values() ?? [])].flatMap(files =>
@@ -362,6 +376,23 @@ describe('ArtifactManager', () => {
                     assert.deepStrictEqual(storedFilePaths(manager, folder), [path.join(ws, 'src2', 'kept.ts')])
                 })
 
+                it('skips a new directory whose URI path without the .. segments has its real path outside the workspace folder', async () => {
+                    const { ws, folder } = createTreeWithDotDotAfterLink(tempDir)
+                    // ws/b/../lk/sub is ws/lk/sub without the .. segments, and ws/deep/lk/sub for the operating system
+                    addLinkAtDotDotAfterLink(ws, tempDir)
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+                    const debug = sinon.spy(logging, 'debug')
+
+                    const result = await manager.addNewDirectories([URI.file(`${ws}/b/../lk/sub`)], folder)
+
+                    assert.deepStrictEqual(result, [])
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [])
+                    sinon.assert.calledWith(
+                        debug,
+                        `Skipped new directory ${path.join(ws, 'lk', 'sub')}: its real path is outside the workspace folder`
+                    )
+                })
+
                 it('processes a new directory whose URI path has a .. that stays in the workspace folder', async () => {
                     const { ws, folder } = createTreeWithDotDotAfterLink(tempDir)
                     const manager = new ArtifactManager({} as Workspace, logging, [folder])
@@ -450,6 +481,21 @@ describe('ArtifactManager', () => {
                     await assert.rejects(
                         manager.processNewFile(folder, URI.file(`${ws}/b/../x/secret.ts`).toString()),
                         (error: unknown) => error === 'real path outside the workspace folder'
+                    )
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [])
+                })
+
+                it('rejects a new file whose URI path without the .. segments is a symbolic link', async () => {
+                    const { ws, folder } = createTreeWithDotDotAfterLink(tempDir)
+                    // ws/b/../alias.ts is ws/alias.ts without the .. segments, a link to a file of the workspace
+                    // folder, and the file ws/deep/alias.ts for the operating system
+                    fs.symlinkSync(path.join(ws, 'src', 'real.ts'), path.join(ws, 'alias.ts'))
+                    fs.writeFileSync(path.join(ws, 'deep', 'alias.ts'), "export const where = 'ws/deep/alias.ts'\n")
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+
+                    await assert.rejects(
+                        manager.processNewFile(folder, URI.file(`${ws}/b/../alias.ts`).toString()),
+                        (error: unknown) => error === 'symbolic link'
                     )
                     assert.deepStrictEqual(storedFilePaths(manager, folder), [])
                 })
@@ -571,6 +617,27 @@ describe('ArtifactManager', () => {
                         [path.join('ws', 'src2', 'files.zip')]
                     )
                     assert.deepStrictEqual(storedFilePaths(manager, folder), [path.join(ws, 'src2', 'kept.ts')])
+                })
+
+                it('skips a directory renamed to a URI path whose real path is outside the workspace folder once the .. segments are removed', async () => {
+                    const { ws, folder } = createTreeWithDotDotAfterLink(tempDir)
+                    // ws/b/../lk/sub is ws/lk/sub without the .. segments, and ws/deep/lk/sub for the operating system
+                    addLinkAtDotDotAfterLink(ws, tempDir)
+                    const manager = new ArtifactManager({} as Workspace, logging, [folder])
+                    const debug = sinon.spy(logging, 'debug')
+
+                    const result = await manager.handleRename(
+                        folder,
+                        URI.file(path.join(ws, 'old')).toString(),
+                        URI.file(`${ws}/b/../lk/sub`).toString()
+                    )
+
+                    assert.deepStrictEqual(result, [])
+                    assert.deepStrictEqual(storedFilePaths(manager, folder), [])
+                    sinon.assert.calledWith(
+                        debug,
+                        `Skipped new directory ${path.join(ws, 'lk', 'sub')}: its real path is outside the workspace folder`
+                    )
                 })
 
                 it('returns no file metadata for a renamed file whose URI path without the .. segments has its real path outside the workspace folder', async () => {
