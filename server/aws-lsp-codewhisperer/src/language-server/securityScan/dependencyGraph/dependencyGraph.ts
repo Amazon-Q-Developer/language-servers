@@ -136,7 +136,7 @@ export abstract class DependencyGraph {
         const files = await Promise.all(
             subdirs.map(async subdir => {
                 const res = path.resolve(dir, subdir.name)
-                // The scan reads and copies the file that a link points to, which can be outside the workspace folder.
+                // The scan would read and copy the file that a link points to, which can be outside the workspace folder.
                 // readdir on Windows reports every reparse point as a link, such as a cloud file placeholder; an entry
                 // that lstat does not report as a link is kept, and a folder of that kind is not walked
                 if (subdir.isSymbolicLink() && (await isSymbolicLinkOrUnreadable(res))) {
@@ -190,8 +190,9 @@ export abstract class DependencyGraph {
     }
 
     /**
-     * copy list of file to temp dir. A file that copyFileToTmp does not copy is removed from _pickedSourceFiles, and
-     * the size and the line count recorded for it with recordAddedToTotals are taken off _totalSize and _totalLines.
+     * copy list of file to temp dir. A file for which copyFileToTmp returns false is removed from _pickedSourceFiles,
+     * and the size and the line count recorded for it with recordAddedToTotals are taken off _totalSize and
+     * _totalLines.
      */
     protected async copyFilesToTmpDir(files: Set<string> | string[], dir: string) {
         // Convert Set to an array for compatibility with Promise.all
