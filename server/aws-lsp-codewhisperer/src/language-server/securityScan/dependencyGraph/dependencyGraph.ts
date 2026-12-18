@@ -242,7 +242,7 @@ export abstract class DependencyGraph {
         // a link in the path of the folder that it is given, and the file to scan does not come from getFiles.
         if (!this.isRealPathBelow(sourceWorkspacePath, srcFilePath)) {
             this.logging.warn(
-                `File ${srcFilePath} not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved`
+                `File ${srcFilePath} not copied for the scan, as its real path is not below the real path of its project folder, or one of those real paths could not be resolved`
             )
             return false
         }

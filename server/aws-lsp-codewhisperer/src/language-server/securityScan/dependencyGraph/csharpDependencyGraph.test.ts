@@ -984,7 +984,7 @@ bld/
                     assert.deepStrictEqual(
                         logging.warn.getCalls().map(call => call.args[0]),
                         [
-                            `File ${linkPath} not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved`,
+                            `File ${linkPath} not copied for the scan, as its real path is not below the real path of its project folder, or one of those real paths could not be resolved`,
                         ]
                     )
                     assert.strictEqual(fs.existsSync((graph as any).getTruncDirPath()), false)
@@ -1049,7 +1049,7 @@ bld/
                     assert.deepStrictEqual(
                         mockedLogging.warn.getCalls().map(call => call.args[0]),
                         [
-                            `File ${mainPath} not copied for the scan, as its real path is not below the real path of its project folder, or could not be resolved`,
+                            `File ${mainPath} not copied for the scan, as its real path is not below the real path of its project folder, or one of those real paths could not be resolved`,
                         ]
                     )
                 } finally {
