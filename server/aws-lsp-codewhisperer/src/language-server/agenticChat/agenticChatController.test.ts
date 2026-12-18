@@ -2821,6 +2821,314 @@ describe('AgenticChatController', () => {
             assert.strictEqual(userInputMessage?.userInputMessageContext?.editorState?.document?.text, 'const a = 1\n')
         })
 
+        describe('lines that the model returns unchanged', () => {
+            const selectedText = 'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\nconst n = 1\nconst m = 2\n'
+
+            async function runInlineChat(
+                chunks: (string | ChatResponseStream)[],
+                partialResultToken?: number,
+                cursorState: ({ position: Position } | { range: { start: Position; end: Position } })[] = [
+                    { range: { start: { line: 1, character: 3 }, end: { line: 4, character: 2 } } },
+                ]
+            ) {
+                testFeatures.openDocument(
+                    TextDocument.create('file:///restore.ts', 'typescript', 1, `before\n${selectedText}after\n`)
+                )
+                generateAssistantResponseStub.callsFake(() =>
+                    Promise.resolve({
+                        $metadata: { requestId: mockMessageId },
+                        generateAssistantResponseResponse: createIterableResponse(
+                            chunks.map(chunk =>
+                                typeof chunk === 'string' ? { assistantResponseEvent: { content: chunk } } : chunk
+                            )
+                        ),
+                    })
+                )
+                return chatController.onInlineChatPrompt(
+                    {
+                        prompt: { prompt: 'Change m' },
+                        textDocument: { uri: 'file:///restore.ts' },
+                        cursorState,
+                        partialResultToken,
+                    },
+                    mockCancellationToken
+                )
+            }
+
+            it('keep their invisible characters only from the line of a cursor position', async () => {
+                const result = await runInlineChat(['const who = "👩💻"\nconst word = "coop"'], undefined, [
+                    { position: { line: 2, character: 3 } },
+                ])
+
+                assert.ok(!(result instanceof ResponseError))
+                assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"\nconst word = "co\u00ADop"')
+            })
+
+            it('keep their invisible characters, and changed lines get none', async () => {
+                const result = await runInlineChat([
+                    'const who = "👩💻"\nconst word = "coop"\n',
+                    'const word2 = "coop"\nconst n = 1\nconst m = 3',
+                ])
+
+                const userInputMessage = (
+                    generateAssistantResponseStub.firstCall.firstArg as GenerateAssistantResponseCommandInput
+                ).conversationState?.currentMessage?.userInputMessage
+                const sentText = userInputMessage?.userInputMessageContext?.editorState?.document?.text
+                assert.ok(typeof sentText === 'string', 'the request has the document text')
+                assert.ok(!sentText.includes('\u00AD'))
+                assert.ok(!(result instanceof ResponseError))
+                assert.strictEqual(
+                    (result as InlineChatResult).body,
+                    'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\nconst word2 = "coop"\nconst n = 1\nconst m = 3'
+                )
+            })
+
+            it('keep their invisible characters in the partial results', async () => {
+                await runInlineChat(['const who = "👩💻"\n', 'const word = "coop"\nconst m = 3'], 1)
+
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, [
+                    'const who = "👩\u200D💻"\n',
+                    'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\nconst m = 3',
+                ])
+            })
+
+            it('keep their invisible characters in a partial result only once a line break follows the line', async () => {
+                const result = (await runInlineChat(
+                    ['const n = 1\nconst who = "👩💻"', '\nconst m = 3'],
+                    1
+                )) as InlineChatResult
+
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, [
+                    'const n = 1\nconst who = "👩💻"',
+                    'const n = 1\nconst who = "👩\u200D💻"\nconst m = 3',
+                ])
+                assert.strictEqual(result.body, 'const n = 1\nconst who = "👩\u200D💻"\nconst m = 3')
+            })
+
+            for (const [name, lineBreak] of [
+                ['\\r\\n', '\r\n'],
+                ['\\r', '\r'],
+            ]) {
+                it(`keep their invisible characters in a partial result whose last line break is ${name}`, async () => {
+                    await runInlineChat([`const who = "👩💻"${lineBreak}`, 'const m = 3'], 1)
+
+                    const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                        .getCalls()
+                        .map(call => call.args[2].body)
+                    assert.deepStrictEqual(bodies, [
+                        `const who = "👩\u200D💻"${lineBreak}`,
+                        `const who = "👩\u200D💻"${lineBreak}const m = 3`,
+                    ])
+                })
+            }
+
+            it('handle a partial result with a line of 100,000 characters before its last line break in under 2 s', async () => {
+                const longLine = 'x'.repeat(100_000)
+                const start = process.hrtime.bigint()
+                const result = (await runInlineChat(
+                    [`${longLine}\nconst who = "👩💻"`, '\nconst m = 3'],
+                    1
+                )) as InlineChatResult
+                const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6
+
+                assert.ok(elapsedMs < 2000, `the inline chat took ${elapsedMs.toFixed(1)} ms`)
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, [
+                    `${longLine}\nconst who = "👩💻"`,
+                    `${longLine}\nconst who = "👩\u200D💻"\nconst m = 3`,
+                ])
+                assert.strictEqual(result.body, `${longLine}\nconst who = "👩\u200D💻"\nconst m = 3`)
+            })
+
+            it('leave a partial last line as the model wrote it when the next text continues it', async () => {
+                const result = (await runInlineChat(['const who = "👩💻"', ' + 1\n'], 1)) as InlineChatResult
+
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, ['const who = "👩💻"', 'const who = "👩💻" + 1\n'])
+                assert.strictEqual(result.body, 'const who = "👩💻" + 1\n')
+            })
+
+            it('restore the last line of the final result when no line break follows it', async () => {
+                const result = (await runInlineChat(['const m = 3\n', 'const who = "👩💻"'], 1)) as InlineChatResult
+
+                const bodies = (testFeatures.lsp.sendProgress as sinon.SinonStub)
+                    .getCalls()
+                    .map(call => call.args[2].body)
+                assert.deepStrictEqual(bodies, ['const m = 3\n', 'const m = 3\nconst who = "👩💻"'])
+                assert.strictEqual(result.body, 'const m = 3\nconst who = "👩\u200D💻"')
+            })
+
+            it('leave a line that a code reference starts inside as the model wrote it', async () => {
+                const modelBody = 'const who = "👩💻"\nconst word = "coop"\nconst m = 3'
+                const afterRestoredLine = { start: modelBody.indexOf('const m'), end: modelBody.length }
+                const insideLine = { start: modelBody.indexOf('word'), end: modelBody.indexOf('\nconst m') }
+                const references = [afterRestoredLine, insideLine, undefined].map(recommendationContentSpan => ({
+                    licenseName: 'MIT',
+                    repository: 'example',
+                    recommendationContentSpan,
+                }))
+
+                const result = (await runInlineChat(
+                    [
+                        'const who = "👩💻"\nconst word = "coop"\n',
+                        { codeReferenceEvent: { references } },
+                        'const m = 3',
+                    ],
+                    1
+                )) as InlineChatResult
+
+                // The first line is restored; the line that a reference starts inside is left as the model wrote it
+                assert.strictEqual(result.body, 'const who = "👩\u200D💻"\nconst word = "coop"\nconst m = 3')
+                // A reference without a span stays without one
+                const covered = (chatResult: InlineChatResult) =>
+                    chatResult.codeReference?.map(({ recommendationContentSpan: span }) =>
+                        span ? chatResult.body?.slice(span.start, span.end) : span
+                    )
+                assert.deepStrictEqual(covered(result), ['const m = 3', 'word = "coop"', undefined])
+                const progress = (testFeatures.lsp.sendProgress as sinon.SinonStub).getCalls().map(call => call.args[2])
+                // The second line keeps its invisible characters until the reference that starts inside it arrives.
+                // From then on it is left as the model wrote it, so the client sees that line change.
+                assert.deepStrictEqual(
+                    progress.map(chatResult => chatResult.body),
+                    [
+                        'const who = "👩\u200D💻"\nconst word = "co\u00ADop"\n',
+                        'const who = "👩\u200D💻"\nconst word = "coop"\n',
+                        'const who = "👩\u200D💻"\nconst word = "coop"\nconst m = 3',
+                    ]
+                )
+                assert.deepStrictEqual(covered(progress[progress.length - 1]), [
+                    'const m = 3',
+                    'word = "coop"',
+                    undefined,
+                ])
+            })
+
+            it('leave a line that a code reference ends inside as the model wrote it', async () => {
+                const modelBody = 'const who = "👩💻"\nconst word = "coop"\nconst m = 3'
+                // The span starts at the start of the first line, which is not inside it, and ends inside it
+                const endsInsideLine = { start: 0, end: modelBody.indexOf('"👩') }
+                const references = [
+                    { licenseName: 'MIT', repository: 'example', recommendationContentSpan: endsInsideLine },
+                ]
+
+                const result = (await runInlineChat(
+                    [
+                        'const who = "👩💻"\nconst word = "coop"\n',
+                        { codeReferenceEvent: { references } },
+                        'const m = 3',
+                    ],
+                    1
+                )) as InlineChatResult
+
+                // The first line is left as the model wrote it; the second line is restored
+                assert.strictEqual(result.body, 'const who = "👩💻"\nconst word = "co\u00ADop"\nconst m = 3')
+                assert.deepStrictEqual(
+                    result.codeReference?.map(({ recommendationContentSpan: span }) =>
+                        span ? result.body?.slice(span.start, span.end) : span
+                    ),
+                    ['const who = ']
+                )
+            })
+
+            it('leave the body unchanged when the selection cannot be read', async () => {
+                ;(testFeatures.workspace.getTextDocument as sinon.SinonStub)
+                    .onSecondCall()
+                    .rejects(new Error('read failed'))
+
+                const result = await runInlineChat(['const who = "👩💻"'])
+
+                assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"')
+            })
+
+            it('leave the body unchanged when the request has no cursor state', async () => {
+                testFeatures.openDocument(TextDocument.create('file:///restore.ts', 'typescript', 1, selectedText))
+                generateAssistantResponseStub.callsFake(() =>
+                    Promise.resolve({
+                        $metadata: { requestId: mockMessageId },
+                        generateAssistantResponseResponse: createIterableResponse([
+                            { assistantResponseEvent: { content: 'const who = "👩💻"' } },
+                        ]),
+                    })
+                )
+
+                const result = await chatController.onInlineChatPrompt(
+                    { prompt: { prompt: 'Change m' }, textDocument: { uri: 'file:///restore.ts' } },
+                    mockCancellationToken
+                )
+
+                assert.strictEqual((result as InlineChatResult).body, 'const who = "👩💻"')
+                // Only the trigger context reads the document, and nothing logs a failed selection read
+                sinon.assert.calledOnce(testFeatures.workspace.getTextDocument as sinon.SinonStub)
+                sinon.assert.neverCalledWithMatch(
+                    testFeatures.logging.log as sinon.SinonStub,
+                    sinon.match('inline chat selection')
+                )
+            })
+
+            it('keep their invisible characters from a selection that ends at the start of a line, without that line', async () => {
+                testFeatures.openDocument(
+                    TextDocument.create(
+                        'file:///end.py',
+                        'python',
+                        1,
+                        'before\nx = "a\u200Bb"\ny = 1\nx = "a\u200Cb"\nafter\n'
+                    )
+                )
+                generateAssistantResponseStub.callsFake(() =>
+                    Promise.resolve({
+                        $metadata: { requestId: mockMessageId },
+                        generateAssistantResponseResponse: createIterableResponse([
+                            { assistantResponseEvent: { content: 'x = "ab"\ny = 2' } },
+                        ]),
+                    })
+                )
+
+                for (const [end, body] of [
+                    // Line 3 is not selected, and its shown form is that of line 1
+                    [{ line: 3, character: 0 }, 'x = "a\u200Bb"\ny = 2'],
+                    // Line 3 is selected, so two selected lines have that shown form
+                    [{ line: 3, character: 1 }, 'x = "ab"\ny = 2'],
+                    // An empty selection reads its line, as a cursor position does
+                    [{ line: 1, character: 0 }, 'x = "a\u200Bb"\ny = 2'],
+                ] as const) {
+                    const result = await chatController.onInlineChatPrompt(
+                        {
+                            prompt: { prompt: 'Change y' },
+                            textDocument: { uri: 'file:///end.py' },
+                            cursorState: [{ range: { start: { line: 1, character: 0 }, end } }],
+                        },
+                        mockCancellationToken
+                    )
+
+                    assert.strictEqual((result as InlineChatResult).body, body, `selection end ${JSON.stringify(end)}`)
+                }
+            })
+
+            it('need no restorer when the selection has no invisible characters', async () => {
+                const restorer = sinon.spy(sharedUtils, 'createLineRestorer')
+
+                const result = await runInlineChat(['const n = 1\nconst m = 3'], 1, [
+                    { range: { start: { line: 3, character: 0 }, end: { line: 4, character: 11 } } },
+                ])
+
+                assert.strictEqual((result as InlineChatResult).body, 'const n = 1\nconst m = 3')
+                sinon.assert.notCalled(restorer)
+                // A selection with such characters gets one
+                await runInlineChat(['const who = "👩💻"'])
+                sinon.assert.calledOnce(restorer)
+            })
+        })
+
         describe('#extractDocumentContext', () => {
             const typescriptDocument = TextDocument.create('file:///test.ts', 'typescript', 1, 'test')
             let extractDocumentContextStub: sinon.SinonStub

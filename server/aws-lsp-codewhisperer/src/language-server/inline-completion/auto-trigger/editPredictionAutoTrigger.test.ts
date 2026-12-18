@@ -8,10 +8,12 @@ import * as sinon from 'sinon'
 import { EditClassifier, editPredictionAutoTrigger } from './editPredictionAutoTrigger'
 import { EditPredictionConfigManager } from './editPredictionConfig'
 import { ClientFileContextClss, FileContext, getFileContext } from '../../../shared/codeWhispererService'
+import { CodewhispererLanguage } from '../../../shared/languageDetection'
 import { Logging, Position } from '@aws/language-server-runtimes/server-interface'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { CursorTracker } from '../tracker/cursorTracker'
 import { RecentEditTracker } from '../tracker/codeEditTracker'
+import { inferTriggerChar } from '../utils/triggerUtils'
 import { TestScenarios, EditTrackingScenarios, splitCodeAtPosition } from './EditPredictionAutoTriggerTestConstants'
 
 // Debug logger for tests
@@ -841,6 +843,259 @@ LIMIT 10;`
 
             const actual = sut.score().toPrecision(4)
             assert.strictEqual(actual, '0.4031')
+        })
+    })
+
+    describe('logging of the features', function () {
+        it('logs lengths in place of the text of the current line and of the recent edits', function () {
+            const marker = 'LOGGED_TEXT_MARKER'
+            const currentLine = `    String line = "${marker}-line"`
+            const document = TextDocument.create(
+                'file:///test.java',
+                'java',
+                1,
+                `class A {\n    String key = "${marker}-left";\n${currentLine} + x;\n    String other = "${marker}-right";\n}`
+            )
+            const fileContext = new ClientFileContextClss({
+                textDocument: document,
+                position: Position.create(2, currentLine.length),
+                inferredLanguageId: 'java',
+                workspaceFolder: undefined,
+            })
+            const newestEdit = `--- file:///test.java\n+++ file:///test.java\n@@ -2 +2 @@\n-    String key;\n+    String key = "${marker}-newest-edit";`
+            const oldestEdit = `--- file:///test.java\n+++ file:///test.java\n@@ -3 +3 @@\n-    String line;\n+    String line = "${marker}-oldest-edit";`
+            const logging = {
+                error: sinon.stub(),
+                warn: sinon.stub(),
+                info: sinon.stub(),
+                log: sinon.stub(),
+                debug: sinon.stub(),
+            }
+
+            new EditClassifier(
+                {
+                    fileContext,
+                    triggerChar: '"',
+                    recentEdits: {
+                        isUtg: false,
+                        isProcessTimeout: false,
+                        supplementalContextItems: [
+                            { filePath: 'file:///test.java', content: newestEdit },
+                            { filePath: 'file:///test.java', content: oldestEdit },
+                        ],
+                        contentsLength: 0,
+                        latency: 0,
+                        strategy: 'recentEdits',
+                    },
+                    recentDecisions: ['Accept', 'Reject'],
+                },
+                logging
+            )
+
+            assert.strictEqual(fileContext.leftContextAtCurLine, currentLine)
+            const loggedLines = Object.values(logging).flatMap(stub =>
+                stub.getCalls().map(call => call.args.map(String).join(' '))
+            )
+            assert.strictEqual(loggedLines.length, 1)
+            for (const line of loggedLines) {
+                assert.ok(!line.includes(marker), `A log line holds file text: ${line}`)
+            }
+            const [featuresLine] = loggedLines
+            const editNumbers = EditClassifier.processEditHistory(oldestEdit)
+            for (const expected of [
+                `lastLineFileContextLength: ${currentLine.length}\n`,
+                `\n${JSON.stringify(['Accept', 'Reject'])}\n`,
+                `recent edits: 2\n`,
+                `@@raw oldest edit length@@\n${oldestEdit.length}\n`,
+                `@@raw numbers@@\n${JSON.stringify(editNumbers, undefined, 2)}\n`,
+                `@@normalized numbers@@\n${JSON.stringify(EditClassifier.normalizedRecentEdit(editNumbers), undefined, 2)}\n`,
+                `@@edit lengths@@\n${newestEdit.length},${oldestEdit.length}`,
+            ]) {
+                assert.ok(featuresLine.includes(expected), `The log line does not hold ${JSON.stringify(expected)}`)
+            }
+        })
+
+        it('logs that there is no recent edit, and scores, when the list of recent edits is empty', function () {
+            const document = TextDocument.create('file:///test.java', 'java', 1, 'class A {\n    int x = 1;\n}')
+            const fileContext = new ClientFileContextClss({
+                textDocument: document,
+                position: Position.create(1, '    int x = 1;'.length),
+                inferredLanguageId: 'java',
+                workspaceFolder: undefined,
+            })
+            const logging = {
+                error: sinon.stub(),
+                warn: sinon.stub(),
+                info: sinon.stub(),
+                log: sinon.stub(),
+                debug: sinon.stub(),
+            }
+
+            let classifier!: EditClassifier
+            assert.doesNotThrow(() => {
+                classifier = new EditClassifier(
+                    {
+                        fileContext,
+                        triggerChar: ';',
+                        recentEdits: {
+                            isUtg: false,
+                            isProcessTimeout: false,
+                            supplementalContextItems: [],
+                            contentsLength: 0,
+                            latency: 0,
+                            strategy: 'recentEdits',
+                        },
+                        recentDecisions: [],
+                    },
+                    logging
+                )
+            })
+
+            const loggedLines = Object.values(logging).flatMap(stub =>
+                stub.getCalls().map(call => call.args.map(String).join(' '))
+            )
+            assert.strictEqual(loggedLines.length, 1)
+            assert.ok(loggedLines[0].includes('recent edits: 0\n@@raw oldest edit length@@\nnone\n'), loggedLines[0])
+            const { score } = classifier.shouldTriggerEdits()
+            assert.ok(Number.isFinite(score), `The score is ${score}`)
+        })
+
+        /**
+         * Calls inferTriggerChar for a document change that inserts `insertedText`, then the EditClassifier constructor
+         * and shouldTriggerEdits, which runs score, in the order that the edit completion handler calls them. The cursor
+         * is at the end of `leftContent`, and the inferred language id is `languageId`. Returns the trigger text, every
+         * logged line, the features of the line that score logs and the score.
+         */
+        function scoreAndLog(leftContent: string, insertedText: string, languageId: CodewhispererLanguage = 'java') {
+            const leftLines = leftContent.split('\n')
+            const document = TextDocument.create('file:///test.java', 'java', 1, `${leftContent}\n}`)
+            const fileContext = new ClientFileContextClss({
+                textDocument: document,
+                position: Position.create(leftLines.length - 1, leftLines[leftLines.length - 1].length),
+                inferredLanguageId: languageId,
+                workspaceFolder: undefined,
+            })
+            assert.strictEqual(fileContext.leftFileContent, leftContent)
+            const triggerChar = inferTriggerChar(fileContext, {
+                textDocument: { uri: document.uri, version: 2 },
+                contentChanges: [{ text: insertedText }],
+            })
+            const logging = {
+                error: sinon.stub(),
+                warn: sinon.stub(),
+                info: sinon.stub(),
+                log: sinon.stub(),
+                debug: sinon.stub(),
+            }
+
+            const { score } = new EditClassifier(
+                {
+                    fileContext,
+                    triggerChar,
+                    recentEdits: {
+                        isUtg: false,
+                        isProcessTimeout: false,
+                        supplementalContextItems: [
+                            {
+                                filePath: document.uri,
+                                content: `--- file:///test.java\n+++ file:///test.java\n@@ -1 +1 @@\n-class B {\n+class A {`,
+                            },
+                        ],
+                        contentsLength: 0,
+                        latency: 0,
+                        strategy: 'recentEdits',
+                    },
+                    recentDecisions: [],
+                },
+                logging
+            ).shouldTriggerEdits()
+
+            const loggedLines = Object.values(logging).flatMap(stub =>
+                stub.getCalls().map(call => call.args.map(String).join(' '))
+            )
+            const scoreLines = loggedLines.filter(line => line.startsWith('classifier:'))
+            assert.strictEqual(scoreLines.length, 1)
+            const features = JSON.parse(
+                scoreLines[0].split('@@features@@')[1].split('@@linear combination of features@@')[0]
+            )
+            return { triggerChar, loggedLines, features, score }
+        }
+
+        it('logs the length in place of a keyword or a trigger text that is not a key of its coefficient table', function () {
+            const keywordMarker = 'KEYWORDMARKER'
+            const insertedText = 'pasted INSERTEDMARKER text'
+
+            const { triggerChar, loggedLines, features } = scoreAndLog(
+                `class A {\n    int x = ${keywordMarker}`,
+                insertedText
+            )
+
+            // The whole inserted text is the trigger text
+            assert.strictEqual(triggerChar, insertedText)
+            for (const line of loggedLines) {
+                assert.ok(!line.includes(keywordMarker), `A log line holds the keyword: ${line}`)
+                assert.ok(!line.includes('INSERTEDMARKER'), `A log line holds the trigger text: ${line}`)
+            }
+            assert.deepStrictEqual(features.keyword, { length: keywordMarker.length })
+            assert.deepStrictEqual(features.lastCharacter, { length: insertedText.length })
+            // The same features, in the same order
+            assert.deepStrictEqual(Object.keys(features), [
+                'lastCharacter',
+                'lastLineLength',
+                'leftContextLineCount',
+                'rightContextLineCount',
+                'normalizedEditHistory',
+                'language',
+                'userAR',
+                'keyword',
+            ])
+        })
+
+        it('logs a keyword and a trigger character that are keys of their coefficient tables', function () {
+            const { triggerChar, features } = scoreAndLog('class A {\n    int f() {\n        return', '(')
+
+            assert.strictEqual(triggerChar, '(')
+            assert.strictEqual(features.keyword, 'return')
+            assert.strictEqual(features.lastCharacter, '(')
+        })
+
+        it('logs the length of a keyword or a trigger text that is an inherited object property, such as constructor, and scores it like an unknown name', function () {
+            const { triggerChar, features, score } = scoreAndLog('class A {\n    constructor', 'toString')
+
+            assert.strictEqual(triggerChar, 'toString')
+            assert.deepStrictEqual(features.keyword, { length: 'constructor'.length })
+            assert.deepStrictEqual(features.lastCharacter, { length: 'toString'.length })
+            assert.ok(Number.isFinite(score), `The score is ${score}`)
+            // A keyword and a trigger text of the same lengths that are keys of no coefficient table
+            const unknownNames = scoreAndLog(
+                `class A {\n    ${'x'.repeat('constructor'.length)}`,
+                'x'.repeat('toString'.length)
+            )
+            assert.strictEqual(score, unknownNames.score)
+
+            const valueOf = scoreAndLog('class A {\n    String.valueOf', '(')
+            assert.ok(Number.isFinite(valueOf.score), `The score of valueOf is ${valueOf.score}`)
+            const unknownKeyword = scoreAndLog(`class A {\n    String.${'x'.repeat('valueOf'.length)}`, '(')
+            assert.strictEqual(valueOf.score, unknownKeyword.score)
+        })
+
+        it('scores a name that Object.prototype defines, as a keyword, a trigger text or a language, like an unknown name of the same length', function () {
+            const names = Object.getOwnPropertyNames(Object.prototype)
+            assert.ok(names.includes('valueOf'))
+            const scoreOf = {
+                keyword: (name: string) => scoreAndLog(`class A {\n    String.${name}`, '(').score,
+                'trigger text': (name: string) => scoreAndLog('class A {\n    int x = 1;', name).score,
+                language: (name: string) =>
+                    scoreAndLog('class A {\n    int x = 1;', ';', name as CodewhispererLanguage).score,
+            }
+
+            for (const name of names) {
+                for (const [feature, scoreAs] of Object.entries(scoreOf)) {
+                    const score = scoreAs(name)
+                    assert.ok(Number.isFinite(score), `The ${feature} ${name} scores ${score}`)
+                    assert.strictEqual(score, scoreAs('x'.repeat(name.length)), `The ${feature} ${name}`)
+                }
+            }
         })
     })
 })

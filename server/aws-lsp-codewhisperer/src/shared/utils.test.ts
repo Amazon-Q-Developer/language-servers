@@ -28,7 +28,10 @@ import {
     getClientName,
     restorePropertyNames,
     sanitizeInput,
+    sanitizeInputWithOffsets,
+    hasRemovedCharacters,
     sanitizeRequestInput,
+    createLineRestorer,
     isUsingIAMAuth,
     getBearerTokenFromProviderWithType,
     sanitizeLogInput,
@@ -1355,6 +1358,165 @@ describe('restorePropertyNames', () => {
         const schema = { anyOf: [...Array(200_000).fill(repeated), 1, { properties: { 'na\u200Cme': {} } }] }
 
         assert.strictEqual(restorePropertyNames(input, schema), input)
+    })
+})
+
+describe('sanitizeInputWithOffsets', () => {
+    const originalOffsets = (sanitized: string, toOriginal: (offset: number) => number) =>
+        Array.from({ length: sanitized.length }, (_, i) => toOriginal(i))
+
+    it('returns the sanitizeInput text and the original offset of each unit', () => {
+        const input = 'a\u200Bb\u{1F600}\uFE0F\u{E0041}c'
+
+        const { sanitized, toOriginal } = sanitizeInputWithOffsets(input)
+
+        assert.strictEqual(sanitized, 'ab\u{1F600}\uFE0Fc')
+        assert.deepStrictEqual(originalOffsets(sanitized, toOriginal), [0, 2, 3, 4, 5, 8])
+    })
+
+    it('maps offsets after several runs of removed characters, adjacent ones included', () => {
+        const input = '\u200B\u200Ca\u{E0041}\u00ADbc\u200Bd\uFEFF'
+
+        const { sanitized, toOriginal } = sanitizeInputWithOffsets(input)
+
+        assert.strictEqual(sanitized, 'abcd')
+        assert.deepStrictEqual(originalOffsets(sanitized, toOriginal), [2, 6, 7, 9])
+    })
+
+    it('returns the same text as sanitizeInput', () => {
+        const inputs = [
+            '',
+            'plain text',
+            '\uFEFFstart',
+            'end\u200C',
+            '\u{1F469}\u200D\u{1F4BB}',
+            '1\uFE0F\u20E3 a\uFE0F',
+            '\u26A0\uFE0F\uFE0F',
+            '\u845B\u{E0100} co\u00ADop 10\u202Fkm',
+            '\u{E0001}\u{E0041}\u{E007F}\u2028\uFFFC\uFFFD',
+        ]
+        for (const input of inputs) {
+            const { sanitized, toOriginal } = sanitizeInputWithOffsets(input)
+            assert.strictEqual(sanitized, sanitizeInput(input), JSON.stringify(input))
+            const offsets = originalOffsets(sanitized, toOriginal)
+            assert.strictEqual(offsets.map(offset => input[offset]).join(''), sanitized)
+            assert.ok(
+                offsets.every((offset, i) => i === 0 || offset > offsets[i - 1]),
+                JSON.stringify(input)
+            )
+            assert.strictEqual(hasRemovedCharacters(input), sanitizeInput(input) !== input, JSON.stringify(input))
+        }
+    })
+})
+
+describe('hasRemovedCharacters', () => {
+    it('is false for a kept emoji presentation selector and true for a removed one', () => {
+        assert.strictEqual(hasRemovedCharacters('plain'), false)
+        assert.strictEqual(hasRemovedCharacters('\u26A0\uFE0F'), false)
+        assert.strictEqual(hasRemovedCharacters('\u26A0\uFE0F\uFE0F'), true)
+        assert.strictEqual(hasRemovedCharacters('a\uFE0F'), true)
+    })
+})
+
+describe('the text of createLineRestorer', () => {
+    const original = 'const who = "\u{1F469}\u200D\u{1F4BB}"\r\nconst word = "co\u00ADop"\r\nconst n = 1\r\n'
+    const restoreText = (output: string, from: string) => createLineRestorer(from)(output).text
+
+    it('restores the invisible characters of lines that are unchanged', () => {
+        const output = 'const who = "\u{1F469}\u{1F4BB}"\nconst word = "coop"\n'
+
+        assert.strictEqual(
+            restoreText(output, original),
+            'const who = "\u{1F469}\u200D\u{1F4BB}"\nconst word = "co\u00ADop"\n'
+        )
+    })
+
+    it('inserts nothing in changed lines and leaves lines without invisible characters as they are', () => {
+        const output = 'const who = "\u{1F469}\u{1F4BB}!"\nconst words = "coop"\nconst n = 1'
+
+        assert.strictEqual(restoreText(output, original), output)
+    })
+
+    it('leaves a line as it is when two different original lines have its sanitized form', () => {
+        const output = 'x = "ab"\n'
+
+        assert.strictEqual(restoreText(output, 'x = "a\u200Bb"\nx = "a\u200Cb"\n'), output)
+        assert.strictEqual(restoreText(output, 'x = "a\u200Bb"\nx = "ab"\n'), output)
+        assert.strictEqual(restoreText(output, 'x = "a\u200Bb"\nx = "a\u200Bb"\n'), 'x = "a\u200Bb"\n')
+    })
+
+    it('leaves blank lines as they are', () => {
+        const output = 'a\n\n  \nb'
+
+        assert.strictEqual(restoreText(output, 'a\n\u200B\n  \u00AD\nb'), output)
+    })
+})
+
+describe('createLineRestorer', () => {
+    const restore = createLineRestorer('const who = "\u{1F469}\u200D\u{1F4BB}"\nconst word = "co\u00ADop"\n')
+    const output = 'const who = "\u{1F469}\u{1F4BB}"\nconst word = "coop"\nend'
+
+    it('maps each offset after a restored line by the length that the line gained', () => {
+        const { text, shift } = restore(output)
+
+        assert.strictEqual(text, 'const who = "\u{1F469}\u200D\u{1F4BB}"\nconst word = "co\u00ADop"\nend')
+        const endOffset = output.indexOf('end')
+        assert.strictEqual(text.slice(shift(endOffset), shift(output.length)), 'end')
+        assert.strictEqual(shift(0), 0)
+        // An offset at the end of a restored line moves with it
+        const firstLineEnd = output.indexOf('\n')
+        assert.strictEqual(text.slice(0, shift(firstLineEnd)), 'const who = "\u{1F469}\u200D\u{1F4BB}"')
+    })
+
+    it('leaves a line as it is when a kept offset falls inside it, and still restores the other lines', () => {
+        const insideSecondLine = output.indexOf('word')
+        const { text, shift } = restore(output, [insideSecondLine, output.length])
+
+        assert.strictEqual(text, 'const who = "\u{1F469}\u200D\u{1F4BB}"\nconst word = "coop"\nend')
+        assert.strictEqual(text.slice(shift(insideSecondLine), shift(output.length)), 'word = "coop"\nend')
+    })
+
+    it('restores a line that a kept offset starts or ends at', () => {
+        const secondLineStart = output.indexOf('const word')
+        const secondLineEnd = output.lastIndexOf('\n')
+        const { text, shift } = restore(output, [secondLineStart, secondLineEnd])
+
+        assert.strictEqual(text.slice(shift(secondLineStart), shift(secondLineEnd)), 'const word = "co\u00ADop"')
+    })
+
+    it('can be applied to several outputs', () => {
+        assert.strictEqual(restore('const word = "coop"').text, 'const word = "co\u00ADop"')
+        assert.strictEqual(restore('x').text, 'x')
+        assert.strictEqual(restore('const word = "coop"').text, 'const word = "co\u00ADop"')
+    })
+
+    it('lists the 1-based numbers of the output lines that it changed', () => {
+        const restoreMixed = createLineRestorer('a\u200Bb\nplain\n')
+
+        assert.deepStrictEqual(restoreMixed('plain\r\nab\r\nab\r\nx').restoredLines, [2, 3])
+        assert.deepStrictEqual(restoreMixed('ab\rplain\rab\n').restoredLines, [1, 3])
+        assert.deepStrictEqual(restoreMixed('plain\nx').restoredLines, [])
+        assert.deepStrictEqual(restore(output, [output.indexOf('word')]).restoredLines, [1])
+    })
+
+    it('uses the first and the last line of shown as the shown forms of those lines', () => {
+        // Alone, the leading U+FE0F is removed; in the larger text it belongs to an emoji before it
+        const cut = '\uFE0F\u200Babc\nx = a\u200Bb'
+
+        assert.strictEqual(createLineRestorer(cut)('abc').text, '\uFE0F\u200Babc')
+        assert.strictEqual(createLineRestorer(cut, '\uFE0Fabc\nx = ab')('abc\nx = ab').text, 'abc\nx = a\u200Bb')
+        assert.strictEqual(createLineRestorer(cut, '\uFE0Fabc\nx = ab')('\uFE0Fabc').text, '\uFE0F\u200Babc')
+        // Alone, the trailing U+FE0F is removed; in the larger text a U+20E3 after it makes it part of a keycap
+        assert.strictEqual(createLineRestorer('a\u200Bb\nc 1\uFE0F', 'ab\nc 1\uFE0F')('ab\nc 1').text, 'a\u200Bb\nc 1')
+    })
+
+    it('pairs the first and the last line also when the original has more lines than shown', () => {
+        // The U+200B between \r and \n splits that line break in the original text only
+        assert.strictEqual(createLineRestorer('y\r\u200B\na\u200Bb', 'y\r\nab')('ab').text, 'a\u200Bb')
+        assert.strictEqual(
+            createLineRestorer('\uFE0F\u200Babc\r\u200B\nd', '\uFE0Fabc\r\nd')('abc\r\nd').text,
+            'abc\r\nd'
+        )
     })
 })
 

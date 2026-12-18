@@ -1,6 +1,7 @@
 import { Logging, Workspace } from '@aws/language-server-runtimes/server-interface'
 import { gitIgnoreFilterUtils } from '@aws/lsp-core'
 import * as admZip from 'adm-zip'
+import * as fs from 'fs'
 import * as path from 'path'
 import * as CodeWhispererConstants from './constants'
 
@@ -12,6 +13,27 @@ export interface Truncation {
     buildPayloadSizeInBytes: number
     zipFileSizeInBytes: number
     lines: number
+}
+
+/**
+ * The path of `filePath` relative to `folderPath` as path.relative returns it, which is '' for `folderPath` itself, or
+ * undefined when `filePath` is neither `folderPath` nor a path below it
+ */
+function relativePathWithin(folderPath: string, filePath: string): string | undefined {
+    const relativePath = path.relative(folderPath, filePath)
+    if (relativePath === '..' || relativePath.startsWith('..' + path.sep) || path.isAbsolute(relativePath)) {
+        return undefined
+    }
+    return relativePath
+}
+
+/** Whether fs.promises.lstat reports `filePath` as a symbolic link, or cannot read it */
+async function isSymbolicLinkOrUnreadable(filePath: string): Promise<boolean> {
+    try {
+        return (await fs.promises.lstat(filePath)).isSymbolicLink()
+    } catch {
+        return true
+    }
 }
 
 /**
@@ -29,6 +51,8 @@ export abstract class DependencyGraph {
     protected _tmpDir = ''
     protected _truncDir = ''
     protected _totalLines = 0
+    // The size and the line count that recordAddedToTotals recorded for each picked file
+    private _addedToTotals = new Map<string, { size: number; lines: number }>()
     protected logging: Logging
     protected _workspaceFolderPath: string
 
@@ -61,7 +85,7 @@ export abstract class DependencyGraph {
         if (workspaceFolder) {
             return workspaceFolder.uri
         }
-        if (uri.includes(this._workspaceFolderPath)) {
+        if (relativePathWithin(this._workspaceFolderPath, uri) !== undefined) {
             return this._workspaceFolderPath
         }
         return (await this.workspace.fs.isFile(uri)) ? path.dirname(uri) : uri
@@ -102,7 +126,8 @@ export abstract class DependencyGraph {
     }
 
     /**
-     * find all the files inside `dir` recursively.
+     * find all the files inside `dir` recursively. An entry that workspace.fs.readdir reports as a symbolic link, and that
+     * fs.promises.lstat also reports as one or cannot read, is left out, with a debug line that names it.
      * @param dir folder path from where search for all the files.
      * @returns return a promise of list of absolute file paths
      */
@@ -111,6 +136,15 @@ export abstract class DependencyGraph {
         const files = await Promise.all(
             subdirs.map(async subdir => {
                 const res = path.resolve(dir, subdir.name)
+                // The scan would read and copy the file that a link points to, which can be outside the workspace folder.
+                // readdir on Windows reports every reparse point as a link, such as a cloud file placeholder; an entry
+                // that lstat does not report as a link is kept, and a folder of that kind is not walked
+                if (subdir.isSymbolicLink() && (await isSymbolicLinkOrUnreadable(res))) {
+                    this.logging.debug(
+                        `Entry that readdir reports as a symbolic link left out of the files listed in ${dir}: ${res}`
+                    )
+                    return []
+                }
                 return subdir.isDirectory() ? await this.getFiles(res) : [res]
             })
         )
@@ -118,14 +152,17 @@ export abstract class DependencyGraph {
     }
 
     /**
-     * @param rootPath root folder to look for .gitignore files
+     * Applies the .gitignore files in `files`. Each one applies only to the files in its own folder and below. A file is
+     * kept only when every .gitignore file that covers it accepts it, so a `!` pattern in a .gitignore file does not
+     * include again a file that a .gitignore file in a folder above excludes. Git includes such a file again unless a
+     * folder that holds it is excluded.
+     * @param rootPath root folder of the scan
      * @returns list of files without those that are git ignored
      */
     async filterOutGitIgnoredFiles(rootPath: string, files: string[]): Promise<string[]> {
-        // Pattern to find .gitignore files with either windows or unix path styles
-        const gitIgnorePattern = /.*[\/\\]\.gitignore$/
-
-        const gitIgnoreFiles = files.filter(file => gitIgnorePattern.test(file))
+        // The name check of GitIgnoreFilter.build. path.basename splits at a backslash only on Windows, so on Linux and
+        // macOS a file named x\.gitignore is not selected.
+        const gitIgnoreFiles = files.filter(file => path.basename(file) === '.gitignore')
 
         if (gitIgnoreFiles.length === 0) {
             return files
@@ -137,11 +174,25 @@ export abstract class DependencyGraph {
             this.workspace
         )
 
-        return gitIgnoreFilter.filterFiles(files)
+        const keptFiles = gitIgnoreFilter.filterFiles(files)
+        this.logging.debug(
+            `.gitignore files applied: ${gitIgnoreFiles.length}; files excluded: ${files.length - keptFiles.length} of ${files.length}`
+        )
+        return keptFiles
     }
 
     /**
-     * copy list of file to temp dir
+     * Records that the scan added `size` to _totalSize and `lines` to _totalLines for `filePath`
+     */
+    protected recordAddedToTotals(filePath: string, size: number, lines: number) {
+        const added = this._addedToTotals.get(filePath) ?? { size: 0, lines: 0 }
+        this._addedToTotals.set(filePath, { size: added.size + size, lines: added.lines + lines })
+    }
+
+    /**
+     * copy list of file to temp dir. A file for which copyFileToTmp returns false is removed from _pickedSourceFiles,
+     * and the size and the line count recorded for it with recordAddedToTotals are taken off _totalSize and
+     * _totalLines.
      */
     protected async copyFilesToTmpDir(files: Set<string> | string[], dir: string) {
         // Convert Set to an array for compatibility with Promise.all
@@ -150,21 +201,67 @@ export abstract class DependencyGraph {
         // Use Promise.all to asynchronously copy all files
         await Promise.all(
             fileArray.map(async filePath => {
-                await this.copyFileToTmp(filePath, dir)
+                if (!(await this.copyFileToTmp(filePath, dir))) {
+                    this.removePickedFile(filePath)
+                }
             })
         )
     }
 
+    private removePickedFile(filePath: string) {
+        this._pickedSourceFiles.delete(filePath)
+        const added = this._addedToTotals.get(filePath)
+        if (added) {
+            this._totalSize -= added.size
+            this._totalLines -= added.lines
+            this._addedToTotals.delete(filePath)
+        }
+    }
+
     /**
      * copy input file in temp dir (destDir) with same relative path of srcFile in destDir.
+     * A file is not copied, and a warning that names it is logged, when its copy would be destDir itself or a path not
+     * below destDir, or when its real path is not below the real path of the folder that getProjectPath returns for it,
+     * or when either of those real paths cannot be resolved. In each of those cases copyFilesToTmpDir removes the file
+     * from _pickedSourceFiles, and the scan goes on with the other files, unless the file is the file to scan: then
+     * CsharpDependencyGraph.generateTruncation fails.
      * @param srcFilePath file path to be copied
      * @param destDir destination directory path
+     * @returns whether the file was copied
      */
-    protected async copyFileToTmp(srcFilePath: string, destDir: string) {
+    protected async copyFileToTmp(srcFilePath: string, destDir: string): Promise<boolean> {
         const sourceWorkspacePath = await this.getProjectPath(srcFilePath)
         const fileRelativePath = path.relative(sourceWorkspacePath, srcFilePath)
         const destinationFileAbsolutePath = path.join(destDir, fileRelativePath)
+        if (!relativePathWithin(destDir, destinationFileAbsolutePath)) {
+            this.logging.warn(
+                `File ${srcFilePath} not copied for the scan, as its copy would not be below the destination folder`
+            )
+            return false
+        }
+        // copyFile copies the file that a symbolic link points to. getFiles leaves out each link that it reads, but not
+        // a link in the path of the folder that it is given, and the file to scan does not come from getFiles.
+        if (!this.isRealPathBelow(sourceWorkspacePath, srcFilePath)) {
+            this.logging.warn(
+                `File ${srcFilePath} not copied for the scan, as its real path is not below the real path of its project folder, or one of those real paths could not be resolved`
+            )
+            return false
+        }
         await this.workspace.fs.copyFile(srcFilePath, destinationFileAbsolutePath, { ensureDir: true })
+        return true
+    }
+
+    /**
+     * Whether the real path of `filePath` is below the real path of `folderPath`. Both paths are resolved with
+     * fs.realpathSync.native, which asks the operating system for the real path. A path that cannot be resolved, for
+     * example when it does not exist, counts as not below, because the file is then not known to be in the folder.
+     */
+    private isRealPathBelow(folderPath: string, filePath: string): boolean {
+        try {
+            return !!relativePathWithin(fs.realpathSync.native(folderPath), fs.realpathSync.native(filePath))
+        } catch {
+            return false
+        }
     }
 
     /**

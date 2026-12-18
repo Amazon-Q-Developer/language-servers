@@ -714,6 +714,129 @@ function replaceInvisibleCharacters(text: string, replacement: (char: string) =>
     )
 }
 
+/** True when `text` has a character that `sanitizeInput` removes */
+export function hasRemovedCharacters(text: string): boolean {
+    for (const match of text.matchAll(INVISIBLE_CHARACTERS)) {
+        if (!isPresentationSelectorOfEmoji(match[0], match.index, text)) {
+            return true
+        }
+    }
+    return false
+}
+
+/**
+ * `sanitizeInput(text)` (without HTML escaping), and `toOriginal`, which maps the offset of a UTF-16 unit of it to
+ * the offset of that unit in `text`
+ */
+export function sanitizeInputWithOffsets(text: string): {
+    sanitized: string
+    toOriginal: (offset: number) => number
+} {
+    // One entry per run of removed characters: its offset in the sanitized text, and the units removed up to its end
+    const runs: { at: number; removed: number }[] = []
+    let removed = 0
+    const sanitized = text.replace(INVISIBLE_CHARACTERS, (char: string, offset: number, whole: string) => {
+        if (isPresentationSelectorOfEmoji(char, offset, whole)) {
+            return char
+        }
+        const at = offset - removed
+        removed += char.length
+        if (runs.length > 0 && runs[runs.length - 1].at === at) {
+            runs[runs.length - 1].removed = removed
+        } else {
+            runs.push({ at, removed })
+        }
+        return ''
+    })
+    const toOriginal = (offset: number) => {
+        // The last run at or before `offset` holds the number of units removed before that unit
+        let low = 0
+        let high = runs.length
+        while (low < high) {
+            const middle = (low + high) >> 1
+            if (runs[middle].at <= offset) {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return offset + (low > 0 ? runs[low - 1].removed : 0)
+    }
+    return { sanitized, toOriginal }
+}
+
+const LINE_BREAK = /(\r\n|\r|\n)/
+
+/**
+ * The result of a line restorer: the restored text; `shift`, which maps an offset in the input to `text` when the
+ * offset is not strictly inside a restored line; and `restoredLines`, the 1-based numbers of the lines that it changed
+ */
+export interface RestoredLines {
+    text: string
+    shift: (offset: number) => number
+    restoredLines: number[]
+}
+
+/**
+ * Returns a function that replaces each line of its `output` that equals the shown form of a line of `original`
+ * with that original line, when exactly one distinct line of `original` has that form and the form is not blank,
+ * that is, not empty after `trim()`.
+ * The shown form of a line is its `sanitizeInput` form, except that, when `shown` is given, the first and the last
+ * line of `original` take the first and the last line of `shown`. Pass as `shown` the `sanitizeInput` form of the
+ * larger text at the place of `original` when `original` is cut from it, because a character just outside
+ * `original` can decide what `sanitizeInput` keeps at its start or end.
+ * A line that one of the `keep` offsets falls strictly inside is left as it is.
+ */
+export function createLineRestorer(
+    original: string,
+    shown?: string
+): (output: string, keep?: number[]) => RestoredLines {
+    const lines = original.split(LINE_BREAK).filter((_, i) => i % 2 === 0)
+    const forms = lines.map(line => sanitizeInput(line))
+    if (shown !== undefined) {
+        // A line between two line breaks has the same form alone and in the larger text. The first and the last lines
+        // pair up also when removed characters between \r and \n give `original` more lines than `shown`.
+        const shownLines = shown.split(LINE_BREAK).filter((_, i) => i % 2 === 0)
+        forms[0] = shownLines[0]
+        forms[forms.length - 1] = shownLines[shownLines.length - 1]
+    }
+    // Shown form -> its original line, or undefined when more than one distinct line has that form
+    const originals = new Map<string, string | undefined>()
+    lines.forEach((line, i) => {
+        if (!originals.has(forms[i])) {
+            originals.set(forms[i], line)
+        } else if (originals.get(forms[i]) !== line) {
+            originals.set(forms[i], undefined)
+        }
+    })
+    return (output: string, keep: number[] = []) => {
+        // For each restored line: its end offset in `output` and the number of units that it added
+        const added: { end: number; length: number }[] = []
+        const restoredLines: number[] = []
+        let start = 0
+        const text = output
+            .split(LINE_BREAK)
+            .map((part, i) => {
+                const end = start + part.length
+                const lineStart = start
+                start = end
+                const restored = i % 2 === 0 && part.trim() !== '' ? originals.get(part) : undefined
+                if (restored === undefined || keep.some(offset => offset > lineStart && offset < end)) {
+                    return part
+                }
+                added.push({ end, length: restored.length - part.length })
+                if (restored !== part) {
+                    restoredLines.push(i / 2 + 1)
+                }
+                return restored
+            })
+            .join('')
+        const shift = (offset: number) =>
+            added.reduce((sum, line) => (line.end <= offset ? sum + line.length : sum), offset)
+        return { text, shift, restoredLines }
+    }
+}
+
 /**
  * `keys` without the characters that `sanitizeInput` removes. A key that changes, and would then equal another key,
  * shows those characters as visible text such as <U+200B> instead, so that no value replaces another one.
