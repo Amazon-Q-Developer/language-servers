@@ -221,8 +221,10 @@ describe('WorkspaceContext Server', () => {
                 fs.mkdirSync(path.join(ws, 'src'), { recursive: true })
                 folder = { uri: URI.file(ws).toString(), name: 'ws' }
 
-                // The file event handlers act only for an eligible user: opted in, signed in with a bearer token and
-                // in the A/B treatment, which the workflow reads in an interval of 5 seconds
+                // The file event handlers act only for an eligible user (isUserEligibleForWorkspaceContext). Here the
+                // user opts in, signs in with a bearer token and is in the A/B treatment, which the workflow reads in an
+                // interval of 5 seconds. The stubbed folder manager reports no opt-out and no disabled feature, and
+                // the server makes a workspace identifier
                 const clock = sinon.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
                 const serviceManager = stubInterface<AmazonQTokenServiceManager>()
                 serviceManager.getCodewhispererService.returns({
@@ -379,6 +381,137 @@ describe('WorkspaceContext Server', () => {
                     [[FileUploadJobType.DID_CREATE_FILE, srcDirectory, path.join('ws', 'src', 'files.zip')]]
                 )
             })
+
+            // In each test of the two lists below, the skipped entry comes first, so the test also shows that the next
+            // entry of the event is processed
+            const createSkips: { name: string; makeUri: () => string }[] = [
+                {
+                    name: 'a created file outside every workspace folder',
+                    makeUri: () => {
+                        fs.mkdirSync(path.join(tempDir, 'elsewhere'))
+                        fs.writeFileSync(path.join(tempDir, 'elsewhere', 'other.ts'), 'export const other = 1\n')
+                        const uri = URI.file(path.join(tempDir, 'elsewhere', 'other.ts')).toString()
+                        workspaceFolderManager.getWorkspaceFolder.withArgs(uri).returns(undefined)
+                        return uri
+                    },
+                },
+                {
+                    name: 'a created file that an ignore pattern matches',
+                    makeUri: () => {
+                        fs.mkdirSync(path.join(ws, 'node_modules', 'pkg'), { recursive: true })
+                        fs.writeFileSync(path.join(ws, 'node_modules', 'pkg', 'index.ts'), 'export const pkg = 1\n')
+                        return URI.file(path.join(ws, 'node_modules', 'pkg', 'index.ts')).toString()
+                    },
+                },
+                {
+                    name: 'a created file whose name gives no language',
+                    makeUri: () => {
+                        fs.writeFileSync(path.join(ws, 'src', 'notes.txt'), 'notes\n')
+                        return URI.file(path.join(ws, 'src', 'notes.txt')).toString()
+                    },
+                },
+                {
+                    name: 'a created file of a language that workspace context does not support',
+                    makeUri: () => {
+                        fs.writeFileSync(path.join(ws, 'src', 'main.go'), 'package main\n')
+                        return URI.file(path.join(ws, 'src', 'main.go')).toString()
+                    },
+                },
+                {
+                    name: 'a created empty directory',
+                    makeUri: () => {
+                        fs.mkdirSync(path.join(ws, 'empty'))
+                        return URI.file(path.join(ws, 'empty')).toString()
+                    },
+                },
+            ]
+            for (const { name, makeUri } of createSkips) {
+                it(`skips ${name} with no warning and processes the next file of the event`, async () => {
+                    const skippedFile = { uri: makeUri() }
+                    fs.writeFileSync(path.join(ws, 'src', 'valid.ts'), 'export const valid = 1\n')
+                    const validFile = { uri: URI.file(path.join(ws, 'src', 'valid.ts')).toString() }
+                    const processNewFile = sinon.spy(ArtifactManager.prototype, 'processNewFile')
+                    const addNewDirectories = sinon.spy(ArtifactManager.prototype, 'addNewDirectories')
+
+                    await features.lsp.workspace.onDidCreateFiles.firstCall.args[0]({
+                        files: [skippedFile, validFile],
+                    })
+
+                    assert.deepStrictEqual(
+                        processNewFile.getCalls().map(call => call.args[1]),
+                        [validFile.uri]
+                    )
+                    sinon.assert.notCalled(addNewDirectories)
+                    assert.deepStrictEqual(
+                        fileUploadJobManager.jobQueue.map(job => [
+                            job.eventType,
+                            job.file,
+                            job.fileMetadata.relativePath,
+                        ]),
+                        [
+                            [
+                                FileUploadJobType.DID_CREATE_FILE,
+                                validFile,
+                                path.join('ws', 'src', 'valid.ts', 'files.zip'),
+                            ],
+                        ]
+                    )
+                    sinon.assert.neverCalledWith(features.logging.warn, sinon.match(skippedFile.uri))
+                })
+            }
+
+            const renameSkips: { name: string; makeNewUri: () => string }[] = [
+                {
+                    name: 'a file renamed to a path outside every workspace folder',
+                    makeNewUri: () => {
+                        const uri = URI.file(path.join(tempDir, 'elsewhere', 'other.ts')).toString()
+                        workspaceFolderManager.getWorkspaceFolder.withArgs(uri).returns(undefined)
+                        return uri
+                    },
+                },
+                {
+                    name: 'a file renamed to a path that an ignore pattern matches',
+                    makeNewUri: () => URI.file(path.join(ws, 'node_modules', 'pkg', 'index.ts')).toString(),
+                },
+            ]
+            for (const { name, makeNewUri } of renameSkips) {
+                it(`skips ${name} with no warning and processes the next file of the event`, async () => {
+                    const skippedRename = {
+                        oldUri: URI.file(path.join(ws, 'src', 'old-skipped.ts')).toString(),
+                        newUri: makeNewUri(),
+                    }
+                    fs.writeFileSync(path.join(ws, 'src', 'valid.ts'), 'export const valid = 1\n')
+                    const validRename = {
+                        oldUri: URI.file(path.join(ws, 'src', 'old-valid.ts')).toString(),
+                        newUri: URI.file(path.join(ws, 'src', 'valid.ts')).toString(),
+                    }
+                    const handleRename = sinon.spy(ArtifactManager.prototype, 'handleRename')
+
+                    await features.lsp.workspace.onDidRenameFiles.firstCall.args[0]({
+                        files: [skippedRename, validRename],
+                    })
+
+                    assert.deepStrictEqual(
+                        handleRename.getCalls().map(call => call.args[2]),
+                        [validRename.newUri]
+                    )
+                    assert.deepStrictEqual(
+                        fileUploadJobManager.jobQueue.map(job => [
+                            job.eventType,
+                            job.file,
+                            job.fileMetadata.relativePath,
+                        ]),
+                        [
+                            [
+                                FileUploadJobType.DID_RENAME_FILE,
+                                validRename,
+                                path.join('ws', 'src', 'valid.ts', 'files.zip'),
+                            ],
+                        ]
+                    )
+                    sinon.assert.neverCalledWith(features.logging.warn, sinon.match(skippedRename.newUri))
+                })
+            }
         })
     }
 })
