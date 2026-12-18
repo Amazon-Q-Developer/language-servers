@@ -2968,7 +2968,7 @@ describe('AgenticChatController', () => {
                 assert.strictEqual(result.body, 'const m = 3\nconst who = "👩\u200D💻"')
             })
 
-            it('leave a line that a code reference starts or ends inside as the model wrote it', async () => {
+            it('leave a line that a code reference starts inside as the model wrote it', async () => {
                 const modelBody = 'const who = "👩💻"\nconst word = "coop"\nconst m = 3'
                 const afterRestoredLine = { start: modelBody.indexOf('const m'), end: modelBody.length }
                 const insideLine = { start: modelBody.indexOf('word'), end: modelBody.indexOf('\nconst m') }
@@ -3011,6 +3011,33 @@ describe('AgenticChatController', () => {
                     'word = "coop"',
                     undefined,
                 ])
+            })
+
+            it('leave a line that a code reference ends inside as the model wrote it', async () => {
+                const modelBody = 'const who = "👩💻"\nconst word = "coop"\nconst m = 3'
+                // The span starts at the start of the first line, which is not inside it, and ends inside it
+                const endsInsideLine = { start: 0, end: modelBody.indexOf('"👩') }
+                const references = [
+                    { licenseName: 'MIT', repository: 'example', recommendationContentSpan: endsInsideLine },
+                ]
+
+                const result = (await runInlineChat(
+                    [
+                        'const who = "👩💻"\nconst word = "coop"\n',
+                        { codeReferenceEvent: { references } },
+                        'const m = 3',
+                    ],
+                    1
+                )) as InlineChatResult
+
+                // The first line is left as the model wrote it; the second line is restored
+                assert.strictEqual(result.body, 'const who = "👩💻"\nconst word = "co\u00ADop"\nconst m = 3')
+                assert.deepStrictEqual(
+                    result.codeReference?.map(({ recommendationContentSpan: span }) =>
+                        span ? result.body?.slice(span.start, span.end) : span
+                    ),
+                    ['const who = ']
+                )
             })
 
             it('leave the body unchanged when the selection cannot be read', async () => {
