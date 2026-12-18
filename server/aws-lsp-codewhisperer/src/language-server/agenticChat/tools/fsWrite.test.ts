@@ -345,7 +345,7 @@ describe('FsWrite Tool', function () {
                 return { error, writeFile, filePath, output }
             }
 
-            it('creates the file as given when it is gone', async function () {
+            it('creates the file that is gone as given when nothing is dropped before #!', async function () {
                 const { error, writeFile, filePath, output } = await createOnWin32(sinon.stub().rejects(enoent()))
 
                 assert.strictEqual(error, undefined)
@@ -409,7 +409,7 @@ describe('FsWrite Tool', function () {
             sinon.assert.calledOnce(update)
         })
 
-        it('writes a new file as given', async function () {
+        it('writes a new file as given when nothing is dropped before #!', async function () {
             const filePath = path.join(tempFolder.path, 'new.txt')
 
             assert.strictEqual(await create(modelView, filePath), modelView)
