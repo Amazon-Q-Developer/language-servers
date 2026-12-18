@@ -936,7 +936,7 @@ bld/
                 // As readdir does on Windows for a reparse point that is not a link, such as a cloud file placeholder
                 const readdir = diskWorkspace.fs.readdir
                 ;(diskWorkspace.fs as any).readdir = async (dirPath: string) => [
-                    ...(await readdir(dirPath)).map((entry: fs.Dirent) => ({
+                    ...(await readdir(dirPath)).map(entry => ({
                         name: entry.name,
                         isDirectory: () => entry.isDirectory(),
                         isFile: () => false,
