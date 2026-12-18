@@ -432,6 +432,8 @@ describe('WorkspaceContext Server', () => {
                     const validFile = { uri: URI.file(path.join(ws, 'src', 'valid.ts')).toString() }
                     const processNewFile = sinon.spy(ArtifactManager.prototype, 'processNewFile')
                     const addNewDirectories = sinon.spy(ArtifactManager.prototype, 'addNewDirectories')
+                    // The setup logs warnings of its own; the handler logs none
+                    features.logging.warn.resetHistory()
 
                     await features.lsp.workspace.onDidCreateFiles.firstCall.args[0]({
                         files: [skippedFile, validFile],
@@ -456,7 +458,7 @@ describe('WorkspaceContext Server', () => {
                             ],
                         ]
                     )
-                    sinon.assert.neverCalledWith(features.logging.warn, sinon.match(skippedFile.uri))
+                    sinon.assert.notCalled(features.logging.warn)
                 })
             }
 
@@ -486,6 +488,8 @@ describe('WorkspaceContext Server', () => {
                         newUri: URI.file(path.join(ws, 'src', 'valid.ts')).toString(),
                     }
                     const handleRename = sinon.spy(ArtifactManager.prototype, 'handleRename')
+                    // The setup logs warnings of its own; the handler logs none
+                    features.logging.warn.resetHistory()
 
                     await features.lsp.workspace.onDidRenameFiles.firstCall.args[0]({
                         files: [skippedRename, validRename],
@@ -509,7 +513,7 @@ describe('WorkspaceContext Server', () => {
                             ],
                         ]
                     )
-                    sinon.assert.neverCalledWith(features.logging.warn, sinon.match(skippedRename.newUri))
+                    sinon.assert.notCalled(features.logging.warn)
                 })
             }
         })
