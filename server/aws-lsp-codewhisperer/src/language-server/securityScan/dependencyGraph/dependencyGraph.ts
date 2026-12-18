@@ -27,6 +27,15 @@ function relativePathWithin(folderPath: string, filePath: string): string | unde
     return relativePath
 }
 
+/** Whether fs.promises.lstat reports `filePath` as a symbolic link, or cannot read it */
+async function isSymbolicLinkOrUnreadable(filePath: string): Promise<boolean> {
+    try {
+        return (await fs.promises.lstat(filePath)).isSymbolicLink()
+    } catch {
+        return true
+    }
+}
+
 /**
  * Create a dependency graph to select all the dependent files associated with current active file.
  * @param uri
@@ -117,8 +126,8 @@ export abstract class DependencyGraph {
     }
 
     /**
-     * find all the files inside `dir` recursively. An entry that workspace.fs.readdir reports as a symbolic link is left
-     * out, with a debug line that names it.
+     * find all the files inside `dir` recursively. An entry that workspace.fs.readdir reports as a symbolic link, and that
+     * fs.promises.lstat also reports as one or cannot read, is left out, with a debug line that names it.
      * @param dir folder path from where search for all the files.
      * @returns return a promise of list of absolute file paths
      */
@@ -127,9 +136,13 @@ export abstract class DependencyGraph {
         const files = await Promise.all(
             subdirs.map(async subdir => {
                 const res = path.resolve(dir, subdir.name)
-                // The scan reads and copies the file that a link points to, which can be outside the workspace folder
-                if (subdir.isSymbolicLink()) {
-                    this.logging.debug(`Symbolic link left out of the files listed in ${dir}: ${res}`)
+                // The scan reads and copies the file that a link points to, which can be outside the workspace folder.
+                // readdir on Windows reports every reparse point as a link, such as a cloud file placeholder, which
+                // lstat reports as a file or folder
+                if (subdir.isSymbolicLink() && (await isSymbolicLinkOrUnreadable(res))) {
+                    this.logging.debug(
+                        `Entry that readdir reports as a symbolic link left out of the files listed in ${dir}: ${res}`
+                    )
                     return []
                 }
                 return subdir.isDirectory() ? await this.getFiles(res) : [res]

@@ -926,7 +926,45 @@ bld/
                 assert.strictEqual(mockedLogging.warn.callCount, 0)
                 assert.ok(
                     mockedLogging.debug.calledWith(
-                        `Symbolic link left out of the files listed in ${path.join(ws, 'App')}: ${path.join(ws, 'App', 'Linked.cs')}`
+                        `Entry that readdir reports as a symbolic link left out of the files listed in ${path.join(ws, 'App')}: ${path.join(ws, 'App', 'Linked.cs')}`
+                    )
+                )
+            })
+
+            it('lists an entry that readdir reports as a symbolic link when lstat reports a file, and leaves out one that lstat cannot read', async () => {
+                fs.writeFileSync(path.join(ws, 'App', 'Helper.cs'), 'namespace Helpers { class Helper {} }\n')
+                // As readdir does on Windows for a reparse point that is not a link, such as a cloud file placeholder
+                const readdir = diskWorkspace.fs.readdir
+                ;(diskWorkspace.fs as any).readdir = async (dirPath: string) => [
+                    ...(await readdir(dirPath)).map((entry: fs.Dirent) => ({
+                        name: entry.name,
+                        isDirectory: () => entry.isDirectory(),
+                        isFile: () => false,
+                        isSymbolicLink: () => entry.name === 'Helper.cs' || entry.isSymbolicLink(),
+                    })),
+                    // An entry that is gone when lstat reads it
+                    ...(dirPath === path.join(ws, 'App')
+                        ? [
+                              {
+                                  name: 'Gone.cs',
+                                  isDirectory: () => false,
+                                  isFile: () => false,
+                                  isSymbolicLink: () => true,
+                              },
+                          ]
+                        : []),
+                ]
+                const graph = new CsharpDependencyGraph(diskWorkspace, mockedLogging, ws)
+
+                const truncation = await graph.generateTruncation(path.join(ws, 'App', 'Program.cs'))
+
+                assert.deepStrictEqual([...zipFiles(truncation.zipFileBuffer).keys()].sort(), [
+                    'App/Helper.cs',
+                    'App/Program.cs',
+                ])
+                assert.ok(
+                    mockedLogging.debug.calledWith(
+                        `Entry that readdir reports as a symbolic link left out of the files listed in ${path.join(ws, 'App')}: ${path.join(ws, 'App', 'Gone.cs')}`
                     )
                 )
             })
