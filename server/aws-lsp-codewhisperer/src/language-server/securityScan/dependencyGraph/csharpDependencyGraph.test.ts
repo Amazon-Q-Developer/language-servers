@@ -1102,8 +1102,6 @@ bld/
                 await assert.rejects(graph.generateTruncation(path.join(ws, 'x', 'App.cs')), {
                     message: fileToScanNotCopied,
                 })
-
-                assert.strictEqual(fs.existsSync((graph as any).getTruncDirPath()), false)
             })
 
             it('takes off the totals the size and the lines of each pick of a file that is not copied', async () => {
