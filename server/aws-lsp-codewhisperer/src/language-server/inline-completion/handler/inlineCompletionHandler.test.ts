@@ -15,6 +15,7 @@ import * as IdleWorkspaceManagerModule from '../../workspaceContext/IdleWorkspac
 import * as telemetryModule from '../telemetry/telemetry'
 import * as textDocumentUtils from '../utils/textDocumentUtils'
 import { CodeWhispererServiceIAM, CodeWhispererServiceToken } from '../../../shared/codeWhispererService'
+import { WorkspaceFolderManager } from '../../workspaceContext/workspaceFolderManager'
 
 describe('InlineCompletionHandler', () => {
     const testDocument = TextDocument.create('file:///test.cs', 'csharp', 1, 'test content')
@@ -167,16 +168,30 @@ describe('InlineCompletionHandler', () => {
                 },
             ],
         }
-        const serviceCases = [
+        const fieldsOfTokenRequests = {
+            ...fieldsOfBothRequests,
+            editorStateFilePath: 'file:///test.cs',
+            editorStateTextLength: document.getText().length,
+            cursorPosition: { line: 1, character: 0 },
+        }
+        const serviceCases: {
+            serviceName: string
+            createService: () =>
+                | sinon.SinonStubbedInstance<CodeWhispererServiceToken>
+                | sinon.SinonStubbedInstance<CodeWhispererServiceIAM>
+            workspaceId?: string
+            expectedFields: object
+        }[] = [
             {
                 serviceName: 'CodeWhispererServiceToken',
                 createService: () => sinon.createStubInstance(CodeWhispererServiceToken),
-                expectedFields: {
-                    ...fieldsOfBothRequests,
-                    editorStateFilePath: 'file:///test.cs',
-                    editorStateTextLength: document.getText().length,
-                    cursorPosition: { line: 1, character: 0 },
-                },
+                expectedFields: fieldsOfTokenRequests,
+            },
+            {
+                serviceName: 'CodeWhispererServiceToken, and the ID of a connected workspace',
+                createService: () => sinon.createStubInstance(CodeWhispererServiceToken),
+                workspaceId: 'workspace-id',
+                expectedFields: { ...fieldsOfTokenRequests, workspaceId: 'workspace-id' },
             },
             {
                 serviceName: 'CodeWhispererServiceIAM',
@@ -184,8 +199,14 @@ describe('InlineCompletionHandler', () => {
                 expectedFields: fieldsOfBothRequests,
             },
         ]
-        for (const { serviceName, createService, expectedFields } of serviceCases) {
+        for (const { serviceName, createService, workspaceId, expectedFields } of serviceCases) {
             it(`logs lengths in place of the file text and the supplemental context with ${serviceName}`, async () => {
+                if (workspaceId) {
+                    // The token request gets the ID of a workspace whose connection is open
+                    sinon.stub(WorkspaceFolderManager, 'getInstance').returns({
+                        getWorkspaceState: () => ({ webSocketClient: { isConnected: () => true }, workspaceId }),
+                    } as unknown as WorkspaceFolderManager)
+                }
                 const allLogging = {
                     log: sinon.stub(),
                     debug: sinon.stub(),
@@ -236,9 +257,11 @@ describe('InlineCompletionHandler', () => {
                     CancellationToken.None
                 )
 
-                // The request that the handler sends holds the marker
+                // The request that the handler sends holds the marker, and the workspace ID when there is one
                 sinon.assert.calledOnce(service.generateSuggestions)
-                assert.ok(JSON.stringify(service.generateSuggestions.firstCall.args[0]).includes(marker))
+                const sentRequest = JSON.stringify(service.generateSuggestions.firstCall.args[0])
+                assert.ok(sentRequest.includes(marker))
+                assert.strictEqual(JSON.parse(sentRequest).workspaceId, workspaceId)
                 const loggedLines = Object.values(allLogging).flatMap(stub =>
                     stub.getCalls().map(call => call.args.map(String).join(' '))
                 )
