@@ -1,6 +1,7 @@
 import * as assert from 'assert'
 import sinon from 'ts-sinon'
 import { TextDocument } from 'vscode-languageserver-textdocument'
+import { SCHEMA_URL_NOT_ALLOWED } from '@aws/lsp-core/out/base'
 import { YamlLanguageService, YamlLanguageServiceProps } from './yamlLanguageService'
 
 const DEFAULT_SCHEMA_URI = 'https://schemas.example.com/aws/schema/default.json'
@@ -158,7 +159,7 @@ describe('YamlLanguageService schema loading', () => {
         assert.ok(fetchStub.callCount >= 2, `fetched ${fetchStub.callCount} time(s)`)
     })
 
-    it('does not fall back to the default schema when the $schema is refused, and shows no warning', async () => {
+    it('does not fall back to the default schema when the $schema is refused, and shows a coded warning', async () => {
         // A default that reports an error for any document without a "b", so the two cases differ.
         fetchStub.callsFake(async () => schemaResponse({ type: 'object', required: ['b'] }))
 
@@ -172,8 +173,108 @@ describe('YamlLanguageService schema loading', () => {
             withoutSchema.map(d => d.message),
             ['Missing property "b".']
         )
-        assert.deepStrictEqual(refused, [])
+        assert.strictEqual(refused.length, 1, JSON.stringify(refused))
+        assert.strictEqual(refused[0].severity, 2)
+        assert.ok(
+            refused[0].message.includes(
+                `${SCHEMA_URL_NOT_ALLOWED}: https://other.example.net/schema.json is not allowed by this server's schema rules`
+            ),
+            refused[0].message
+        )
         assert.ok(!fetchedUrls(fetchStub).includes('https://other.example.net/schema.json'))
+    })
+
+    it('shows the same coded warning for a refused $ref to another host, with no request to it', async () => {
+        const ref = 'https://apigateway.example.net/models/Price'
+        fetchStub.callsFake(async () => schemaResponse({ type: 'object', properties: { price: { $ref: ref } } }))
+        const service = new YamlLanguageService({ displayName: 'test', defaultSchemaUri: DEFAULT_SCHEMA_URI })
+
+        const diagnostics = await service.doValidation(yamlDocument('price: abc\n'))
+
+        assert.strictEqual(diagnostics.length, 1, JSON.stringify(diagnostics))
+        assert.ok(diagnostics[0].message.includes(`${SCHEMA_URL_NOT_ALLOWED}: ${ref} is not allowed`))
+        assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+    })
+
+    describe('a refused $ref inside a schema that loaded', () => {
+        const REFUSED = 'https://apigateway.example.net/models/Price'
+        const OTHER = 'https://schemas.example.com/aws/schema/other.json'
+        const schema = {
+            type: 'object',
+            required: ['name'],
+            properties: { price: { $ref: REFUSED }, count: { type: 'number' } },
+        }
+
+        beforeEach(() => {
+            fetchStub.callsFake(async (url: string) =>
+                schemaResponse(
+                    String(url) === OTHER ? { type: 'object', properties: { x: { type: 'string' } } } : schema
+                )
+            )
+        })
+
+        it('still runs every other check of the schema, and adds one coded warning', async () => {
+            const diagnostics = await createService().doValidation(yamlDocument('price: 1\ncount: x\n'))
+
+            assert.deepStrictEqual(diagnostics.map(d => d.message).slice(0, 2), [
+                'Missing property "name".',
+                'Incorrect type. Expected "number".',
+            ])
+            assert.strictEqual(diagnostics.length, 3, JSON.stringify(diagnostics))
+            assert.strictEqual(diagnostics[2].code, SCHEMA_URL_NOT_ALLOWED)
+            assert.strictEqual(diagnostics[2].severity, 2)
+            assert.ok(diagnostics[2].source)
+            assert.ok(diagnostics[2].message.includes(REFUSED))
+            assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+        })
+
+        it('warns again on the second validation, when the library serves the schema from its cache', async () => {
+            const service = createService()
+
+            const first = await service.doValidation(yamlDocument('price: 1\n'))
+            const second = await service.doValidation(yamlDocument('price: 1\n'))
+
+            assert.deepStrictEqual(second, first)
+            assert.strictEqual(second.filter(d => d.code === SCHEMA_URL_NOT_ALLOWED).length, 1)
+            assert.deepStrictEqual(fetchedUrls(fetchStub), [DEFAULT_SCHEMA_URI])
+        })
+
+        it('warns only on a document whose own schema chain reaches the refused URL', async () => {
+            const service = createService()
+
+            const withDefault = await service.doValidation(yamlDocument('name: n\n'))
+            const withOwn = await service.doValidation(yamlDocument(`# yaml-language-server: $schema=${OTHER}\nx: y\n`))
+            const withOwnAgain = await service.doValidation(
+                yamlDocument(`# yaml-language-server: $schema=${OTHER}\nx: y\n`)
+            )
+
+            assert.strictEqual(withDefault.filter(d => d.code === SCHEMA_URL_NOT_ALLOWED).length, 1)
+            assert.deepStrictEqual(withOwn, [])
+            assert.deepStrictEqual(withOwnAgain, [])
+        })
+
+        it('does not warn for the default schema URL itself when it is refused (one console error instead)', async () => {
+            const errorStub = sinon.stub(console, 'error')
+            const bad = 'http://schemas.example.com/default.json'
+            const service = new YamlLanguageService({ displayName: 'test', defaultSchemaUri: bad })
+
+            const first = await service.doValidation(yamlDocument('a: 1\n'))
+            const second = await service.doValidation(yamlDocument('a: 1\n'))
+
+            assert.deepStrictEqual([first, second], [[], []])
+            assert.strictEqual(errorStub.callCount, 1)
+            assert.ok(String(errorStub.firstCall.args[0]).includes(bad))
+            assert.strictEqual(fetchStub.callCount, 0)
+        })
+    })
+
+    it('answers hover on a document whose $schema is refused with an empty hover, not null', async () => {
+        const document = yamlDocument('# yaml-language-server: $schema=https://other.example.net/schema.json\na: 1\n')
+
+        const hover = await createService().doHover(document, { line: 1, character: 0 })
+
+        assert.notStrictEqual(hover, null)
+        assert.deepStrictEqual(hover?.contents, { kind: 'markdown', value: '' })
     })
 
     describe('a default whose path needs one spelling', () => {
