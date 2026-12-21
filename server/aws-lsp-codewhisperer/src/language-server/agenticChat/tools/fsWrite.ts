@@ -6,10 +6,18 @@ import {
     InvokeOutput,
     requiresPathAcceptance,
 } from './toolShared'
-import { EmptyPathError, MissingContentError, FileExistsWithSameContentError, EmptyAppendContentError } from '../errors'
+import {
+    EmptyPathError,
+    MissingContentError,
+    FileExistsWithSameContentError,
+    FileDiffersOnlyByHiddenCharactersError,
+    EmptyAppendContentError,
+} from '../errors'
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import { LocalProjectContextController } from '../../../shared/localProjectContextController'
 import { URI } from 'vscode-uri'
+import { createLineRestorer, hasRemovedCharacters, sanitizeInput } from '../../../shared/utils'
+import { dropHiddenRunBeforeShebang, firstLineHasRemovedCharacters, shebangDropNotes } from './fsReplace'
 
 interface BaseParams extends ExplanatoryParams {
     path: string
@@ -66,6 +74,11 @@ export class FsWrite {
                     if (oldContent === params.fileText) {
                         throw new FileExistsWithSameContentError()
                     }
+                    // The model reads the file without invisible characters, so this text is the file as the model
+                    // sees it
+                    if (sanitizeInput(oldContent) === params.fileText) {
+                        throw new FileDiffersOnlyByHiddenCharactersError()
+                    }
                 }
                 break
             }
@@ -82,14 +95,29 @@ export class FsWrite {
         let content = ''
         let fileUpdate: InvokeOutput['fileUpdate']
         switch (params.command) {
-            case 'create':
-                fileUpdate = await this.handleCreate(params, targetPath)
-                content = 'File created successfully'
+            case 'create': {
+                const created = await this.handleCreate(params, targetPath)
+                fileUpdate = created.fileUpdate
+                const notes = ['File created successfully']
+                if (created.restoredLines.length > 0) {
+                    const kept = describeKeptLines(created.restoredLines)
+                    this.logging.debug(`fsWrite: ${kept}`)
+                    notes.push(kept)
+                }
+                if (created.keptByteOrderMark) {
+                    notes.push('The file kept the byte-order mark at its start')
+                }
+                notes.push(...created.shebangNotes)
+                content = joinNotes(notes)
                 break
-            case 'append':
-                fileUpdate = await this.handleAppend(params, targetPath)
-                content = 'File appended successfully'
+            }
+            case 'append': {
+                const appended = await this.handleAppend(params, targetPath)
+                fileUpdate = appended.fileUpdate
+                const notes = ['File appended successfully', ...appended.shebangNotes]
+                content = joinNotes(notes)
                 break
+            }
         }
 
         return {
@@ -123,30 +151,89 @@ export class FsWrite {
 
     private async handleCreate(params: CreateParams, targetPath: CheckedTarget) {
         const content = params.fileText
-        const outcome = await updateCheckedFile(
-            this.workspace,
-            targetPath,
-            () => content,
-            { create: true, readExisting: false },
-            this.logging
-        )
+        const fileExists =
+            targetPath.state === 'unverified'
+                ? await this.workspace.fs.exists(targetPath.path)
+                : targetPath.state === 'existing'
+        // The model reads the file without invisible characters. createLineRestorer says which lines get them back.
+        let readDone = false
+        let restoredLines: number[] = []
+        let keptByteOrderMark = false
+        let shebangNotes: string[] = []
+        const write = (readExisting: boolean) =>
+            updateCheckedFile(
+                this.workspace,
+                targetPath,
+                existing => {
+                    readDone = true
+                    if (!readExisting) {
+                        // A new file is written as fsWrite writes over an empty file
+                        const written = dropHiddenRunBeforeShebang(content, '')
+                        shebangNotes = shebangDropNotes(written.text, written.dropped > 0)
+                        return written.text
+                    }
+                    // The restorer reads the file without a byte-order mark at the start, so it cannot move the mark
+                    // to another line
+                    const BOM = '\uFEFF'
+                    const hadBom = existing.startsWith(BOM)
+                    const withoutBom = hadBom ? existing.slice(1) : existing
+                    let text = content
+                    // Without characters that sanitizeInput removes, every line is its own shown form, so the
+                    // restorer would return fileText unchanged
+                    if (hasRemovedCharacters(withoutBom)) {
+                        const restored = createLineRestorer(withoutBom)(content)
+                        restoredLines = restored.restoredLines
+                        text = restored.text
+                    }
+                    // The text gets the mark back, at its start, only when it is not empty and its first line is the
+                    // line after the mark. Before another first line, such as a shebang, the mark can stop that line
+                    // from working
+                    keptByteOrderMark = hadBom && text !== '' && firstLine(text) === firstLine(withoutBom)
+                    // With the mark back, the first line is the first line of `existing`. What
+                    // dropHiddenRunBeforeShebang drops depends only on the first lines of the two texts, so it drops
+                    // nothing then
+                    const written = dropHiddenRunBeforeShebang(keptByteOrderMark ? BOM + text : text, existing)
+                    shebangNotes = shebangDropNotes(written.text, written.dropped > 0)
+                    if (written.dropped > 0 && !firstLineHasRemovedCharacters(written.text)) {
+                        // The dropped characters were at the start of line 1, so a kept line 1 stays counted only when
+                        // it still has a character that sanitizeInput removes
+                        restoredLines = restoredLines.filter(line => line !== 1)
+                    }
+                    return written.text
+                },
+                { create: true, readExisting },
+                this.logging
+            )
+        const outcome = await write(fileExists).catch(error => {
+            // An unverified target that is gone when it is read is written as a new file
+            if (targetPath.state !== 'unverified' || readDone || (error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+                throw error
+            }
+            return write(false)
+        })
 
         // Add created file to @Files list
         void LocalProjectContextController.getInstance().then(controller => {
             const filePath = URI.file(targetPath.path).fsPath
             return controller.updateIndexAndContextCommand([filePath], true)
         })
-        return outcome
+        return { fileUpdate: outcome, restoredLines, keptByteOrderMark, shebangNotes }
     }
 
     private async handleAppend(params: AppendParams, targetPath: CheckedTarget) {
-        return updateCheckedFile(
+        let shebangNotes: string[] = []
+        const fileUpdate = await updateCheckedFile(
             this.workspace,
             targetPath,
-            fileContent => getAppendContent(params, fileContent),
+            fileContent => {
+                const written = dropHiddenRunBeforeShebang(getAppendContent(params, fileContent), fileContent)
+                shebangNotes = shebangDropNotes(written.text, written.dropped > 0)
+                return written.text
+            },
             {},
             this.logging
         )
+        return { fileUpdate, shebangNotes }
     }
 
     public getSpec() {
@@ -164,8 +251,9 @@ export class FsWrite {
                 '- When you need to modify or delete specific portions of a file (use fsReplace instead)\n' +
                 '- When you need to rename, move, or delete a file\n\n' +
                 '## Command details\n' +
-                '- `create`: Creates a new file at `path` with the specified `fileText` content. If the file already exists, it will be overwritten. Use this command for initial file creation, scaffolding new projects, or replacing entire file contents.\n' +
-                '- `append`: Adds the specified `fileText` content to the end of an existing file at `path`. Automatically adds a newline if the file does not end with one. The file must exist before using this command.',
+                '- `create`: Creates a new file at `path` with the specified `fileText` content. If the file already exists, it is overwritten, except that a line of `fileText` that is not blank and that equals the shown form of exactly one distinct line of the file, read without a byte-order mark at its start, keeps the characters of that line that are not shown, also when it becomes the first line. A byte-order mark at the start of the file stays there only when `fileText` is not empty and the new first line is the same as the old first line after the mark, including the characters that are not shown. Otherwise that mark is dropped, but the new first line can still start with characters that it kept. You cannot see these characters. To remove them, use a shell command, or fsReplace with an `oldStr` that includes them. A `fileText` that equals the file, or the file as shown, is refused. Use this command for initial file creation, scaffolding new projects, or replacing entire file contents.\n' +
+                '- `append`: Adds the specified `fileText` content to the end of an existing file at `path`. Automatically adds a newline if the file does not end with one. The file must exist before using this command.\n' +
+                '- For `create`, on a new or an existing file, and for `append`: when the text that the command writes would start with characters that are not shown directly followed by `#!`, and the file did not start that way before the command, those characters are dropped so that the file starts with `#!`. A file that did not exist counts as empty.',
             inputSchema: {
                 type: 'object',
                 properties: {
@@ -194,6 +282,19 @@ export class FsWrite {
             },
         } as const
     }
+}
+
+/** The tool output: the notes joined into sentences, or the first note alone when there is only one */
+const joinNotes = (notes: string[]) => (notes.length > 1 ? `${notes.join('. ')}.` : notes[0])
+
+/** The text before the first line break, which is all of `text` when it has none */
+const firstLine = (text: string) => text.split(/\r|\n/, 1)[0]
+
+/** For example "2 lines kept characters that are not shown: 1, 2", with at most 10 line numbers listed */
+const describeKeptLines = (lines: number[]) => {
+    const listed = lines.slice(0, 10).join(', ')
+    const more = lines.length > 10 ? ` and ${lines.length - 10} more` : ''
+    return `${lines.length === 1 ? '1 line' : `${lines.length} lines`} kept characters that are not shown: ${listed}${more}`
 }
 
 const getAppendContent = (params: AppendParams, oldContent: string) => {

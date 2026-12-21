@@ -2,6 +2,7 @@ import {
     CancellationToken,
     GetConfigurationFromServerParams,
     InitializeParams,
+    Logging,
     Server,
     WorkspaceFolder,
 } from '@aws/language-server-runtimes/server-interface'
@@ -32,6 +33,25 @@ const ig = ignore().add(IGNORE_PATTERNS)
 function shouldIgnoreFile(workspaceFolder: WorkspaceFolder, fileUri: string): boolean {
     const relativePath = getRelativePath(workspaceFolder, fileUri).replace(/\\/g, '/') // normalize for cross-platform
     return ig.ignores(relativePath)
+}
+
+/**
+ * Runs `processEntry` for each entry of a file event, in order and each in its own try. An entry that throws is logged
+ * with a warning that names it by `describeEntry` and gives the error, and the next entry is processed.
+ */
+async function processEachEntry<T>(
+    entries: T[],
+    describeEntry: (entry: T) => string,
+    processEntry: (entry: T) => Promise<void>,
+    logging: Logging
+): Promise<void> {
+    for (const entry of entries) {
+        try {
+            await processEntry(entry)
+        } catch (error) {
+            logging.warn(`Error processing ${describeEntry(entry)}: ${error}`)
+        }
+    }
 }
 
 export const WorkspaceContextServer = (): Server => features => {
@@ -305,8 +325,8 @@ export const WorkspaceContextServer = (): Server => features => {
              * folders. *isWorkflowInitialized* variable is used to keep track if the workflow has been initialized
              * or not to prevent it from initializing again. However, there can be a case when user logs out, does some
              * activity with removing or adding workspace folders, and logs back in. To handle this case- the new state
-             * of workspace folders is updated using *artifactManager.updateWorkspaceFolders(workspaceFolders)* before
-             * initializing again.
+             * of workspace folders is updated using *workspaceFolderManager.updateWorkspaceFolders(workspaceFolders)*
+             * before initializing again.
              */
             const initializeWorkflow = async () => {
                 if (!isOptedIn) {
@@ -412,39 +432,54 @@ export const WorkspaceContextServer = (): Server => features => {
             }
             logging.log(`Received didCreateFiles event of length ${event.files.length}`)
 
-            for (const file of event.files) {
-                const isDir = isDirectory(file.uri)
-                const workspaceFolder = workspaceFolderManager.getWorkspaceFolder(file.uri, workspaceFolders)
-                if (!workspaceFolder) {
-                    continue
-                }
+            await processEachEntry(
+                event.files,
+                file => `created file ${file.uri}`,
+                async file => {
+                    const isDir = isDirectory(file.uri)
+                    const workspaceFolder = workspaceFolderManager.getWorkspaceFolder(file.uri, workspaceFolders)
+                    if (!workspaceFolder) {
+                        return
+                    }
 
-                if (shouldIgnoreFile(workspaceFolder, file.uri)) {
-                    continue
-                }
+                    if (shouldIgnoreFile(workspaceFolder, file.uri)) {
+                        return
+                    }
 
-                const programmingLanguage = getCodeWhispererLanguageIdFromPath(file.uri)
-                if (!programmingLanguage || !SUPPORTED_WORKSPACE_CONTEXT_LANGUAGES.includes(programmingLanguage)) {
-                    continue
-                }
+                    // The language is read from the end of the path, such as a .ts extension, so a directory such as
+                    // src has none
+                    const programmingLanguage = getCodeWhispererLanguageIdFromPath(file.uri)
+                    if (
+                        !isDir &&
+                        (!programmingLanguage || !SUPPORTED_WORKSPACE_CONTEXT_LANGUAGES.includes(programmingLanguage))
+                    ) {
+                        return
+                    }
 
-                let filesMetadata: FileMetadata[] = []
-                if (isDir && isEmptyDirectory(file.uri)) {
-                    continue
-                } else if (isDir) {
-                    filesMetadata = await artifactManager.addNewDirectories([URI.parse(file.uri)])
-                } else {
-                    filesMetadata = [await artifactManager.processNewFile(workspaceFolder, file.uri)]
-                }
+                    let filesMetadata: FileMetadata[] = []
+                    if (isDir && isEmptyDirectory(file.uri)) {
+                        return
+                    } else if (isDir) {
+                        filesMetadata = await artifactManager.addNewDirectories([URI.parse(file.uri)], workspaceFolder)
+                    } else {
+                        try {
+                            filesMetadata = [await artifactManager.processNewFile(workspaceFolder, file.uri)]
+                        } catch (error) {
+                            // No file metadata for a file that processNewFile rejects, such as a symbolic link
+                            logging.warn(`Skipped created file ${file.uri}: ${error}`)
+                        }
+                    }
 
-                for (const fileMetadata of filesMetadata) {
-                    fileUploadJobManager.jobQueue.push({
-                        eventType: FileUploadJobType.DID_CREATE_FILE,
-                        fileMetadata: fileMetadata,
-                        file: file,
-                    })
-                }
-            }
+                    for (const fileMetadata of filesMetadata) {
+                        fileUploadJobManager.jobQueue.push({
+                            eventType: FileUploadJobType.DID_CREATE_FILE,
+                            fileMetadata: fileMetadata,
+                            file: file,
+                        })
+                    }
+                },
+                logging
+            )
         } catch (error) {
             logging.error(`Error handling create event: ${error}`)
         }
@@ -507,26 +542,31 @@ export const WorkspaceContextServer = (): Server => features => {
 
             logging.log(`Received didRenameFiles event of length ${event.files.length}`)
 
-            for (const file of event.files) {
-                const workspaceFolder = workspaceFolderManager.getWorkspaceFolder(file.newUri, workspaceFolders)
-                if (!workspaceFolder) {
-                    continue
-                }
+            await processEachEntry(
+                event.files,
+                file => `renamed file ${file.oldUri} to ${file.newUri}`,
+                async file => {
+                    const workspaceFolder = workspaceFolderManager.getWorkspaceFolder(file.newUri, workspaceFolders)
+                    if (!workspaceFolder) {
+                        return
+                    }
 
-                if (shouldIgnoreFile(workspaceFolder, file.newUri)) {
-                    continue
-                }
+                    if (shouldIgnoreFile(workspaceFolder, file.newUri)) {
+                        return
+                    }
 
-                const filesMetadata = await artifactManager.handleRename(workspaceFolder, file.oldUri, file.newUri)
+                    const filesMetadata = await artifactManager.handleRename(workspaceFolder, file.oldUri, file.newUri)
 
-                for (const fileMetadata of filesMetadata) {
-                    fileUploadJobManager.jobQueue.push({
-                        eventType: FileUploadJobType.DID_RENAME_FILE,
-                        fileMetadata: fileMetadata,
-                        file: file,
-                    })
-                }
-            }
+                    for (const fileMetadata of filesMetadata) {
+                        fileUploadJobManager.jobQueue.push({
+                            eventType: FileUploadJobType.DID_RENAME_FILE,
+                            fileMetadata: fileMetadata,
+                            file: file,
+                        })
+                    }
+                },
+                logging
+            )
         } catch (error) {
             logging.error(`Error handling rename event: ${error}`)
         }

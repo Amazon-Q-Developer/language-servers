@@ -4,7 +4,11 @@ import * as CodeWhispererConstants from './constants'
 import { DependencyGraph, Truncation } from './dependencyGraph'
 import path = require('path')
 
-export const importRegex = /((global\s+)?using\s+(static\s+)?)([A-Z]\w*\s*?=\s*)?([A-Z]\w*(.[A-Z]\w*)*);/gm
+// A '.' between two names is matched as a literal dot, not as any character.
+export const importRegex = /((global\s+)?using\s+(static\s+)?)([A-Z]\w*\s*?=\s*)?([A-Z]\w*(\.[A-Z]\w*)*);/gm
+
+/** The message of the error of generateTruncation when copyFileToTmp does not copy the file to scan */
+export const fileToScanNotCopied = 'Error: File to scan could not be copied for the scan.'
 
 export class CsharpDependencyGraph extends DependencyGraph {
     // This contains a dictionary of namespace name and the set of filepaths, where namespace has been defined.
@@ -24,7 +28,7 @@ export class CsharpDependencyGraph extends DependencyGraph {
 
         const csharpFiles = await this.filterFiles(workspacePath, files)
 
-        const searchRegEx = new RegExp('namespace ([A-Z]\\w*(.[A-Z]\\w*)*)', 'g')
+        const searchRegEx = new RegExp('namespace ([A-Z]\\w*(\\.[A-Z]\\w*)*)', 'g')
         for (const filePath of csharpFiles) {
             const content = await this.workspace.fs.readFile(filePath)
             if (!content) {
@@ -55,6 +59,15 @@ export class CsharpDependencyGraph extends DependencyGraph {
             await sleep(1000)
             const truncDirPath = this.getTruncDirPath()
             await this.copyFilesToTmpDir(this._pickedSourceFiles, truncDirPath)
+            // copyFilesToTmpDir removes from _pickedSourceFiles each file for which copyFileToTmp returns false. When the
+            // file to scan is one of them, the scan removes the copies of the other files and fails; a failure of that
+            // removal is logged, not thrown.
+            if (!this._pickedSourceFiles.has(filePath)) {
+                await this.removeTmpFiles().catch(error =>
+                    this.logging.warn(`Copies of the files to scan not removed: ${error}`)
+                )
+                throw new Error(fileToScanNotCopied)
+            }
             const { zipFileBuffer, zipFileSize } = this.createZip(truncDirPath)
 
             return {
@@ -89,7 +102,9 @@ export class CsharpDependencyGraph extends DependencyGraph {
                     throw new Error('"undefined" is invalid for queued file.')
                 }
                 this._pickedSourceFiles.add(currentFilePath)
-                this._totalSize += (await this.workspace.fs.getFileSize(currentFilePath)).size
+                const fileSize = (await this.workspace.fs.getFileSize(currentFilePath)).size
+                this._totalSize += fileSize
+                const totalLinesBefore = this._totalLines
 
                 const content = await this.workspace.fs.readFile(currentFilePath)
 
@@ -100,6 +115,8 @@ export class CsharpDependencyGraph extends DependencyGraph {
                         q.push(dependency)
                     })
                 }
+                // copyFilesToTmpDir takes these off the totals when it does not copy the file
+                this.recordAddedToTotals(currentFilePath, fileSize, this._totalLines - totalLinesBefore)
             }
         }
         return this._pickedSourceFiles
@@ -113,12 +130,9 @@ export class CsharpDependencyGraph extends DependencyGraph {
     readImports(content: string) {
         const lineBreakRegex = new RegExp('\\r?\\n', 'g')
         this._totalLines += content.split(lineBreakRegex).length
-        const importNamespaceRegex = new RegExp(
-            '(\\s*(global\\s+)?using\\s+(static\\s+)?)([A-Z]\\w*\\s*?=\\s*)?([A-Z]\\w*(.[A-Z]\\w*)*);',
-            'g'
-        )
         const imports: string[] = []
-        for (const matchedStr of content.matchAll(importNamespaceRegex)) {
+        // A copy, so that the lastIndex of the exported regex does not change where matching starts
+        for (const matchedStr of content.matchAll(new RegExp(importRegex.source, importRegex.flags))) {
             imports.push(matchedStr[5])
         }
         return imports
@@ -158,7 +172,7 @@ export class CsharpDependencyGraph extends DependencyGraph {
     // filters out gitIgnored and non-c# files
     async filterFiles(rootPath: string, files: string[]): Promise<string[]> {
         const gitAllowedFiles = await this.filterOutGitIgnoredFiles(rootPath, files)
-        return gitAllowedFiles.filter(f => f.match(/.*.cs$/gi))
+        return gitAllowedFiles.filter(f => /\.cs$/i.test(f))
     }
 
     // Payload Size for C#: 1MB

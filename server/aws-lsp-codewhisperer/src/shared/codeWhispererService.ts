@@ -653,7 +653,9 @@ export class CodeWhispererServiceToken extends CodeWhispererServiceBase {
             }
 
             const r = this.mapCodeWhispererApiResponseToSuggestion(response, responseContext)
-            const firstSuggestionLogstr = r.suggestions.length > 0 ? `\n${r.suggestions[0].content}` : 'No suggestion'
+            // A suggestion continues the user's file and can repeat secrets from it, so only its length is logged
+            const firstSuggestionLogstr =
+                r.suggestions.length > 0 ? `${r.suggestions[0].content?.length ?? 0} characters` : 'No suggestion'
 
             logstr += `@@response metadata@@
     "requestId": ${responseContext.requestId},
@@ -663,7 +665,7 @@ export class CodeWhispererServiceToken extends CodeWhispererServiceBase {
     "predictionType": ${tokenRequest.predictionTypes?.toString() ?? 'Not specified (COMPLETIONS)'},
     "latency": ${Date.now() - beforeApiCall},
     "response.nextToken": ${response.nextToken},
-    "firstSuggestion": ${firstSuggestionLogstr}`
+    "firstSuggestionLength": ${firstSuggestionLogstr}`
 
             return r
         } catch (e) {
@@ -850,13 +852,14 @@ export class CodeWhispererServiceToken extends CodeWhispererServiceBase {
         this.#createSubscriptionTokenPromise = (async () => {
             try {
                 const r = await this.client.send(new CreateSubscriptionTokenCommand(this.withProfileArn(request)))
-                if (!r.encodedVerificationUrl) {
-                    this.logging.error(`setpaidtier
-    request: ${JSON.stringify(request)}
-    response: ${JSON.stringify(r as any)}
-    requestId: ${(r as any).$response?.requestId}
-    httpStatusCode: ${(r as any).$response?.httpResponse?.statusCode}
-    headers: ${JSON.stringify((r as any).$response?.httpResponse?.headers)}`)
+                // A statusOnly request normally gets no URL, so only other requests log a missing one
+                if (!r.encodedVerificationUrl && !request.statusOnly) {
+                    // Log only these four fields, not the request, the headers, the token or the rest of the response.
+                    this.logging.error(`setpaidtier: no encodedVerificationUrl
+    status: ${r.status}
+    hasToken: ${!!r.token}
+    requestId: ${r.$metadata?.requestId}
+    httpStatusCode: ${r.$metadata?.httpStatusCode}`)
                 }
                 return r
             } finally {

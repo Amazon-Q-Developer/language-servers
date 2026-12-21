@@ -132,6 +132,8 @@ import {
     restorePropertyNames,
     sanitizeInput,
     sanitizeRequestInput,
+    createLineRestorer,
+    hasRemovedCharacters,
 } from '../../shared/utils'
 import { getCodeWhispererLanguageIdFromPath } from '../../shared/languageDetection'
 import { HELP_MESSAGE, loadingMessage } from '../chat/constants'
@@ -4238,6 +4240,7 @@ export class AgenticChatController implements ChatHandlers {
         IdleWorkspaceManager.recordActivityTimestamp()
 
         const triggerContext = await this.#getInlineChatTriggerContext(params)
+        const selectedLines = await this.#getInlineChatSelectedLines(params)
 
         let response: ChatCommandOutput
         let requestInput: ChatCommandInput
@@ -4275,7 +4278,8 @@ export class AgenticChatController implements ChatHandlers {
             const result = await this.#processSendMessageResponseForInlineChat(
                 response,
                 metric,
-                params.partialResultToken
+                params.partialResultToken,
+                selectedLines
             )
 
             return result.success
@@ -4719,6 +4723,30 @@ export class AgenticChatController implements ChatHandlers {
     async #getInlineChatTriggerContext(params: InlineChatParams) {
         let triggerContext: TriggerContext = await this.#triggerContext.getNewTriggerContext(params)
         return triggerContext
+    }
+
+    /**
+     * The full lines of the first cursor position or selection in the document, or undefined when the request has no
+     * document or cursor, or when the lines cannot be read. A selection that ends at character 0 of a later line does
+     * not include that line.
+     */
+    async #getInlineChatSelectedLines(params: InlineChatParams): Promise<string | undefined> {
+        const cursor = params.cursorState?.[0]
+        if (!params.textDocument?.uri || !cursor) {
+            return undefined
+        }
+        try {
+            const document = await this.#triggerContext.getTextDocumentFromUri(params.textDocument.uri)
+            const { start, end } = 'range' in cursor ? cursor.range : { start: cursor.position, end: cursor.position }
+            const endLine = end.character === 0 && end.line > start.line ? end.line : end.line + 1
+            return document?.getText({
+                start: { line: start.line, character: 0 },
+                end: { line: endLine, character: 0 },
+            })
+        } catch (err) {
+            this.#log(`Could not read the inline chat selection: ${getErrorMsg(err as Error)}`)
+            return undefined
+        }
     }
 
     async #resolveAbsolutePath(relativePath: string): Promise<string | undefined> {
@@ -5315,10 +5343,44 @@ export class AgenticChatController implements ChatHandlers {
     async #processSendMessageResponseForInlineChat(
         response: ChatCommandOutput,
         metric: Metric<AddMessageEvent>,
-        partialResultToken?: string | number
+        partialResultToken?: string | number,
+        selectedLines?: string
     ): Promise<Result<ChatResultWithMetadata, string>> {
         const requestId = response.$metadata.requestId!
         const chatEventParser = new ChatEventParser(requestId, metric, this.#features.logging)
+        // The model reads the selection without invisible characters.
+        // createLineRestorer says which lines get them back. Without such characters, every line of the selection is
+        // its own shown form, so no line would change.
+        const restorer =
+            selectedLines && hasRemovedCharacters(selectedLines) ? createLineRestorer(selectedLines) : undefined
+        const restoreLines = (result: Result<ChatResultWithMetadata, string>, partial: boolean) => {
+            const chatResult = result.success ? result.data.chatResult : undefined
+            if (restorer && chatResult?.body) {
+                // Span offsets are taken as UTF-16 offsets into the body.
+                // A line that a code reference starts or ends inside stays as the model wrote it
+                const spans = (chatResult.codeReference ?? []).flatMap(reference =>
+                    reference.recommendationContentSpan
+                        ? [reference.recommendationContentSpan.start, reference.recommendationContentSpan.end]
+                        : []
+                )
+                // In a partial body, a last line with no line break after it is left as the model wrote it
+                const end = partial
+                    ? Math.max(chatResult.body.lastIndexOf('\n'), chatResult.body.lastIndexOf('\r')) + 1
+                    : chatResult.body.length
+                const { text, shift } = restorer(chatResult.body.slice(0, end), spans)
+                chatResult.body = text + chatResult.body.slice(end)
+                chatResult.codeReference = chatResult.codeReference?.map(reference => {
+                    const span = reference.recommendationContentSpan
+                    return span
+                        ? {
+                              ...reference,
+                              recommendationContentSpan: { start: shift(span.start), end: shift(span.end) },
+                          }
+                        : reference
+                })
+            }
+            return result
+        }
 
         let chatEventStream = undefined
         if ('generateAssistantResponseResponse' in response) {
@@ -5328,7 +5390,7 @@ export class AgenticChatController implements ChatHandlers {
         }
 
         for await (const chatEvent of chatEventStream!) {
-            const result = chatEventParser.processPartialEvent(chatEvent)
+            const result = restoreLines(chatEventParser.processPartialEvent(chatEvent), true)
 
             // terminate early when there is an error
             if (!result.success) {
@@ -5338,7 +5400,7 @@ export class AgenticChatController implements ChatHandlers {
             await this.#sendProgressToClient(result.data.chatResult, partialResultToken)
         }
 
-        return chatEventParser.getResult()
+        return restoreLines(chatEventParser.getResult(), false)
     }
 
     /**

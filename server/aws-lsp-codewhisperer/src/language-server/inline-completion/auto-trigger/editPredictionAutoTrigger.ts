@@ -236,7 +236,7 @@ export class EditClassifier {
         }
         // 1. Last Character
         const lastChar = this.features.lastCharacter
-        const myLastCharCoef = lastCharCoefficients[lastChar] ?? 0
+        const myLastCharCoef = Object.hasOwn(lastCharCoefficients, lastChar) ? lastCharCoefficients[lastChar] : 0
 
         // 2. Last Line Length
         const lastLineLength = this.features.lastLineLength
@@ -270,11 +270,11 @@ export class EditClassifier {
 
         // 6. Language
         const lang = this.features.language
-        const myLangCoef = languageCoefficients[lang] ?? 0
+        const myLangCoef = Object.hasOwn(languageCoefficients, lang) ? languageCoefficients[lang] : 0
 
         // 7. Keyword
         const kw = this.features.keyword
-        const myKeywordCoef = keyWordCoefficients[kw] ?? 0
+        const myKeywordCoef = Object.hasOwn(keyWordCoefficients, kw) ? keyWordCoefficients[kw] : 0
 
         // 8. AR
         const myArCoef = arCoefficients.previous5 * this.features.userAR
@@ -295,12 +295,19 @@ export class EditClassifier {
 
         const probability = sigmoid(logit)
 
+        // A keyword or a last character that is a key of its coefficient table is one of a fixed set of values. Any
+        // other value can hold text of the user's file, so only its length is logged.
+        const loggedFeatures = {
+            ...this.features,
+            lastCharacter: Object.hasOwn(lastCharCoefficients, lastChar) ? lastChar : { length: lastChar.length },
+            keyword: Object.hasOwn(keyWordCoefficients, kw) ? kw : { length: kw.length },
+        }
         this.logging.log(`classifier:
 "logit": ${logit},
 "probability": ${probability},
 "threshold": ${EditClassifier.THRESHOLD},
 @@features@@ 
-${JSON.stringify(this.features, undefined, 2)}
+${JSON.stringify(loggedFeatures, undefined, 2)}
 @@linear combination of features@@
 ${JSON.stringify(
     {
@@ -343,19 +350,19 @@ ${JSON.stringify(
         const editHistory = oldest ? EditClassifier.processEditHistory(oldest.content) : undefined
         const normalizedEditHistory = editHistory ? EditClassifier.normalizedRecentEdit(editHistory) : undefined
 
-        this.logging.log(`lastLineFileContext: 
-${params.fileContext.leftContextAtCurLine}
+        // The current line and the edits hold text of the user's file, so only their lengths are logged
+        this.logging.log(`lastLineFileContextLength: ${params.fileContext.leftContextAtCurLine.length}
 recent decisions: 
 ${JSON.stringify(params.recentDecisions)}
-recent edits:
-@@raw oldest edit@@
-${oldest.content}
+recent edits: ${params.recentEdits.supplementalContextItems.length}
+@@raw oldest edit length@@
+${oldest ? oldest.content.length : 'none'}
 @@raw numbers@@
 ${JSON.stringify(editHistory, undefined, 2)}
 @@normalized numbers@@
 ${JSON.stringify(normalizedEditHistory, undefined, 2)}
-@@edits array@@
-${params.recentEdits.supplementalContextItems.map(it => it.content)}`)
+@@edit lengths@@
+${params.recentEdits.supplementalContextItems.map(it => it.content.length)}`)
 
         // 6. Language
         const lang = params.fileContext.programmingLanguage

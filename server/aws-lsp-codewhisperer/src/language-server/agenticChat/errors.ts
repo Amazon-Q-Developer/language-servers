@@ -141,6 +141,15 @@ export class FileExistsWithSameContentError extends FileOperationError {
     }
 }
 
+export class FileDiffersOnlyByHiddenCharactersError extends FileOperationError {
+    constructor() {
+        super(
+            'The file differs from fileText only by characters that are not shown, so fsWrite made no change. fsWrite puts them back only on a line of fileText that is not blank and that equals the shown form of exactly one distinct line of the file, read without a byte-order mark at its start, also when that line becomes the first line. A byte-order mark at the start of the file stays there only when fileText is not empty and the new first line is the same as the old first line after the mark, including the characters that are not shown. Otherwise that mark is dropped, but the new first line can still start with characters that it kept. Then, when the new text starts with characters that are not shown directly followed by #!, and the old file did not start that way, those characters are dropped so that the file starts with #!. You cannot see these characters. To remove them, use a shell command, or fsReplace with an oldStr that includes them.',
+            'The file differs only by characters that are not shown, so no change was made.'
+        )
+    }
+}
+
 export class EmptyAppendContentError extends FileOperationError {
     constructor() {
         super('Content to append must not be empty', 'No content provided to append.')
@@ -228,6 +237,9 @@ export function createFileOperationError(error: Error): FileOperationError {
     }
     if (message === 'The file already exists with the same content') {
         return new FileExistsWithSameContentError()
+    }
+    if (message === new FileDiffersOnlyByHiddenCharactersError().message) {
+        return new FileDiffersOnlyByHiddenCharactersError()
     }
     if (message === 'Content to append must not be empty') {
         return new EmptyAppendContentError()

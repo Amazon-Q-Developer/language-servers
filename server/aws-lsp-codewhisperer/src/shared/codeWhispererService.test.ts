@@ -399,6 +399,140 @@ describe('CodeWhispererService', function () {
 
                 assert.strictEqual(withProfileArnStub.calledOnceWith(mockRequest), true)
             })
+
+            const leftText = 'const left = "left-marker-value"\nconst token = '
+            const rightText = '\nconst right = "right-marker-value"\n'
+
+            async function generateAndReadLog(response: object) {
+                ;(service as any).client = {
+                    send: sandbox.stub().resolves({ ...response, $metadata: { requestId: 'test-request-id' } }),
+                }
+                const result = await service.generateSuggestions({
+                    fileContext: {
+                        filename: 'test.js',
+                        programmingLanguage: { languageName: 'javascript' },
+                        leftFileContent: leftText,
+                        rightFileContent: rightText,
+                    },
+                    maxResults: 1,
+                })
+                const logged = mockLogging.info
+                    .getCalls()
+                    .map((call: sinon.SinonSpyCall) => String(call.args[0]))
+                    .join('\n')
+                // The file text of the request is logged only as its lengths
+                assert.ok(!logged.includes('left-marker-value') && !logged.includes('right-marker-value'), logged)
+                assert.ok(logged.includes(`"leftContextLength": ${leftText.length},`), logged)
+                assert.ok(logged.includes(`rightContextLength: ${rightText.length},`), logged)
+                return { result, logged }
+            }
+
+            it('logs the length of the first suggestion, not its text', async function () {
+                const suggestion = 'const token = "suggestion-marker-value"'
+                const { result, logged } = await generateAndReadLog({
+                    completions: [{ content: suggestion, references: [] }],
+                })
+
+                assert.strictEqual(result.suggestions[0].content, suggestion)
+                assert.ok(logged.includes(`"firstSuggestionLength": ${suggestion.length} characters`), logged)
+                assert.ok(!logged.includes('suggestion-marker-value'), logged)
+            })
+
+            it('logs the length of the first edit suggestion, not its text', async function () {
+                const suggestion = 'const token = "edit-marker-value"'
+                const { result, logged } = await generateAndReadLog({
+                    predictions: [{ edit: { content: suggestion, references: [] } }],
+                })
+
+                assert.strictEqual(result.suggestions[0].content, suggestion)
+                assert.ok(logged.includes(`"firstSuggestionLength": ${suggestion.length} characters`), logged)
+                assert.ok(!logged.includes('edit-marker-value'), logged)
+            })
+
+            it('logs that there is no suggestion when the response has none', async function () {
+                const { logged } = await generateAndReadLog({ completions: [] })
+
+                assert.ok(logged.includes('"firstSuggestionLength": No suggestion'), logged)
+            })
+
+            it('logs a length of 0 for a first suggestion without content', async function () {
+                const { logged } = await generateAndReadLog({ completions: [{ references: [] }] })
+
+                assert.ok(logged.includes('"firstSuggestionLength": 0 characters'), logged)
+            })
+        })
+
+        describe('createSubscriptionToken', function () {
+            function stubResponse(response: object) {
+                ;(service as any).client = {
+                    send: sandbox.stub().resolves({
+                        ...response,
+                        // The token client adds the HTTP response headers to $metadata as httpHeaders
+                        $metadata: {
+                            requestId: 'sub-request-id',
+                            httpStatusCode: 200,
+                            httpHeaders: { 'x-sub-header': 'sub-header-value' },
+                        },
+                    }),
+                }
+            }
+
+            function errorLog() {
+                return mockLogging.error
+                    .getCalls()
+                    .map((call: sinon.SinonSpyCall) => String(call.args[0]))
+                    .join('\n')
+            }
+
+            it('logs status, token presence, request ID and HTTP status but not the token, header value or client token when the URL is missing', async function () {
+                stubResponse({ status: 'ACTIVE', token: 'sub-token-value' })
+
+                const r = await service.createSubscriptionToken({ clientToken: 'sub-client-token' } as any)
+
+                assert.strictEqual(r.token, 'sub-token-value')
+                const logged = errorLog()
+                assert.ok(!logged.includes('sub-token-value'), logged)
+                assert.ok(!logged.includes('sub-header-value'), logged)
+                assert.ok(!logged.includes('sub-client-token'), logged)
+                assert.ok(logged.includes('status: ACTIVE'), logged)
+                assert.ok(logged.includes('hasToken: true'), logged)
+                assert.ok(logged.includes('requestId: sub-request-id'), logged)
+                assert.ok(logged.includes('httpStatusCode: 200'), logged)
+            })
+
+            it('logs hasToken false when the response has no token', async function () {
+                stubResponse({ status: 'INACTIVE' })
+
+                await service.createSubscriptionToken({} as any)
+
+                const logged = errorLog()
+                assert.ok(logged.includes('status: INACTIVE'), logged)
+                assert.ok(logged.includes('hasToken: false'), logged)
+            })
+
+            it('does not log a missing URL when the response has a verification URL', async function () {
+                stubResponse({ status: 'INACTIVE', encodedVerificationUrl: 'https://example.com/verify' })
+
+                await service.createSubscriptionToken({} as any)
+
+                assert.ok(!errorLog().includes('setpaidtier'), errorLog())
+            })
+
+            it('does not log a missing URL for a status-only request', async function () {
+                stubResponse({ status: 'ACTIVE' })
+
+                await service.createSubscriptionToken({ statusOnly: true } as any)
+
+                assert.ok(!errorLog().includes('setpaidtier'), errorLog())
+            })
+
+            it('logs a missing URL for a request that is not status-only', async function () {
+                stubResponse({ status: 'INACTIVE' })
+
+                await service.createSubscriptionToken({ statusOnly: false } as any)
+
+                assert.ok(errorLog().includes('setpaidtier: no encodedVerificationUrl'), errorLog())
+            })
         })
     })
 })
