@@ -562,7 +562,7 @@ export class OAuthClient {
     private static async discoverProtectedResourceMetadata(rs: URL): Promise<any | undefined> {
         const pathname = rs.pathname.endsWith('/') ? rs.pathname.slice(0, -1) : rs.pathname
         const hasPath = pathname !== '' && pathname !== '/'
-        // The kind of each URL names it in the log line, which leaves out the path
+        // The kind of each URL names it in the log lines, which leave out the path
         const urlsToTry = [
             {
                 url: new URL(`/.well-known/oauth-protected-resource${pathname}`, rs.origin).toString(),
@@ -587,7 +587,10 @@ export class OAuthClient {
                     continue
                 }
                 prm = await resp.json()
-            } catch {
+            } catch (e) {
+                this.logger.info(
+                    `OAuth: ignoring the ${kind} resource metadata at ${urlForLog(url)} — ${e instanceof Error ? e.message : String(e)}`
+                )
                 continue // Try next URL
             }
             if (this.resourceMatches(prm?.resource, rs)) {
@@ -620,7 +623,8 @@ export class OAuthClient {
 
     /**
      * Whether authorization server metadata names the issuer that its metadata URL was built from (RFC 8414
-     * section 3.3). The URLs are compared after parsing, without one trailing slash of the path.
+     * section 3.3). The URLs are compared after parsing, without the user name and password and without one trailing
+     * slash of the path.
      */
     private static issuerMatches(issuer: unknown, expected: string | URL): boolean {
         if (typeof issuer !== 'string') {
@@ -673,7 +677,10 @@ export class OAuthClient {
         let meta: Meta
         try {
             meta = await this.json<Meta>(url, rs, 'authorization server')
-        } catch {
+        } catch (e) {
+            this.logger.info(
+                `OAuth: ignoring the authorization server metadata at ${urlForLog(url)} — ${e instanceof Error ? e.message : String(e)}`
+            )
             return undefined
         }
         if (this.issuerMatches(meta?.issuer, issuer)) {
@@ -707,7 +714,10 @@ export class OAuthClient {
         }
     }
 
-    /** DCR: POST client metadata → client_id; cache to disk */
+    /**
+     * DCR: POST client metadata → client_id, unless the cached registration is reused. Writes nothing; the caller
+     * saves the registration after the sign-in with it succeeds.
+     */
     private static async obtainClient(
         meta: Meta,
         file: string,
@@ -731,7 +741,7 @@ export class OAuthClient {
                 return existing
             }
             this.logger.info(
-                'OAuth: the cached client registration is for other endpoints or another callback port; registering again'
+                'OAuth: the cached client registration is for other endpoints or another callback port, or no valid endpoints were pinned; registering again'
             )
         }
 

@@ -15,7 +15,10 @@ import * as tls from 'tls'
 import * as zlib from 'zlib'
 import { OAuthClient } from './mcpOauthClient'
 
-/** Resolves each host name to its next list of addresses; the last list repeats */
+/**
+ * Resolves each host name to its next list of addresses; the last list repeats. A name that is not in `answers` fails
+ * with ENOTFOUND.
+ */
 function resolveAs(answers: Record<string, string[][]>): sinon.SinonStub {
     const calls: Record<string, number> = {}
     return sinon.stub(OAuthClient as any, 'lookupHost').callsFake(async (host: unknown) => {
@@ -621,6 +624,12 @@ describe('OAuthClient request connections', function () {
         for (const name of ['servername', 'host', 'checkServerIdentity', 'ca', 'rejectUnauthorized'] as const) {
             assert.equal(captured?.options[name], undefined, name)
         }
+        // The default headers only: Node would take the TLS server name from a host header
+        assert.deepEqual(captured?.options.headers, {
+            accept: '*/*',
+            'accept-encoding': 'identity',
+            'user-agent': 'node',
+        })
     })
 
     describe('connectLookup()', () => {
@@ -907,8 +916,9 @@ describe('OAuthClient scope of the MCP server', function () {
         }
     })
 
-    it('counts a host name as public when its address is blocked, without a connection', async () => {
-        resolveAs({ 'mcp.example.test': [['169.254.169.254']] })
+    it('counts a host name as public when one of its addresses is blocked, without a connection', async () => {
+        // Without the refusal, the connection would reach the listener on 127.0.0.1
+        resolveAs({ 'mcp.example.test': [['127.0.0.1', '169.254.169.254']] })
         const connect = sinon.spy(tls, 'connect')
 
         assert.equal(await serverScope(`https://mcp.example.test:${port}/mcp`), 'public')
@@ -1371,7 +1381,7 @@ describe('OAuthClient response bodies', function () {
         await closed(sockets[0])
     })
 
-    it('limits the error text of a failed JSON request to 300 characters', async () => {
+    it('limits the response text in the error message of a failed JSON request to 300 characters', async () => {
         answer = (_req, res) => res.writeHead(500).end('x'.repeat(1000))
 
         await assert.rejects(

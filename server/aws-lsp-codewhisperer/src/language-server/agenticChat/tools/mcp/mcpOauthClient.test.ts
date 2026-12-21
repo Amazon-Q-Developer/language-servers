@@ -1244,7 +1244,7 @@ describe('OAuthClient getValidAccessToken()', () => {
         })
     }
 
-    describe('silent refresh without valid pinned endpoints', () => {
+    describe('silent refresh that returns no token', () => {
         const expiredToken = {
             access_token: 'expired',
             expires_in: 1,
@@ -2116,6 +2116,40 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
         expect(meta.token_endpoint).to.equal('https://mcp.example.com/mcp/access_token')
     })
 
+    it('logs the origin and the error of each refused authorization server metadata URL', async () => {
+        const info = sinon.spy(fakeLogger as any, 'info')
+        const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
+
+        const meta = await (OAuthClient as any).discoverAuthorizationServerMetadata(
+            new URL('https://10.0.0.5/tenant'),
+            publicServer
+        )
+
+        expect(meta).to.be.undefined
+        sinon.assert.notCalled(fetchStub)
+        // One line for each of the three metadata URLs, without their path
+        const line =
+            'OAuth: ignoring the authorization server metadata at https://10.0.0.5 — OAuth: authorization server is on a private address, which this MCP server cannot send the client to'
+        expect(info.withArgs(line).callCount).to.equal(3)
+    })
+
+    it('logs the origin and the error of each refused resource metadata URL', async () => {
+        const info = sinon.spy(fakeLogger as any, 'info')
+
+        // The host name of the MCP server resolves to a link-local address, which the client does not connect to
+        const prm = await (OAuthClient as any).discoverProtectedResourceMetadata(
+            new URL('https://mcp.metadata.example.com/mcp')
+        )
+
+        expect(prm).to.be.undefined
+        for (const kind of ['path-aware', 'root']) {
+            sinon.assert.calledWith(
+                info,
+                `OAuth: ignoring the ${kind} resource metadata at https://mcp.metadata.example.com — OAuth: resource metadata is on a link-local or reserved address, which the client does not connect to`
+            )
+        }
+    })
+
     it('does not send the client registration to a link-local address', async () => {
         const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
         sinon.stub(fakeWorkspace.fs, 'exists').resolves(false)
@@ -2550,7 +2584,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
 
             await (OAuthClient as any).discoverAS(new URL('https://mcp.example.com'))
 
-            const ignored = logLines().filter(line => line.startsWith('OAuth: ignoring the '))
+            const ignored = logLines().filter(line => /^OAuth: ignoring the \S+ resource metadata at /.test(line))
             expect(ignored).to.deep.equal([
                 'OAuth: ignoring the root resource metadata at https://mcp.example.com: its resource is not the MCP server URL',
             ])
