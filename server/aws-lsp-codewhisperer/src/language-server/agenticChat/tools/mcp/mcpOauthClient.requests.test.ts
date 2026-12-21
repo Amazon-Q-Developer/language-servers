@@ -200,7 +200,7 @@ describe('OAuthClient token requests', function () {
         sinon.assert.calledOnce(showDocument)
     })
 
-    it('opens a loopback HTTP authorization endpoint in the external browser', async () => {
+    it('opens a loopback HTTP authorization endpoint in the external browser for an MCP server on this computer', async () => {
         const token = await exchange('authorization_code', 'none', endpointUrl, 'http://127.0.0.1:9/authorize')
         assert.equal(token.access_token, 'test-access-token')
         sinon.assert.calledOnce(showDocument)
@@ -430,7 +430,7 @@ describe('OAuthClient request connections', function () {
         ['10.0.0.1', 'private'],
         ['169.254.169.254', 'link-local or reserved'],
     ]) {
-        it(`does not connect when the connection resolves a public host name to ${later}`, async () => {
+        it(`does not connect when the connection resolves a public host name to ${later} for a public MCP server`, async () => {
             resolveAs({ 'mcp.example.com': [['93.184.216.34']], 'auth.example.test': [['93.184.216.35'], [later]] })
             const handed = recordConnectAddresses()
 
@@ -442,7 +442,7 @@ describe('OAuthClient request connections', function () {
         })
     }
 
-    it('does not send the refresh token when the connection resolves the token endpoint to a loopback address', async () => {
+    it('does not send the refresh token when the connection resolves the token endpoint to a loopback address for a public MCP server', async () => {
         resolveAs({ 'mcp.example.com': [['93.184.216.34']], 'auth.example.test': [['93.184.216.35'], ['127.0.0.1']] })
         const handed = recordConnectAddresses()
 

@@ -1253,9 +1253,9 @@ describe('OAuthClient getValidAccessToken()', () => {
         }
         const cachedReg = { client_id: 'cid', client_secret: 'csecret' }
 
-        function stubDisk(meta: unknown, reg: unknown = cachedReg): void {
+        function stubDisk(meta: unknown, reg: unknown = cachedReg, token: unknown = expiredToken): void {
             sinon.stub(OAuthClient as any, 'read').callsFake(async (file: unknown) => {
-                if (String(file).endsWith('.token.json')) return expiredToken
+                if (String(file).endsWith('.token.json')) return token
                 if (String(file).endsWith('.registration.json')) return reg
                 if (String(file).endsWith('.meta.json')) return meta
                 return undefined
@@ -1305,6 +1305,28 @@ describe('OAuthClient getValidAccessToken()', () => {
                 expect(write.called).to.be.false
             })
         }
+
+        it('does not send a refresh token that another token endpoint issued to the pinned one', async () => {
+            const pinnedMeta = { token_endpoint: 'https://pinned.example.com/token' }
+            stubDisk(
+                pinnedMeta,
+                { ...cachedReg, token_endpoint: pinnedMeta.token_endpoint },
+                { ...expiredToken, token_endpoint: 'https://other.example.com/token' }
+            )
+            const refresh = sinon.stub(OAuthClient as any, 'refreshGrant')
+            const info: sinon.SinonSpy = sinon.spy(fakeLogger as any, 'info')
+
+            const token = await OAuthClient.getValidAccessToken(new URL('https://api.example.com/mcp'), {
+                interactive: false,
+            })
+
+            expect(token).to.be.undefined
+            sinon.assert.notCalled(refresh)
+            sinon.assert.calledWith(
+                info,
+                'OAuth: the client registration or the token is for another token endpoint; skipping the refresh grant'
+            )
+        })
 
         for (const [failure, outcome] of [
             ['is rejected', () => Promise.resolve(undefined)],
@@ -1466,7 +1488,7 @@ describe('OAuthClient getValidAccessToken()', () => {
                 .map((c: sinon.SinonSpyCall) => c.args[1])
         }
 
-        it('registers again when discovery finds another token endpoint, and saves the registration after the sign-in', async () => {
+        it('registers again when discovery finds other endpoints than the pinned ones, and saves the new registration after the sign-in', async () => {
             stubDisk(pinnedMeta, { ...cachedReg, token_endpoint: pinnedMeta.token_endpoint })
             sinon.stub(OAuthClient as any, 'refreshGrant').resolves(undefined)
             sinon.stub(OAuthClient as any, 'discoverAS').resolves(discovered)
@@ -1530,7 +1552,7 @@ describe('OAuthClient getValidAccessToken()', () => {
         // Discovery finds the endpoints of the last sign-in
         const samePin = { ...pinnedMeta }
 
-        describe('with endpoints that changed since the last sign-in', () => {
+        describe('with or without endpoints that changed since the last sign-in', () => {
             const savedReg = { ...cachedReg, token_endpoint: pinnedMeta.token_endpoint }
 
             function signInWith(found: unknown) {
@@ -1701,23 +1723,6 @@ describe('OAuthClient getValidAccessToken()', () => {
             })
         }
 
-        it('does not send a refresh token that another token endpoint issued to the pinned one', async () => {
-            stubTokenFromOtherEndpoint()
-            const refresh = sinon.stub(OAuthClient as any, 'refreshGrant')
-            const info: sinon.SinonSpy = sinon.spy(fakeLogger as any, 'info')
-
-            const token = await OAuthClient.getValidAccessToken(new URL('https://api.example.com/mcp'), {
-                interactive: false,
-            })
-
-            expect(token).to.be.undefined
-            sinon.assert.notCalled(refresh)
-            sinon.assert.calledWith(
-                info,
-                'OAuth: the client registration or the token is for another token endpoint; skipping the refresh grant'
-            )
-        })
-
         it('signs in in the browser instead of sending a refresh token that another token endpoint issued', async () => {
             stubTokenFromOtherEndpoint()
             const refresh = sinon.stub(OAuthClient as any, 'refreshGrant')
@@ -1855,7 +1860,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             ['http://localhost:3000/mcp', 'https://partly-blocked.example.com/token', false],
             // The host that the user chose is allowed
             ['https://10.9.9.9/mcp', 'https://10.9.9.9:8443/token', true],
-            // An IP address in the MCP server URL gives its own scope
+            // An IP address in the MCP server URL gives its own scope, except that a blocked address counts as public
             ['https://10.9.9.9/mcp', 'https://10.0.0.5/token', true],
             ['https://169.254.1.1/mcp', 'https://10.0.0.5/token', false],
             // For a host name, the checked connection decides, not the DNS answer: the address that it reached
@@ -2044,7 +2049,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
                 expect(fetchStub.secondCall.args[0]).to.equal('http://127.0.0.1:9/metadata')
             })
 
-            it('does not follow a redirect over http to another host', async () => {
+            it('does not follow a redirect over http to another host that is not a loopback address', async () => {
                 const fetchStub = sinon
                     .stub(OAuthClient as any, 'fetchCompat')
                     .resolves(redirectTo('http://other.example.com/metadata'))
@@ -2230,7 +2235,9 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
         }
 
         it('closes the callback server and saves no cache files when the browser destination is refused', async () => {
+            let listenersAtClose: number | undefined
             const close = sinon.stub().callsFake((done: () => void) => {
+                listenersAtClose = callback.listenerCount('request')
                 callback.removeAllListeners()
                 done()
                 return callback
@@ -2257,12 +2264,12 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             sinon.assert.notCalled(write)
             sinon.assert.notCalled(showDocument)
             sinon.assert.notCalled(fetchStub)
-            expect(callback.listenerCount('request')).to.equal(0)
+            expect(listenersAtClose).to.equal(0)
         })
     })
 
     it('does not open the browser when the token endpoint of a public MCP server is on a loopback address', async () => {
-        const showDocument = sinon.stub().resolves({ success: true })
+        const showDocument = sinon.stub().rejects(new Error('BROWSER_LAUNCHED'))
         OAuthClient.initialize(fakeWorkspace, fakeLogger as any, { window: { showDocument } } as any)
         const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
         try {
