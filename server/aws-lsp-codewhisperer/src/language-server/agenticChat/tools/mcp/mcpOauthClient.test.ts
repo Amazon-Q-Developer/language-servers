@@ -1262,29 +1262,40 @@ describe('OAuthClient getValidAccessToken()', () => {
             })
         }
 
-        const cases: [string, unknown, unknown][] = [
+        const noValidPin = 'OAuth: no valid pinned endpoints or client registration; skipping the refresh grant'
+        // Each situation, the pinned meta and the registration on disk, and the info line of the skipped refresh grant
+        const cases: [string, unknown, unknown, string][] = [
             // A token cached before pinning existed has no pinned meta on disk
-            ['no endpoints were pinned', undefined, cachedReg],
+            ['no endpoints were pinned', undefined, cachedReg, noValidPin],
             [
                 'the pinned token endpoint is not secure',
                 { token_endpoint: 'http://insecure.example.com/token' },
                 cachedReg,
+                noValidPin,
             ],
             [
                 'the pinned token endpoint has a user name or password',
                 { token_endpoint: 'https://u:p@pinned.example.com/token' },
                 cachedReg,
+                noValidPin,
             ],
-            ['no client registration is saved', { token_endpoint: 'https://pinned.example.com/token' }, null],
+            [
+                'no client registration is saved',
+                { token_endpoint: 'https://pinned.example.com/token' },
+                null,
+                noValidPin,
+            ],
             [
                 'the client registration is for another token endpoint',
                 { token_endpoint: 'https://pinned.example.com/token' },
                 { ...cachedReg, token_endpoint: 'https://other.example.com/token' },
+                'OAuth: the client registration or the token is for another token endpoint; skipping the refresh grant',
             ],
         ]
-        for (const [situation, meta, reg] of cases) {
+        for (const [situation, meta, reg, line] of cases) {
             it(`does not send the refresh token or run discovery when ${situation}`, async () => {
                 stubDisk(meta, reg)
+                const info: sinon.SinonSpy = sinon.spy(fakeLogger as any, 'info')
                 const discover = sinon.stub(OAuthClient as any, 'discoverAS').resolves({
                     authorization_endpoint: 'https://discovered.example.com/authorize',
                     token_endpoint: 'https://discovered.example.com/token',
@@ -1303,6 +1314,7 @@ describe('OAuthClient getValidAccessToken()', () => {
                 expect(refresh.called).to.be.false
                 expect(fetchStub.called).to.be.false
                 expect(write.called).to.be.false
+                sinon.assert.calledWith(info, line)
             })
         }
 
@@ -1758,6 +1770,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
                 'mcp.changed.example.com': ['127.0.0.1'],
                 'mcp.split.example.com': ['10.0.0.4', '127.0.0.1'],
                 'mcp.metadata.example.com': ['169.254.169.254'],
+                'unclassified.example.com': ['93.184.216.38', 'not-an-ip-address'],
             }
             const found = addresses[String(host)]
             if (!found) {
@@ -1817,6 +1830,8 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             ['https://metadata.example.com/', 'blocked'],
             ['https://mixed.example.com/', ['public', 'private']],
             ['https://partly-blocked.example.com/', ['public', 'blocked']],
+            // An address that addressScope cannot classify counts as blocked
+            ['https://unclassified.example.com/', ['public', 'blocked']],
             ['https://unknown.example.com/', undefined],
         ]
         for (const [url, scope] of cases) {

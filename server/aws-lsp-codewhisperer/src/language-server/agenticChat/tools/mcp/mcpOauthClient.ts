@@ -195,6 +195,21 @@ function urlForLog(url: string | URL): string {
     return new URL(String(url)).origin
 }
 
+/**
+ * The reason of a failed metadata request for a log line, without text of the response body. A message in the form of
+ * an HTTP error of OAuthClient.json gives the part before the response text: the status, the origin and the label. A
+ * SyntaxError, which in a metadata request only JSON.parse of the response body throws, gives a fixed text. Any other
+ * error gives its message, and a value that is not an Error gives its text.
+ */
+function failureForLog(e: unknown): string {
+    if (e instanceof SyntaxError) {
+        return 'the response is not valid JSON'
+    }
+    const message = e instanceof Error ? e.message : String(e)
+    // OAuthClient.json: `HTTP <status>@<origin> (<label>) — <response text>`
+    return /^HTTP \d+@\S+ \([^)]*\)(?= — )/.exec(message)?.[0] ?? message
+}
+
 /** The MCP server URL for the OAuth `resource` parameter: a copy without its user name, password and fragment */
 function resourceParameter(rs: URL): string {
     const resource = resourceUrlFromServerUrl(rs)
@@ -228,10 +243,12 @@ function decodedBody(response: http.IncomingMessage): { body: Readable; decoded?
     throw new Error(`OAuth: the response has the content encoding ${encoding.slice(0, 50)}, which is not supported`)
 }
 
-/** The scopes of resolved addresses, or undefined when none of them is an IP address */
+/**
+ * The scopes of resolved addresses. An address that addressScope cannot classify counts as blocked. Undefined for an
+ * empty list.
+ */
 function scopesOf(addresses: { address: string }[]): AddressScope[] | undefined {
-    const scopes = addresses.map(a => addressScope(a.address)).filter((s): s is AddressScope => s !== undefined)
-    return scopes.length > 0 ? scopes : undefined
+    return addresses.length > 0 ? addresses.map(a => addressScope(a.address) ?? 'blocked') : undefined
 }
 
 /** The scope of a target with these scopes: 'blocked' if any is blocked, else the one closest to this computer */
@@ -457,7 +474,7 @@ export class OAuthClient {
     ): Promise<Token | undefined> {
         const reg = await this.read<Registration>(regPath)
         if (!pinned || !reg || !token.refresh_token) {
-            this.logger.info('OAuth: no pinned endpoints or client registration; skipping the refresh grant')
+            this.logger.info('OAuth: no valid pinned endpoints or client registration; skipping the refresh grant')
             return undefined
         }
         // A token or a registration that records its token endpoint is used only with that endpoint
@@ -589,7 +606,7 @@ export class OAuthClient {
                 prm = await resp.json()
             } catch (e) {
                 this.logger.info(
-                    `OAuth: ignoring the ${kind} resource metadata at ${urlForLog(url)} — ${e instanceof Error ? e.message : String(e)}`
+                    `OAuth: ignoring the ${kind} resource metadata at ${urlForLog(url)} — ${failureForLog(e)}`
                 )
                 continue // Try next URL
             }
@@ -679,7 +696,7 @@ export class OAuthClient {
             meta = await this.json<Meta>(url, rs, 'authorization server')
         } catch (e) {
             this.logger.info(
-                `OAuth: ignoring the authorization server metadata at ${urlForLog(url)} — ${e instanceof Error ? e.message : String(e)}`
+                `OAuth: ignoring the authorization server metadata at ${urlForLog(url)} — ${failureForLog(e)}`
             )
             return undefined
         }
@@ -1400,7 +1417,18 @@ export class OAuthClient {
                 socket.once('close', () => clearTimeout(timer))
             })
             request.on('timeout', () => request.destroy(new Error(`OAuth: the ${label} did not respond in time`)))
-            request.on('error', reject)
+            // Node 20 and later fail a request with an AggregateError that has an empty message when a host name has
+            // two or more addresses and the connection to each of them fails. An error without a message is replaced
+            // by one that names the label and, if the error has one, its code, with the original error as its cause.
+            request.on('error', (error: NodeJS.ErrnoException) =>
+                reject(
+                    error.message
+                        ? error
+                        : new Error(`OAuth: could not connect to the ${label}${error.code ? ` (${error.code})` : ''}`, {
+                              cause: error,
+                          })
+                )
+            )
             request.end(body)
         })
     }

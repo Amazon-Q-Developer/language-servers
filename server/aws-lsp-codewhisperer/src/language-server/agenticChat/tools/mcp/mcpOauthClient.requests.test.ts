@@ -475,6 +475,26 @@ describe('OAuthClient request connections', function () {
         assert.deepEqual(requests, [`start.example.test:${port}/meta`])
     })
 
+    it('names the label and the error code when the connection to each address of a host name fails', async () => {
+        // The port of a server that this test closes, so that connections to it are refused
+        const unused = net.createServer()
+        await new Promise<void>(resolve => unused.listen(0, '127.0.0.1', resolve))
+        const closedPort = (unused.address() as AddressInfo).port
+        await new Promise<void>(resolve => unused.close(() => resolve()))
+        resolveAs({ 'closed.example.test': [['127.0.0.1', '::1']] })
+
+        await assert.rejects(
+            discover(`http://closed.example.test:${closedPort}/meta`, loopbackServer),
+            (error: Error) => {
+                assert.equal(error.message, 'OAuth: could not connect to the authorization server (ECONNREFUSED)')
+                // The error of Node for the two connections, which has an empty message
+                assert.ok(error.cause instanceof AggregateError)
+                assert.equal(error.cause.message, '')
+                return true
+            }
+        )
+    })
+
     it('fails to read a body that ends before its length', async () => {
         resolveAs({})
         answer = res => {
@@ -719,6 +739,32 @@ describe('OAuthClient request connections', function () {
                     lookup('mcp.example.com', publicServer, true),
                     /^Error: OAuth: endpoint is on a link-local or reserved address, which the client does not connect to$/
                 )
+            })
+        }
+
+        for (const [host, whose] of [
+            ['auth.example.com', 'another host name'],
+            ['mcp.example.com', 'the host name of the MCP server'],
+        ]) {
+            it(`fails, and passes no address to the connection, when ${whose} resolves to a public address and a text that is not an IP address`, async () => {
+                resolveAs({ [host]: [['93.184.216.35', 'not-an-ip-address']] })
+                const callback = sinon.spy()
+
+                await new Promise<void>(resolve =>
+                    (OAuthClient as any).connectLookup(publicServer, 'endpoint')(
+                        host,
+                        { all: true },
+                        (...args: unknown[]) => {
+                            callback(...args)
+                            resolve()
+                        }
+                    )
+                )
+
+                sinon.assert.calledOnce(callback)
+                const [error, address] = callback.firstCall.args
+                assert.match(String(error), /^Error: OAuth: endpoint is on a link-local or reserved address, which /)
+                assert.equal(address, '')
             })
         }
 
@@ -1406,6 +1452,54 @@ describe('OAuthClient response bodies', function () {
         // The path-aware URL and the root URL
         assert.equal(sockets.length, 2)
         await Promise.all(sockets.map(closed))
+    })
+
+    it('logs a failed request for authorization server metadata without the response text', async () => {
+        const info = sinon.spy()
+        OAuthClient.initialize({} as any, { info, warn: () => {} } as any, {} as any)
+        const requested: string[] = []
+        // A 404 page that names the request path, which keeps the path of the authorization server URL
+        answer = (req, res) => {
+            requested.push(String(req.url))
+            res.writeHead(404).end(`Cannot GET ${req.url}`)
+        }
+
+        const meta = await (OAuthClient as any).discoverAuthorizationServerMetadata(
+            new URL(`http://127.0.0.1:${port}/mcp/SECRET`),
+            rs
+        )
+
+        assert.equal(meta, undefined)
+        assert.deepEqual(requested, [
+            '/.well-known/oauth-authorization-server/mcp/SECRET',
+            '/.well-known/openid-configuration/mcp/SECRET',
+            '/mcp/SECRET/.well-known/openid-configuration',
+        ])
+        const origin = `http://127.0.0.1:${port}`
+        assert.deepEqual(
+            info.getCalls().map(call => call.args[0]),
+            Array(3).fill(
+                `OAuth: ignoring the authorization server metadata at ${origin} — HTTP 404@${origin} (authorization server)`
+            )
+        )
+    })
+
+    it('logs protected resource metadata that is not JSON without the response text', async () => {
+        const info = sinon.spy()
+        OAuthClient.initialize({} as any, { info, warn: () => {} } as any, {} as any)
+        // A short text, which the message of the JSON parse error holds in full
+        answer = (_req, res) => res.writeHead(200).end('Cannot GET /SECRET')
+
+        const prm = await (OAuthClient as any).discoverProtectedResourceMetadata(rs)
+
+        assert.equal(prm, undefined)
+        const origin = `http://127.0.0.1:${port}`
+        assert.deepEqual(
+            info.getCalls().map(call => call.args[0]),
+            ['path-aware', 'root'].map(
+                kind => `OAuth: ignoring the ${kind} resource metadata at ${origin} — the response is not valid JSON`
+            )
+        )
     })
 
     it('releases the connection of the HEAD response that discovery reads the headers of', async () => {
