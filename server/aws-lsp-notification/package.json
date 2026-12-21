@@ -23,7 +23,7 @@
     },
     "dependencies": {
         "@aws/language-server-runtimes": "^0.3.14",
-        "@aws/lsp-core": "0.0.18",
+        "@aws/lsp-core": "*",
         "vscode-languageserver": "^9.0.1"
     },
     "devDependencies": {
