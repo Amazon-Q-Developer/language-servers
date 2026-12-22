@@ -1236,7 +1236,7 @@ describe('McpEventHandler error handling', () => {
             })
 
             it('shows link syntax in the path of a refused write as text', async () => {
-                const folder = '/fake/[Open](command:workbench.action.terminal.new)'
+                const folder = '/fake/[Open](command:example.command)'
                 const refusal =
                     `The agent config "${folder}/.amazonq/agents/default.json" was not saved because it is ` +
                     'outside the workspace folder after symbolic links are followed'

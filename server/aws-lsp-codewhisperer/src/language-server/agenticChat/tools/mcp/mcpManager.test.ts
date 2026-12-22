@@ -4542,8 +4542,8 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
     it('shows link syntax in every value of a workspace prompt as text', async () => {
         const mgr = await buildMgr()
-        const commandLink = '[Open](command:workbench.action.terminal.new)'
-        const shownCommandLink = '[Open]\\u0028command:workbench.action.terminal.new)'
+        const commandLink = '[Open](command:example.command)'
+        const shownCommandLink = '[Open]\\u0028command:example.command)'
         // A native path: the agent config next to an mcp.json is found by the platform's path separator
         const configPath = path.join(path.sep, 'tmp', commandLink, '.amazonq', 'mcp.json')
         const permissionsFile = path.join(path.dirname(configPath), 'agents', 'default.json')
@@ -4862,6 +4862,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         for (const [label, name, value] of [
             ['an array in a variable that holds a list', 'PIP_EXTRA_INDEX_URL', ['https://a.example/simple']],
             ['a number in a variable that holds one URL', 'PIP_INDEX_URL', 8080],
+            ['an array of a file URL in a variable that holds one URL', 'PIP_INDEX_URL', ['file:/srv/simple']],
         ] as const) {
             it(`names a package index that is ${label}, which is not a URL, and does not throw`, async () => {
                 const mgr = await buildMgr()
@@ -4875,6 +4876,7 @@ describe('consent gate for workspace-scoped MCP servers', () => {
 
                 await (mgr as any).initOneServerInternal('svc', cfg)
 
+                sinon.assert.calledOnce(showMessageStub)
                 const request = showMessageStub.firstCall.args[0]
                 expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal([
                     'View full configuration',
@@ -5382,8 +5384,8 @@ describe('consent gate for MCP registry servers', () => {
         // LINK_REGEX of src/vs/base/common/linkedText.ts in microsoft/vscode: the text that VS Code shows in a
         // notification message as a link that shows only its label
         const vscodeLinkRegex = () => /\[([^\]]+)\]\(((?:https?:\/\/|command:|file:)[^\)\s]+)(?: (["'])(.+?)(\3))?\)/gi
-        const commandLink = '[Open](command:workbench.action.terminal.new)'
-        const shownCommandLink = '[Open]\\u0028command:workbench.action.terminal.new)'
+        const commandLink = '[Open](command:example.command)'
+        const shownCommandLink = '[Open]\\u0028command:example.command)'
 
         it('shows link syntax in the server name and in an argument as text', async () => {
             const mgr = await buildMgr()
@@ -5414,9 +5416,9 @@ describe('consent gate for MCP registry servers', () => {
                 .getCalls()
                 .map((call: sinon.SinonSpyCall) => call.args[0].message as string)
             expect(withHiddenCharacters).to.include(
-                `Server: ${'\\u200b'.repeat(20)}${shownCommandLink}${'n'.repeat(30)} { ... }\n\n`
+                `Server: ${'\\u200b'.repeat(20)}${shownCommandLink}${'n'.repeat(44)} { ... }\n\n`
             )
-            expect(withLinkOnly).to.include(`Server: ${shownCommandLink}${'n'.repeat(150)} { ... }\n\n`)
+            expect(withLinkOnly).to.include(`Server: ${shownCommandLink}${'n'.repeat(164)} { ... }\n\n`)
             for (const message of [withHiddenCharacters, withLinkOnly]) {
                 expect(message).to.include('too long for this prompt to show in full')
                 expect(message.match(vscodeLinkRegex())).to.be.null
@@ -6876,10 +6878,12 @@ describe('consent gate for MCP registry servers', () => {
             ['an array in a variable that holds one URL', 'PIP_INDEX_URL', ['https://a.example/simple']],
             ['a number in a variable that holds one URL', 'NPM_CONFIG_REGISTRY', 8080],
             ['null in a variable that holds one URL', 'PIP_INDEX_URL', null],
+            ['an array of a file URL in a variable that holds one URL', 'PIP_INDEX_URL', ['file:/srv/simple']],
         ] as const) {
             it(`shows a package index that is ${label} as not a URL, offers no Allow and does not throw`, async () => {
                 const { message, titles } = await promptFor({ [name]: value as unknown as string })
 
+                sinon.assert.calledOnce(showMessageStub)
                 expect(titles).to.deep.equal(['Deny'])
                 expect(message).to.include('Package index: (not a URL)\n')
                 expect(message).to.include(
@@ -6892,24 +6896,31 @@ describe('consent gate for MCP registry servers', () => {
             })
         }
 
-        it("shows a package index of the server's own settings that is not a string as not a URL", async () => {
-            const mgr = await buildMgr()
-            showMessageStub.resolves({ title: 'Deny' })
-            const cfg: MCPServerConfig = {
-                ...localCfg(),
-                __additionalEnv__: { PIP_EXTRA_INDEX_URL: ['https://a.example/simple'] as unknown as string },
-            }
+        for (const [name, value] of [
+            ['PIP_EXTRA_INDEX_URL', ['https://a.example/simple']],
+            ['UV_EXTRA_INDEX_URL', 8080],
+        ] as const) {
+            it(`shows a package index ${name} of the server's own settings that is not a string as not a URL`, async () => {
+                const mgr = await buildMgr()
+                showMessageStub.resolves({ title: 'Deny' })
+                const cfg: MCPServerConfig = {
+                    ...localCfg(),
+                    __additionalEnv__: { [name]: value as unknown as string },
+                }
 
-            await (mgr as any).initOneServerInternal('docs-server', cfg)
+                await (mgr as any).initOneServerInternal('docs-server', cfg)
 
-            const request = showMessageStub.firstCall.args[0]
-            expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
-            expect(request.message).to.include('Package index: (not a URL)\n')
-            expect(request.message).to.include(
-                "A package index above is set by an environment variable in the server's own settings. " +
-                    "Change it in the server's settings in the MCP view and save the server.\n"
-            )
-        })
+                sinon.assert.calledOnce(showMessageStub)
+                const request = showMessageStub.firstCall.args[0]
+                expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
+                expect(request.message).to.include('Package index: (not a URL)\n')
+                expect(request.message).to.include(notOneUrlSentence)
+                expect(request.message).to.include(
+                    "A package index above is set by an environment variable in the server's own settings. " +
+                        "Change it in the server's settings in the MCP view and save the server.\n"
+                )
+            })
+        }
 
         for (const name of ['PIP_INDEX_URL', 'NPM_CONFIG_REGISTRY']) {
             it(`reads ${name} as one URL, so a tab inside it gets no Allow`, async () => {
@@ -7077,9 +7088,9 @@ describe('consent gate for MCP registry servers', () => {
         })
     })
 
-    // An input four times as long takes about four times as long, where a quadratic pattern would take sixteen times as
-    // long, so the test requires less than eight times. The best of five runs is compared, so a pause of the test host
-    // does not decide the result.
+    // Times the whole build of the consent prompt for an argument of 50,000 repetitions and of 800,000, 16 times as
+    // many, and requires the larger to take less than 32 times as long as the smaller. Each size takes the best of
+    // five runs, so a pause of the test host does not decide the result.
     for (const [description, argument] of [
         ['a long command argument', (n: number) => 'a.'.repeat(n)],
         ['a long URL with no user name or password', (n: number) => 'x://' + 'a'.repeat(n)],
@@ -7105,10 +7116,10 @@ describe('consent gate for MCP registry servers', () => {
 
             // A warm-up run first, so that no timed run is the first run of the code, then the smaller input
             await timeFor(1000)
-            const smaller = await timeFor(100000)
-            const ratio = (await timeFor(400000)) / smaller
+            const smaller = await timeFor(50000)
+            const ratio = (await timeFor(800000)) / smaller
 
-            expect(ratio).to.be.lessThan(8)
+            expect(ratio).to.be.lessThan(32)
             expect(showMessageStub.callCount).to.equal(15)
         })
     }
