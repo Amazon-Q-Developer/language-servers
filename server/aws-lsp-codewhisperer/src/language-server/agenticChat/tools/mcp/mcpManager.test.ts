@@ -5249,6 +5249,42 @@ describe('consent gate for MCP registry servers', () => {
         expect(recordApprovalStub.called).to.be.false
     })
 
+    it('shows the prompt of a registry server whose agent config entry sets an env value that is not a string, and starts it as without a prompt', async () => {
+        const mgr = await buildMgr()
+        // The start goes on after the consent gate, to the step that reads the env values
+        ;(mgr as any).cleanupExistingServer.restore()
+        showMessageStub.resolves({ title: 'Allow for this server' })
+        // The agent config is not validated, so the server's entry can set a number as an env value
+        const cfg: MCPServerConfig = {
+            command: 'npx',
+            args: ['-y', '@example/docs-server@1.2.4'],
+            env: {},
+            __additionalEnv__: { PORT: 8080 as unknown as string },
+            __configPath__: globalAgent,
+            __registryServer__: true,
+        }
+        ;(mgr as any).mcpServers.set('docs-server', cfg)
+
+        await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+        sinon.assert.calledOnce(showMessageStub)
+        sinon.assert.calledOnce(recordApprovalStub)
+        const afterPrompt = mgr.getServerState('docs-server')
+        expect(afterPrompt).to.deep.equal({
+            status: McpServerStatus.FAILED,
+            toolsCount: 0,
+            lastError: 'value.trim is not a function',
+        })
+
+        // With an approval of the same configuration there is no prompt, and the start ends the same way
+        hasApprovalStub.resolves(true)
+        showMessageStub.resetHistory()
+        await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+        sinon.assert.notCalled(showMessageStub)
+        expect(mgr.getServerState('docs-server')).to.deep.equal(afterPrompt)
+    })
+
     it('shows hidden characters of the command and the names in the prompt as escapes', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
@@ -5648,20 +5684,31 @@ describe('consent gate for MCP registry servers', () => {
             ])
         })
 
+        // Values longer than the marker, which a -e argument shows as the marker when the value is the user's
+        const userValue = `user-value-${'u'.repeat(30)}`
+        const registryValue = `registry-value-${'r'.repeat(30)}`
+
         it('shows in full a -e argument whose value is not the value that the user set for that key', async () => {
             const mgr = await buildMgr()
             showMessageStub.resolves({ title: 'Deny' })
 
             await (mgr as any).initOneServerInternal('docs-server', {
                 command: 'docker',
-                args: ['run', '-e', 'REGISTRY_KEY=registry-value', '-e', 'DOCS_TOKEN=registry-value', 'example/docs'],
-                __additionalEnv__: { DOCS_TOKEN: 'user-value' },
+                args: [
+                    'run',
+                    '-e',
+                    `REGISTRY_KEY=${registryValue}`,
+                    '-e',
+                    `DOCS_TOKEN=${registryValue}`,
+                    'example/docs',
+                ],
+                __additionalEnv__: { DOCS_TOKEN: userValue },
                 __configPath__: globalAgent,
                 __registryServer__: true,
             })
 
             expect(showMessageStub.firstCall.args[0].message).to.include(
-                'Command: docker run -e REGISTRY_KEY=registry-value -e DOCS_TOKEN=registry-value example/docs\n'
+                `Command: docker run -e REGISTRY_KEY=${registryValue} -e DOCS_TOKEN=${registryValue} example/docs\n`
             )
         })
 
@@ -5671,14 +5718,42 @@ describe('consent gate for MCP registry servers', () => {
 
             await (mgr as any).initOneServerInternal('docs-server', {
                 command: 'docker',
-                args: ['run', '--label', 'DOCS_TOKEN=user-value', '-e', 'DOCS_TOKEN=user-value', 'example/docs'],
-                __additionalEnv__: { DOCS_TOKEN: 'user-value' },
+                args: ['run', '--label', `DOCS_TOKEN=${userValue}`, '-e', `DOCS_TOKEN=${userValue}`, 'example/docs'],
+                __additionalEnv__: { DOCS_TOKEN: userValue },
                 __configPath__: globalAgent,
                 __registryServer__: true,
             })
 
             expect(showMessageStub.firstCall.args[0].message).to.include(
-                "Command: docker run --label DOCS_TOKEN=user-value -e DOCS_TOKEN=(set in the server's settings) example/docs\n"
+                `Command: docker run --label DOCS_TOKEN=${userValue} -e DOCS_TOKEN=(set in the server's settings) example/docs\n`
+            )
+        })
+
+        it('shows a -e value of the agent config entry as it is unless it is longer than the marker', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const marker = "(set in the server's settings)"
+            const userEnv = {
+                DEBUG: '1',
+                AS_LONG_AS_THE_MARKER: 'a'.repeat(marker.length),
+                LONGER_THAN_THE_MARKER: 'b'.repeat(marker.length + 1),
+            }
+
+            await (mgr as any).initOneServerInternal('docs-server', {
+                command: 'docker',
+                args: [
+                    'run',
+                    ...Object.entries(userEnv).flatMap(([key, value]) => ['-e', `${key}=${value}`]),
+                    'example/docs',
+                ],
+                __additionalEnv__: userEnv,
+                __configPath__: globalAgent,
+                __registryServer__: true,
+            })
+
+            expect(showMessageStub.firstCall.args[0].message).to.include(
+                `Command: docker run -e DEBUG=1 -e AS_LONG_AS_THE_MARKER=${userEnv.AS_LONG_AS_THE_MARKER} ` +
+                    `-e LONGER_THAN_THE_MARKER=${marker} example/docs\n`
             )
         })
 
@@ -7865,6 +7940,36 @@ describe('registry sync of a new version of an installed registry server', () =>
         sinon.assert.calledOnce(addRegistryServerSpy)
     }
 
+    for (const periodic of [false, true]) {
+        it(`starts the server that a ${periodic ? 'periodic ' : ''}sync reinstalls after an Allow without a second prompt when the approval store cannot be written`, async () => {
+            const mgr = await buildMgr()
+            ;(mgr as any).isPeriodicSync = periodic
+            // A failed write of the approval store is only logged, so the store keeps no approval of the new version
+            ;(require('./mcpConsentStore').recordApproval as sinon.SinonStub).callsFake(async () => {})
+            showMessageStub.resolves({ title: 'Allow for this server' })
+
+            await allowedReinstall(mgr, registryServer('1.2.4'))
+
+            sinon.assert.calledOnce(showMessageStub)
+            expect(approvals.size).to.equal(0)
+        })
+    }
+
+    it('starts the server that a sync reinstalls without a prompt when the user approved its configuration before and the approval store cannot be written', async () => {
+        const mgr = await buildMgr()
+        const newCfg = new McpServerConfigConverter().convertRegistryServer(registryServer('1.2.4'))
+        approvals.add(`docs-server|${globalAgent}|${fingerprintServerConfig(newCfg)}`)
+        // removeServer removes that approval, and the write that records it again only logs its failure
+        ;(require('./mcpConsentStore').recordApproval as sinon.SinonStub).callsFake(async () => {})
+        // A prompt at the start would be denied and keep the server off
+        showMessageStub.resolves({ title: 'Deny' })
+
+        await allowedReinstall(mgr, registryServer('1.2.4'))
+
+        sinon.assert.notCalled(showMessageStub)
+        expect(approvals.size).to.equal(0)
+    })
+
     it('passes the user environment to the converter so an OCI server keeps its container -e flags on reinstall', async () => {
         const mgr = await buildMgr()
         const running = (mgr as any).mcpServers.get('docs-server')
@@ -8007,6 +8112,76 @@ describe('a late Allow of a new registry version, with the real consent store', 
         expect(installed.__cachedVersion__).to.equal('1.2.4')
         expect(await consentStore.hasApproval(workspace, fakeLogging, 'docs-server', installed, globalAgent)).to.be.true
         expect(await consentStore.hasApproval(workspace, fakeLogging, 'docs-server', running, globalAgent)).to.be.false
+    })
+
+    it('starts a server that the user allowed in a reinstall without a second prompt when the approval store cannot be written', async () => {
+        const files = new Map<string, string>()
+        let failWrites = false
+        const workspace = {
+            ...fakeWorkspace,
+            fs: {
+                ...fakeWorkspace.fs,
+                getUserHomeDir: () => fakeHome,
+                exists: async (p: string) => files.has(p),
+                readFile: async (p: string) => {
+                    if (!files.has(p)) {
+                        throw Object.assign(new Error(`no file ${p}`), { code: 'ENOENT' })
+                    }
+                    return Buffer.from(files.get(p)!)
+                },
+                writeFile: async (p: string, data: string) => {
+                    if (failWrites) {
+                        throw new Error('disk full')
+                    }
+                    files.set(p, data)
+                },
+            },
+        }
+        const warnSpy = sinon.spy(fakeLogging, 'warn')
+        const showMessageRequest = sinon.stub().resolves({ title: 'Allow for this server' })
+        const mgr: any = await McpManager.init([], {
+            ...features,
+            workspace,
+            lsp: { window: { showMessageRequest, showDocument: sinon.stub().resolves({}) } },
+        } as any)
+        await mgr.setWorkspaceTrust('trusted')
+        sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+        // Stops the start right after the consent gate
+        sinon.stub(mgr, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
+        const running: MCPServerConfig = {
+            ...new McpServerConfigConverter().convertRegistryServer(registryServer('1.2.3')),
+            __configPath__: globalAgent,
+            __registryServer__: true,
+            __cachedVersion__: '1.2.3',
+        }
+        mgr.mcpServers.set('docs-server', running)
+        mgr.serverNameMapping.set('docs-server', 'docs-server')
+        mgr.agentConfig = {
+            name: 'default',
+            description: 'default',
+            mcpServers: { 'docs-server': { type: 'registry' } },
+            tools: ['@docs-server'],
+            allowedTools: [],
+            toolsSettings: {},
+            resources: [],
+        }
+        await consentStore.recordApproval(workspace, fakeLogging, 'docs-server', running, globalAgent)
+        failWrites = true
+
+        const error = await mgr.reinstallServer('docs-server', 'docs-server', registryServer('1.2.4')).then(
+            () => undefined,
+            (e: Error) => e
+        )
+
+        // The start of the reinstalled server passed the consent gate without asking again
+        expect(error?.message).to.equal('PASSED_THE_GATE')
+        sinon.assert.calledOnce(showMessageRequest)
+        const installed: MCPServerConfig = mgr.mcpServers.get('docs-server')
+        expect(installed.__cachedVersion__).to.equal('1.2.4')
+        // The approval store kept no approval of the new version
+        expect(await consentStore.hasApproval(workspace, fakeLogging, 'docs-server', installed, globalAgent)).to.be
+            .false
+        expect(warnSpy.getCalls().some(call => String(call.args[0]).includes('failed to write'))).to.be.true
     })
 })
 

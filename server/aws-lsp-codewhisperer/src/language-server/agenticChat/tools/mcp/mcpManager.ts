@@ -380,18 +380,31 @@ function quoteForConsentPreview(value: string): string {
     return showHiddenCharacters(JSON.stringify(value))
 }
 
-/** Shown in a consent prompt in place of the value of an environment variable that the user set for a server */
+/**
+ * Shown in a consent prompt in place of a value of the env of a registry server's entry in its agent config
+ * (__additionalEnv__). The MCP view saves there the values that the user sets, and a workspace agent config file can
+ * set them too.
+ */
 const USER_ENV_VALUE_MARKER = "(set in the server's settings)"
 
 /**
  * `args` with each argument that directly follows a '-e' argument and is exactly KEY=VALUE for an entry of `userEnv`
- * whose key and value are not empty or only whitespace (the entries that the registry converter passes as '-e'
- * arguments) written as KEY= and USER_ENV_VALUE_MARKER. Every other argument is left as it is.
+ * whose value is a string longer than USER_ENV_VALUE_MARKER, and whose key and value are not empty or only
+ * whitespace (the entries that the registry converter passes as '-e' arguments), written as KEY= and
+ * USER_ENV_VALUE_MARKER. Every other argument is left as it is.
  */
 function markUserEnvArguments(args: readonly string[], userEnv: Record<string, string>): string[] {
     const keyOfArgument = new Map<string, string>()
     for (const [key, value] of Object.entries(userEnv)) {
-        if (key.trim() && value.trim() && !keyOfArgument.has(`${key}=${value}`)) {
+        // The agent config is not validated, so a value can be a number or another JSON value. Such an entry is
+        // skipped, so this prompt does not throw, and the start goes on as it does without a prompt.
+        if (
+            typeof value === 'string' &&
+            key.trim() &&
+            value.trim() &&
+            value.length > USER_ENV_VALUE_MARKER.length &&
+            !keyOfArgument.has(`${key}=${value}`)
+        ) {
             keyOfArgument.set(`${key}=${value}`, key)
         }
     }
@@ -1092,8 +1105,8 @@ export class McpManager {
     /**
      * Start a server process, connect client, and register its tools.
      * Errors are logged but do not stop discovery of other servers.
-     * `fromUserAction` is set for a start by a user action in the MCP view, whose consent prompt does not wait in the
-     * consent prompt queue.
+     * `fromUserAction` is set for a start by a user action in the MCP view, and for the start of a registry sync
+     * reinstall that has an approval (addRegistryServer). Its consent prompt does not wait in the consent prompt queue.
      */
     private async initOneServer(
         serverName: string,
@@ -1164,7 +1177,8 @@ export class McpManager {
      * be shown. `beforeAsking` runs when there is no approval, before a remembered denial or the prompt; `denied`
      * tells which of the two follows.
      *
-     * An `interactive` prompt (a user action in the MCP view) does not wait in the consent prompt queue. Other
+     * An `interactive` prompt (a user action in the MCP view, or the start of a registry sync reinstall that has an
+     * approval) does not wait in the consent prompt queue. Other
      * prompts wait in it, and each holds it until it is answered or for at most CONSENT_PROMPT_QUEUE_HOLD_MS. An ask
      * for a configuration whose prompt is open waits for that prompt's answer.
      *
@@ -1388,9 +1402,10 @@ export class McpManager {
         // A URL in the command, such as the package index of a PyPI server, is shown with its user name and
         // password replaced by a marker
         const isWindows = process.platform === 'win32'
-        // An OCI registry server gets each environment variable that the user added in the MCP view as a '-e'
-        // argument. Such an argument shows USER_ENV_VALUE_MARKER in place of the user's own value, so a long token does
-        // not make the prompt too long to allow. The fingerprint and the approval still cover the value.
+        // An OCI registry server gets each variable of the env of its agent config entry (__additionalEnv__, which the
+        // MCP view or a workspace agent config file sets) as a '-e' argument. Such an argument shows
+        // USER_ENV_VALUE_MARKER in place of a value longer than the marker, so a long token does not make the prompt
+        // too long to allow. The fingerprint and the approval still cover the value.
         const shownArgs =
             cfg.__registryServer__ === true
                 ? markUserEnvArguments(cfg.args ?? [], cfg.__additionalEnv__ ?? {})
@@ -1409,7 +1424,8 @@ export class McpManager {
         // names only, never values, because a config may hold tokens; values are covered by the fingerprint, so any
         // value change re-prompts. The command line shows the command and its arguments, values included (such as
         // -e KEY=value), with the user name and password of a URL hidden and, for a registry server, the marker in
-        // place of the user's own value of a '-e' argument (markUserEnvArguments).
+        // place of a value from the env of its agent config entry that is longer than the marker, in a '-e' argument
+        // (markUserEnvArguments).
         const env = effectiveEnv(cfg)
         const envKeys = Object.keys(env)
         const headerNames = Object.keys(effectiveHeaders(cfg))
@@ -2395,9 +2411,12 @@ export class McpManager {
         options: { keepToolEntries?: boolean } = {}
     ): Promise<void> {
         const sanitizedName = sanitizeName(serverName)
-        // Set while the agent config in memory has changes that are not saved yet
+        // Gives the agent config in memory back the entries of this server. Set after the checks below, before anything
+        // changes, and called only by the catch below, when a step of the add fails before the server starts.
         let restoreAgentConfig: (() => void) | undefined
-        // Set while the mcp.json has the new entry and the agent config is not saved yet
+        // Gives the mcp.json back the earlier entry of this server, or removes the new one if there was none. Set after
+        // the new entry is written, and called only by the catch below, when a later step of the add fails before the
+        // server starts.
         let restoreMcpConfig: (() => Promise<void>) | undefined
         try {
             // Reject manual server addition when registry is active
@@ -2555,8 +2574,9 @@ export class McpManager {
 
     /**
      * Returns a function that gives the agent config in memory back the entries that a server has now, by its name in
-     * its config file. A later addServer of that server saves them, and adds the whole-server tools entry when they
-     * hold no tools entry unless it is given keepToolEntries. With no agent config the function does nothing.
+     * its config file. A later addServer of that server saves only their tools and allowedTools entries, and adds the
+     * whole-server tools entry when they hold no tools entry unless it is given keepToolEntries. With no agent config
+     * the function does nothing.
      */
     public getAgentConfigRestorer(serverName: string): () => void {
         return this.agentConfig ? this.agentConfigRestorer(serverName) : () => {}
@@ -2647,10 +2667,10 @@ export class McpManager {
      * Remove a server: shutdown client, remove tools, and delete disk entry.
      * @param skipAgentConfigRemoval - If true, only removes from mcpManager but keeps in agent config
      * @throws ConfigWriteRefusedError if a config file that the removal writes may not be written, and the read or
-     * parse error if the agent config that it changes cannot be read, before a config file or the server changes
-     * (only the file's path is added to the known config paths first). The config files are written before the
-     * server is stopped; a failed write undoes the earlier one (best effort), so the server keeps running with its
-     * state. The caller tells the user.
+     * parse error if the agent config that it changes, or the mcp.json that holds the server, cannot be read, before a
+     * config file or the server changes (only the file's path is added to the known config paths first). The config
+     * files are written before the server is stopped; a failed write undoes the earlier one (best effort), so the
+     * server keeps running with its state. The caller tells the user.
      */
     public async removeServer(serverName: string, skipAgentConfigRemoval: boolean = false): Promise<void> {
         const cfg = this.mcpServers.get(serverName)
@@ -3453,7 +3473,8 @@ export class McpManager {
         let target: string | undefined
         return McpManager.configMutex
             .runExclusive(async () => {
-                // The one file that is read and written: the checked file at its resolved path
+                // The one file that is read and written: the path that checkMcpConfigWrite returns, the global mcp.json
+                // as given, and any other file at its resolved path
                 const checked = await checkMcpConfigWrite(this.features.workspace, this.features.logging, filePath)
                 target = checked
                 resolved.target = checked
@@ -4151,8 +4172,8 @@ export class McpManager {
         }
         if (consent === 'denied' || consent === 'failed') {
             // An unanswered sync prompt counts as a denial for the session, so the next sync does not open a second
-            // prompt for the same version. A late Allow to that prompt approves the version for the session, so a
-            // later sync in this session installs it and records its approval.
+            // prompt for the same version. A late Allow to that prompt approves the version for the session, until
+            // close() clears the session approvals, so a later sync before then installs it and records its approval.
             this.features.logging.info(
                 `MCP Registry: Kept server '${unsanitizedName}' at its approved configuration; version ${registryServer.version} from the registry was not allowed`
             )
@@ -4183,10 +4204,15 @@ export class McpManager {
         )
         await this.removeServer(sanitizedName)
 
-        // removeServer also removes the approvals of the server. Record the new configuration, which the user
-        // approved before or allowed now, so that the server starts without a second prompt. A failed write of the
-        // approval store is only logged, and the start then asks again.
+        // removeServer also removes the approvals of the server, those of this session too. Approve the new
+        // configuration, which the user approved before or allowed now, for this session and record it in the approval
+        // store, so that the server starts without a second prompt. A failed write of the approval store is only
+        // logged; the approval for this session still applies to a start with this configuration and these tool grants.
         if (scope) {
+            this.rememberConsentAnswer(
+                this.getConsentDenyKey(sanitizedName, scope.configPath, candidate, approvedToolGrants),
+                true
+            )
             await recordApproval(
                 this.features.workspace,
                 this.features.logging,
