@@ -35,7 +35,12 @@ import {
     McpServerRuntimeState,
     McpServerStatus,
 } from './mcpTypes'
-import { fingerprintServerConfig, formatServerConfigForReview, showHiddenCharacters } from './mcpConsentStore'
+import {
+    fingerprintServerConfig,
+    formatServerConfigForReview,
+    showConsentValue,
+    showHiddenCharacters,
+} from './mcpConsentStore'
 import { codeSpan } from '../../textFormatting'
 import { TelemetryService } from '../../../../shared/telemetry/telemetryService'
 import { ProfileStatusMonitor } from './profileStatusMonitor'
@@ -1959,13 +1964,14 @@ export class McpEventHandler {
 
     /**
      * Tells the user why a delete, enable, disable, permission save or install did not change the server, with the
-     * text that Save shows on its form for any error
+     * text that Save shows on its form for any error. The notification shows that text as showConsentValue does, so a
+     * path in it cannot show as a link.
      */
     async #showChangeError(error: unknown): Promise<void> {
         try {
             await this.#features.lsp.window.showMessage({
                 type: MessageType.Error,
-                message: error instanceof Error ? error.message : String(error),
+                message: showConsentValue(error instanceof Error ? error.message : String(error)),
             })
         } catch (showError) {
             this.#features.logging.error(`Failed to show why the MCP server change was not saved: ${showError}`)

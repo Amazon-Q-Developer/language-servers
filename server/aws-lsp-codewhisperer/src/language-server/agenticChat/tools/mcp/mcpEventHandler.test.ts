@@ -1235,6 +1235,24 @@ describe('McpEventHandler error handling', () => {
                 sinon.assert.calledOnceWithExactly(showMessage, { type: MessageType.Error, message: reason })
             })
 
+            it('shows link syntax in the path of a refused write as text', async () => {
+                const folder = '/fake/[Open](command:workbench.action.terminal.new)'
+                const refusal =
+                    `The agent config "${folder}/.amazonq/agents/default.json" was not saved because it is ` +
+                    'outside the workspace folder after symbolic links are followed'
+                sinon.stub(McpManager.instance, 'removeServer').rejects(new mcpUtils.ConfigWriteRefusedError(refusal))
+
+                await eventHandler.onMcpServerClick({ id: 'mcp-delete-server', title: 'srv' })
+
+                sinon.assert.calledOnce(showMessage)
+                const shown = showMessage.firstCall.args[0].message as string
+                expect(shown).to.equal(refusal.replace('](', ']\\u0028'))
+                // LINK_REGEX of src/vs/base/common/linkedText.ts in microsoft/vscode: the text that VS Code shows in a
+                // notification message as a link that shows only its label
+                expect(shown.match(/\[([^\]]+)\]\(((?:https?:\/\/|command:|file:)[^\)\s]+)(?: (["'])(.+?)(\3))?\)/gi))
+                    .to.be.null
+            })
+
             for (const id of ['mcp-enable-server', 'mcp-disable-server']) {
                 it(`tells the user why ${id} did not change the server`, async () => {
                     sinon.stub(McpManager.instance, 'getMcpServerPermissions').returns({ enabled: true, toolPerms: {} })

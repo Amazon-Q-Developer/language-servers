@@ -122,6 +122,15 @@ export function showHiddenCharacters(text: string): string {
 }
 
 /**
+ * `text` as showHiddenCharacters shows it, with the '(' of each '](' also written as \u0028. VS Code shows
+ * '[label](target)' in a notification message as a link that shows only the label, for an http, https, command or
+ * file target.
+ */
+export function showConsentValue(text: string): string {
+    return showHiddenCharacters(text).replace(/\]\(/g, ']\\u0028')
+}
+
+/**
  * The fields of a server config that fingerprintServerConfig covers, as JSON in the format of mcp.json, for a person
  * to review: the command, arguments and environment variables of a stdio server, or the URL and headers of an HTTP
  * server. JSON.stringify escapes the C0 control characters of a string, and the characters in ESCAPED_CHARACTERS

@@ -66,6 +66,7 @@ import {
     fingerprintServerConfig,
     effectiveEnv,
     effectiveHeaders,
+    showConsentValue,
     showHiddenCharacters,
 } from './mcpConsentStore'
 import { sanitizeInput } from '../../../../shared/utils'
@@ -140,15 +141,6 @@ function formatBoundedConsentPreview(value: string): string {
         previous = character
     }
     return `${shown}${MCP_CONSENT_TRUNCATION_CUE}`
-}
-
-/**
- * `text` as showHiddenCharacters shows it, with the '(' of each '](' also written as \u0028. VS Code shows
- * '[label](target)' in a notification message as a link that shows only the label, for an http, https, command or
- * file target.
- */
-function showConsentValue(text: string): string {
-    return showHiddenCharacters(text).replace(/\]\(/g, ']\\u0028')
 }
 
 /**
@@ -1540,7 +1532,8 @@ export class McpManager {
         const allowBtn = { title: 'Allow for this server' }
         const denyBtn = { title: 'Deny' }
         const reviewBtn = { title: 'View full configuration' }
-        // The environment variables and headers that the user added to a registry server in the MCP view
+        // The environment variables and headers of a registry server's entry in its agent config (__additionalEnv__
+        // and __additionalHeaders__), which the MCP view saves there and a workspace agent config file can also set
         const hasUserAdditions =
             Object.keys(userEnv).length > 0 || Object.keys(cfg.__additionalHeaders__ ?? {}).length > 0
         const userAdditionsAdvice = hasUserAdditions
@@ -1567,7 +1560,7 @@ export class McpManager {
                     `configuration.` +
                     userAdditionsAdvice
                   : `Use View full configuration to read it. If you trust this workspace, shorten the server's ` +
-                    `configuration in that file and save it again.`)
+                    `configuration in the files that View full configuration opens, and save them again.`)
 
         while (true) {
             const toolGrantsLine = this.formatToolGrantsLine(serverName, toolGrants)
@@ -1623,6 +1616,13 @@ export class McpManager {
             // The values of a registry server are not cut, and the cut values of any other workspace server can still
             // add up to more than the limit.
             const isTooLong = configurationPart.length > MCP_CONSENT_PROMPT_MAX_LENGTH
+            if (isTooLong) {
+                this.features.logging.info(
+                    `MCP: showing a short consent prompt without Allow for ${scope.kind} server '${serverName}': its ` +
+                        `configuration part has ${configurationPart.length} characters, more than the limit of ` +
+                        `${MCP_CONSENT_PROMPT_MAX_LENGTH}`
+                )
+            }
             const message = isTooLong ? tooLongMessage : fullMessage
             // The command of a registry server comes from the registry, not from its agent config file, so only a
             // workspace prompt offers to open that file. An ambiguous preview and a prompt whose configuration part
