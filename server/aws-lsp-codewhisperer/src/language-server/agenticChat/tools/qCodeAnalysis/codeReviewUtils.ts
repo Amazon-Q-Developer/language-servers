@@ -131,6 +131,9 @@ export class CodeReviewUtils {
     /** Upper bound for one git call; a call that runs longer is stopped and yields no diff. */
     public static readonly GIT_TIMEOUT_MS = 30_000
 
+    /** Folder checks still running, by cwd; see {@link executeGitCommand}. */
+    private static readonly pendingFolderChecks = new Map<string, Promise<boolean>>()
+
     /**
      * True when Git started in `dir` would use a Git directory whose folder is
      * not named .git. Follows Git's own search order: at each level, from `dir`
@@ -222,6 +225,9 @@ export class CodeReviewUtils {
      * or below it would use that folder's config. So git is not run there at
      * all, and every call also passes {@link GIT_FIXED_OPTIONS}.
      *
+     * Calls for the same cwd that overlap share one folder check, so git
+     * starts in the order the calls were made (getGitDiff: unstaged, then staged).
+     *
      * @param args Argument vector passed to git (e.g. ['diff', '--', ':(literal)/repo/file.ts'])
      * @param cwd Working directory to run git in
      * @param type Type of command for logging
@@ -234,7 +240,14 @@ export class CodeReviewUtils {
         type: string,
         logging: Features['logging']
     ): Promise<string> {
-        if (await CodeReviewUtils.isInsideNonDotGitDirectory(cwd)) {
+        let folderCheck = CodeReviewUtils.pendingFolderChecks.get(cwd)
+        if (!folderCheck) {
+            folderCheck = CodeReviewUtils.isInsideNonDotGitDirectory(cwd).finally(() =>
+                CodeReviewUtils.pendingFolderChecks.delete(cwd)
+            )
+            CodeReviewUtils.pendingFolderChecks.set(cwd, folderCheck)
+        }
+        if (await folderCheck) {
             logging.warn(`Git diff skipped for ${type}: ${cwd} is inside a Git directory not named .git`)
             return ''
         }

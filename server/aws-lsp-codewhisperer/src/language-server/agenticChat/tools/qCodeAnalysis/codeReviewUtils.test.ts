@@ -1057,6 +1057,25 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
         expect(unstaged.args[unstaged.args.length - 1]).to.equal(lit)
         sinon.assert.notCalled(execStub)
     })
+
+    it('getGitDiff starts the unstaged diff before the staged diff even when the folder check is slow', async () => {
+        // The first folder check finishes last; separate checks per call would reorder the two diffs.
+        let checks = 0
+        const checkStub = sandbox.stub(CodeReviewUtils, 'isInsideNonDotGitDirectory').callsFake(async () => {
+            const delay = checks++ === 0 ? 50 : 0
+            await new Promise(resolve => setTimeout(resolve, delay))
+            return false
+        })
+
+        await CodeReviewUtils.getGitDiff('/repo/src/app.ts', noopLogging)
+
+        expect(calls.map(c => c.args[1])).to.deep.equal(['--no-ext-diff', '--staged'])
+        sinon.assert.calledOnce(checkStub)
+
+        // A later call checks the folder again.
+        await CodeReviewUtils.getGitDiff('/repo/src/app.ts', noopLogging)
+        sinon.assert.calledTwice(checkStub)
+    })
 })
 
 // ---------------------------------------------------------------------------
