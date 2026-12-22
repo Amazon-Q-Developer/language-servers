@@ -174,9 +174,18 @@ describe('CodeReviewUtils', () => {
             // working directory is set via cwd, and no shell option is present.
             const [file, args, options] = execFileStub.firstCall.args as unknown as [string, string[], any]
             expect(file).to.equal('git')
-            expect(args).to.deep.equal(['diff', '--', ':(literal)/repo/file.ts'])
+            expect(args).to.deep.equal([
+                '-c',
+                'safe.bareRepository=explicit',
+                '-c',
+                'core.fsmonitor=',
+                'diff',
+                '--',
+                ':(literal)/repo/file.ts',
+            ])
             expect(options.cwd).to.equal('/repo')
             expect(options.shell).to.be.undefined
+            expect(options.timeout).to.equal(CodeReviewUtils.GIT_TIMEOUT_MS)
         })
 
         it('should handle errors and return empty string', async () => {
@@ -206,14 +215,14 @@ describe('CodeReviewUtils', () => {
 
             sinon.assert.calledWithExactly(
                 executeGitCommandStub,
-                ['diff', '--', ':(literal)/repo/src/app.ts'],
+                ['diff', '--no-ext-diff', '--no-textconv', '--', ':(literal)/repo/src/app.ts'],
                 '/repo/src',
                 'unstaged',
                 mockLogging
             )
             sinon.assert.calledWithExactly(
                 executeGitCommandStub,
-                ['diff', '--staged', '--', ':(literal)/repo/src/app.ts'],
+                ['diff', '--staged', '--no-ext-diff', '--no-textconv', '--', ':(literal)/repo/src/app.ts'],
                 '/repo/src',
                 'staged',
                 mockLogging
@@ -247,7 +256,7 @@ describe('CodeReviewUtils', () => {
             await CodeReviewUtils.getGitDiff(trickyPath, mockLogging)
 
             const firstArgv = executeGitCommandStub.firstCall.args[0] as string[]
-            expect(firstArgv).to.deep.equal(['diff', '--', `:(literal)${trickyPath}`])
+            expect(firstArgv).to.deep.equal(['diff', '--no-ext-diff', '--no-textconv', '--', `:(literal)${trickyPath}`])
             // The entire path is exactly one argv element (no shell tokenization).
             expect(firstArgv[firstArgv.length - 1]).to.equal(`:(literal)${trickyPath}`)
 
@@ -930,7 +939,16 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
         sandbox = sinon.createSandbox()
         calls = []
         sandbox.stub(childProcess, 'execFile').callsFake((file: any, args: any, options: any, callback: any) => {
-            calls.push({ file, args, cwd: options?.cwd, shell: options?.shell })
+            // Every call starts with the fixed options; record the rest.
+            expect(args.slice(0, CodeReviewUtils.GIT_FIXED_OPTIONS.length)).to.deep.equal(
+                CodeReviewUtils.GIT_FIXED_OPTIONS
+            )
+            calls.push({
+                file,
+                args: args.slice(CodeReviewUtils.GIT_FIXED_OPTIONS.length),
+                cwd: options?.cwd,
+                shell: options?.shell,
+            })
             callback(null, '', '')
             return {} as childProcess.ChildProcess
         })
@@ -957,8 +975,8 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
         const staged = stagedOf()
         expect(unstaged, 'expected an unstaged diff call').to.not.be.undefined
         expect(staged, 'expected a staged diff call').to.not.be.undefined
-        expect(unstaged!.args).to.deep.equal(['diff', '--', lit])
-        expect(staged!.args).to.deep.equal(['diff', '--staged', '--', lit])
+        expect(unstaged!.args).to.deep.equal(['diff', '--no-ext-diff', '--no-textconv', '--', lit])
+        expect(staged!.args).to.deep.equal(['diff', '--staged', '--no-ext-diff', '--no-textconv', '--', lit])
         for (const c of calls) {
             expect(c.file).to.equal('git')
             expect(c.cwd).to.equal(dir)
@@ -1014,8 +1032,8 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
             await CodeReviewUtils.getGitDiffNames(artifact, noopLogging)
 
             expect(calls.map(c => c.args)).to.deep.equal([
-                ['diff', '--', lit],
-                ['diff', '--staged', '--', lit],
+                ['diff', '--no-ext-diff', '--no-textconv', '--', lit],
+                ['diff', '--staged', '--no-ext-diff', '--no-textconv', '--', lit],
                 ['diff', '--name-only', '--', lit],
                 ['diff', '--name-only', '--staged', '--', lit],
             ])

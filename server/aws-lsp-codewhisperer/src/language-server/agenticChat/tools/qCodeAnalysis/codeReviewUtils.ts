@@ -121,6 +121,91 @@ export class CodeReviewUtils {
     }
 
     /**
+     * Options placed before every git subcommand. safe.bareRepository=explicit
+     * (git 2.38+) makes Git refuse a repository it finds in a folder not named
+     * .git; core.fsmonitor= keeps Git from starting an fsmonitor program on any
+     * version. Command-line config outranks the repository's own config.
+     */
+    public static readonly GIT_FIXED_OPTIONS = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=']
+
+    /** Upper bound for one git call; a call that runs longer is stopped and yields no diff. */
+    public static readonly GIT_TIMEOUT_MS = 30_000
+
+    /**
+     * True when Git started in `dir` would use a Git directory whose folder is
+     * not named .git. Follows Git's own search order: at each level, from `dir`
+     * up to the filesystem root, a usable `.git` entry wins (a Git directory,
+     * or a file starting with `gitdir:`); otherwise a folder that looks like a
+     * Git directory (a `HEAD` entry plus an `objects` or `commondir` entry, of
+     * any type) would be used. A `.git` entry that is neither is passed over,
+     * as Git does. The search starts from the real path of `dir`, as Git's does.
+     * This check does not depend on the installed git version.
+     *
+     * @param dir Folder git would be started in
+     */
+    public static async isInsideNonDotGitDirectory(dir: string): Promise<boolean> {
+        const exists = async (p: string, kind: 'file' | 'dir'): Promise<boolean> => {
+            try {
+                const stat = await fs.promises.stat(p)
+                return kind === 'file' ? stat.isFile() : stat.isDirectory()
+            } catch {
+                return false
+            }
+        }
+        // Any entry type, without following symlinks: Git accepts a symlinked HEAD
+        // (even one that points nowhere) and checks objects and refs only for access.
+        const entryExists = async (p: string): Promise<boolean> => {
+            try {
+                await fs.promises.lstat(p)
+                return true
+            } catch {
+                return false
+            }
+        }
+        const startsWithGitdir = async (p: string): Promise<boolean> => {
+            let handle: fs.promises.FileHandle | undefined
+            try {
+                handle = await fs.promises.open(p, 'r')
+                const buffer = Buffer.alloc(7)
+                const { bytesRead } = await handle.read(buffer, 0, 7, 0)
+                return buffer.toString('utf8', 0, bytesRead) === 'gitdir:'
+            } catch {
+                return false
+            } finally {
+                await handle?.close()
+            }
+        }
+        // Loose match, used for folders not named .git: any of these is treated as a Git directory.
+        const looksLikeGitDirectory = async (d: string): Promise<boolean> =>
+            (await entryExists(path.join(d, 'HEAD'))) &&
+            ((await entryExists(path.join(d, 'objects'))) || (await entryExists(path.join(d, 'commondir'))))
+        // Strict match, used for .git folders: only these end the search as an ordinary repository.
+        const isUsableDotGitDirectory = async (d: string): Promise<boolean> =>
+            (await exists(path.join(d, 'HEAD'), 'file')) &&
+            (((await exists(path.join(d, 'objects'), 'dir')) && (await exists(path.join(d, 'refs'), 'dir'))) ||
+                (await exists(path.join(d, 'commondir'), 'file')))
+
+        let current = await fs.promises.realpath(dir).catch(() => path.resolve(dir))
+        while (true) {
+            const dotGit = path.join(current, '.git')
+            if (
+                ((await exists(dotGit, 'dir')) && (await isUsableDotGitDirectory(dotGit))) ||
+                ((await exists(dotGit, 'file')) && (await startsWithGitdir(dotGit)))
+            ) {
+                return false
+            }
+            if (await looksLikeGitDirectory(current)) {
+                return true
+            }
+            const parent = path.dirname(current)
+            if (parent === current) {
+                return false
+            }
+            current = parent
+        }
+    }
+
+    /**
      * Execute a git command with a fixed argument vector and return its
      * trimmed stdout.
      *
@@ -130,6 +215,12 @@ export class CodeReviewUtils {
      * injection surface that string interpolation into a shell command line
      * would create. Callers pass any artifact-derived path as a literal git
      * pathspec (see {@link toLiteralPathspec}) after a "--" separator.
+     *
+     * Git reads the config of the repository it finds from cwd, and some config
+     * keys name programs for Git to start. A project can carry a folder that is
+     * itself a Git directory under a name other than .git, and Git started in
+     * or below it would use that folder's config. So git is not run there at
+     * all, and every call also passes {@link GIT_FIXED_OPTIONS}.
      *
      * @param args Argument vector passed to git (e.g. ['diff', '--', ':(literal)/repo/file.ts'])
      * @param cwd Working directory to run git in
@@ -143,15 +234,30 @@ export class CodeReviewUtils {
         type: string,
         logging: Features['logging']
     ): Promise<string> {
+        if (await CodeReviewUtils.isInsideNonDotGitDirectory(cwd)) {
+            logging.warn(`Git diff skipped for ${type}: ${cwd} is inside a Git directory not named .git`)
+            return ''
+        }
         return new Promise<string>(resolve => {
-            execFile('git', args, { cwd }, (error: any, stdout: string, stderr: string) => {
-                if (error) {
-                    logging.warn(`Git diff failed for ${type}: ${stderr || error.message}`)
-                    resolve('')
-                } else {
-                    resolve(stdout.trim())
+            const child = execFile(
+                'git',
+                [...CodeReviewUtils.GIT_FIXED_OPTIONS, ...args],
+                { cwd, timeout: CodeReviewUtils.GIT_TIMEOUT_MS },
+                (error: any, stdout: string, stderr: string) => {
+                    if (error) {
+                        logging.warn(`Git diff failed for ${type}: ${stderr || error.message}`)
+                        resolve('')
+                    } else {
+                        resolve(stdout.trim())
+                    }
                 }
-            })
+            )
+            // git diff reads no input. Closing stdin gives EOF to any program git
+            // starts that reads it, so the call cannot wait on input forever.
+            // shortcut: the timeout stops git itself, not a program git started that
+            // keeps stdout open; the callback then waits for that program to exit.
+            // Stop the whole process group instead if that case is ever seen.
+            child.stdin?.end()
         })
     }
 
@@ -171,9 +277,14 @@ export class CodeReviewUtils {
 
         try {
             const [unstagedDiff, stagedDiff] = await Promise.all([
-                CodeReviewUtils.executeGitCommand(['diff', '--', pathspec], directoryPath, 'unstaged', logging),
                 CodeReviewUtils.executeGitCommand(
-                    ['diff', '--staged', '--', pathspec],
+                    ['diff', '--no-ext-diff', '--no-textconv', '--', pathspec],
+                    directoryPath,
+                    'unstaged',
+                    logging
+                ),
+                CodeReviewUtils.executeGitCommand(
+                    ['diff', '--staged', '--no-ext-diff', '--no-textconv', '--', pathspec],
                     directoryPath,
                     'staged',
                     logging
