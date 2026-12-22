@@ -389,7 +389,8 @@ function markUserEnvArguments(args: readonly string[], userEnv: Record<string, s
     const keyOfArgument = new Map<string, string>()
     for (const [key, value] of Object.entries(userEnv)) {
         // The agent config is not validated, so a value can be a number or another JSON value. Such an entry is
-        // skipped, so this prompt does not throw, and the start goes on as it does without a prompt.
+        // skipped here. The prompt code does not throw on such a value: in a package index variable it shows as
+        // '(not a URL)' and gets no Allow, and any other environment variable shows only its name.
         if (
             typeof value === 'string' &&
             key.trim() &&
@@ -423,8 +424,12 @@ export class McpManager {
     private static readonly configMutex = new Mutex()
     private static readonly personaMutex = new Mutex()
     private readonly serverInitMutexes = new Map<string, Mutex>()
-    // Consent prompts other than those of a user action in the MCP view wait in this queue. Each holds it until it is
-    // answered or for at most CONSENT_PROMPT_QUEUE_HOLD_MS, so a second prompt can open while the first is open.
+    // Consent prompts wait in this queue, except an interactive one (a user action in the MCP view, or the start of a
+    // registry sync reinstall that has an approval), which does not wait in it, and the prompt of a periodic registry
+    // sync, which is not shown when the queue is taken or a prompt of the same configuration is open: the sync asks at
+    // its next run instead (askForSyncConsent). A prompt that takes the queue holds it until it is answered or for at
+    // most CONSENT_PROMPT_QUEUE_HOLD_MS (REGISTRY_SYNC_CONSENT_TIMEOUT_MS for a periodic sync), so a second prompt can
+    // open while the first is open.
     private readonly consentPromptQueue = new Mutex()
     // The open consent prompt of each configuration, by its session key, so a second ask waits for the same answer
     private readonly openConsentPrompts = new Map<string, Promise<ConsentPromptAnswer>>()
@@ -439,9 +444,12 @@ export class McpManager {
     private registryUrlProvided: boolean = false
     private isPeriodicSync: boolean = false
     private sessionDeniedConsent = new Set<string>()
-    // Configurations that the user allowed in this session, by the same key. Their caller records the approval,
-    // except after an Allow given when the server had changed, or a late Allow to a timed-out sync prompt: such an
-    // Allow is only kept here, and a later consent check of that configuration in this session records it.
+    // Configurations that are approved for this session, by the same key: those that the user allowed in a prompt, the
+    // configuration that a registry sync reinstall installs (also when its answer came from a stored approval), and the
+    // configuration that recordRegistryServerApproval approves for an Install. Each is also recorded in the approval
+    // store, by the caller of the prompt or by the code that adds it, except after an Allow given when the server had
+    // changed, or a late Allow to a timed-out sync prompt: such an Allow is only kept here, and a later consent check
+    // of that configuration in this session records it.
     private sessionApprovedConsent = new Set<string>()
     // The tool grants that the user approved for each workspace-scoped server, with the fingerprint of that approval:
     // in its consent check, or by changing the permissions of the approved server. requiresApproval honors no other
@@ -1408,8 +1416,9 @@ export class McpManager {
             isWindows
         )
         // The command, environment variable, header and package index lines cut a value only when the file that View
-        // full configuration opens holds it. That file does not hold the command or the environment of a registry
-        // server, which come from the registry.
+        // full configuration opens holds it. For a registry server, the workspace agent config that it opens holds the
+        // entry's own environment variables and headers, but not the command or the environment variables that come
+        // from the registry.
         const truncate = isWorkspaceScoped && cfg.__registryServer__ !== true
         const cmdLine = formatConsentPreview(commandPreview.text, truncate)
         // Surface the environment variables and headers the server will actually be launched with. These lines show
@@ -1430,10 +1439,16 @@ export class McpManager {
         // The exception is a package index, whose value is shown with each user name and password that
         // PACKAGE_INDEX_URL_CREDENTIALS finds after a '//' replaced by a marker, in any URL of a part. A variable that
         // the tools read as a list (PACKAGE_INDEX_LIST_SEPARATORS) is split into its URLs; any other is one URL.
+        // An empty value is left out, as the start leaves it out. Neither the config loader nor the registry validator
+        // checks the type of an env value, so a value can be another JSON value, such as an array or a number. Such a
+        // value of any package index variable, a list or not, shows as '(not a URL)', so the prompt offers no Allow.
         const packageIndexes = Object.entries(env).filter(
-            ([name, value]) => PACKAGE_INDEX_ENV_VARS.has(name.toLowerCase()) && !!value
+            ([name, value]) => PACKAGE_INDEX_ENV_VARS.has(name.toLowerCase()) && value !== ''
         )
-        const indexValueWithoutCredentials = (name: string, value: string): ConsentPreview => {
+        const indexValueWithoutCredentials = (name: string, value: unknown): ConsentPreview => {
+            if (typeof value !== 'string') {
+                return { text: '(not a URL)', hidesCredential: false, hidesAuthority: false, isNotOneUrl: true }
+            }
             const separator = PACKAGE_INDEX_LIST_SEPARATORS.get(name.toLowerCase())
             const urls = (separator ? value.split(separator).filter(Boolean) : [value]).map(urlWithoutCredentials)
             // A shown part can still hold a URL with a user name and password, such as a raw path or a query
@@ -2241,21 +2256,20 @@ export class McpManager {
     }
 
     /**
-     * Records that the user approved this configuration of a registry server, as the install preview showed it, so
-     * that the server starts without the consent prompt. A different configuration needs approval again.
+     * Approves this configuration of a registry server, as the install preview showed it, for this session and records
+     * it in the approval store, so that the server starts without the consent prompt. A failed write of the approval
+     * store is only logged; the approval for this session still applies to a start of this configuration with no tool
+     * grants. A different configuration needs approval again.
      */
     public async recordRegistryServerApproval(
         serverName: string,
         cfg: MCPServerConfig,
         configPath: string
     ): Promise<void> {
-        await recordApproval(
-            this.features.workspace,
-            this.features.logging,
-            sanitizeName(serverName),
-            cfg,
-            normalizePathFromUri(configPath, this.features.logging)
-        )
+        const sanitizedName = sanitizeName(serverName)
+        const normalizedPath = normalizePathFromUri(configPath, this.features.logging)
+        this.rememberConsentAnswer(this.getConsentDenyKey(sanitizedName, normalizedPath, cfg, []), true)
+        await recordApproval(this.features.workspace, this.features.logging, sanitizedName, cfg, normalizedPath)
     }
 
     /**
@@ -2376,9 +2390,10 @@ export class McpManager {
     }
 
     /**
-     * Records which registry version the configuration of a started server was built from. A configuration keeps the
-     * version that it has: after the user denies a new version in the registry sync, the server runs its approved
-     * configuration of the earlier version, and the next sync must still find the new version.
+     * When the configuration of a started server has no registry version, records on it the version that the current
+     * registry lists for the server. A configuration keeps the version that it has: after the user denies a new
+     * version in the registry sync, the server runs its approved configuration of the earlier version, and the next
+     * sync must still find the new version.
      */
     private cacheRegistryVersion(serverName: string, cfg: MCPServerConfig): void {
         if (!this.currentRegistry || cfg.__cachedVersion__) {
@@ -4173,7 +4188,8 @@ export class McpManager {
         if (consent === 'denied' || consent === 'failed') {
             // An unanswered sync prompt counts as a denial for the session, so the next sync does not open a second
             // prompt for the same version. A late Allow to that prompt approves the version for the session, until
-            // close() clears the session approvals, so a later sync before then installs it and records its approval.
+            // close() clears the session approvals or removeServer clears those of the server, so a later sync before
+            // then installs it and records its approval.
             this.features.logging.info(
                 `MCP Registry: Kept server '${unsanitizedName}' at its approved configuration; version ${registryServer.version} from the registry was not allowed`
             )
@@ -4183,7 +4199,7 @@ export class McpManager {
         // server that the prompt asked about.
         if (!isCurrent()) {
             this.features.logging.info(
-                `MCP Registry: Server '${unsanitizedName}' changed while the approval prompt was open; not reinstalling it`
+                `MCP Registry: Server '${unsanitizedName}' changed or was turned off during its consent check; not reinstalling it`
             )
             return false
         }
@@ -4205,9 +4221,10 @@ export class McpManager {
         await this.removeServer(sanitizedName)
 
         // removeServer also removes the approvals of the server, those of this session too. Approve the new
-        // configuration, which the user approved before or allowed now, for this session and record it in the approval
-        // store, so that the server starts without a second prompt. A failed write of the approval store is only
-        // logged; the approval for this session still applies to a start with this configuration and these tool grants.
+        // configuration, which the user approved before, allowed earlier in this session or allowed now, for this
+        // session and record it in the approval store, so that the server starts without a second prompt. A failed
+        // write of the approval store is only logged; the approval for this session still applies to a start with this
+        // configuration and these tool grants.
         if (scope) {
             this.rememberConsentAnswer(
                 this.getConsentDenyKey(sanitizedName, scope.configPath, candidate, approvedToolGrants),

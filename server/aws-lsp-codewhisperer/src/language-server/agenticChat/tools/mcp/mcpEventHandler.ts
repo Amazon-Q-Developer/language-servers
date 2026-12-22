@@ -1964,8 +1964,8 @@ export class McpEventHandler {
 
     /**
      * Tells the user why a delete, enable, disable, permission save or install did not change the server, with the
-     * text that Save shows on its form for any error. The notification shows that text as showConsentValue does, so a
-     * path in it cannot show as a link.
+     * text that Save shows on its form for any error. The notification shows that text as showConsentValue does, so no
+     * text in it can form a VS Code notification link.
      */
     async #showChangeError(error: unknown): Promise<void> {
         try {
@@ -2731,7 +2731,7 @@ export class McpEventHandler {
             const changedInRegistry = previewed?.serverName === serverName
             this.#features.logging.info(
                 `MCP Registry: showing the install preview of '${serverName}' again because ${
-                    changedInRegistry ? 'its registry entry changed' : 'it was not the server in the preview'
+                    changedInRegistry ? 'its registry entry changed' : 'no install preview of it was open'
                 }`
             )
             return this.#handleShowRegistryInstallPreview({ ...params, title: serverName }, changedInRegistry)

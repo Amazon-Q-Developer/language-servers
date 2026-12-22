@@ -4858,6 +4858,34 @@ describe('consent gate for workspace-scoped MCP servers', () => {
             expect(message).to.include('\n' + notOneUrlSentence + cannotAllow + setToUrl + sameCheck)
         })
 
+        // The agent config is not validated, so a package index can be another JSON value
+        for (const [label, name, value] of [
+            ['an array in a variable that holds a list', 'PIP_EXTRA_INDEX_URL', ['https://a.example/simple']],
+            ['a number in a variable that holds one URL', 'PIP_INDEX_URL', 8080],
+        ] as const) {
+            it(`names a package index that is ${label}, which is not a URL, and does not throw`, async () => {
+                const mgr = await buildMgr()
+                showMessageStub.resolves({ title: 'Deny' })
+                const cfg = {
+                    command: 'uvx',
+                    env: { [name]: value },
+                    __configPath__: workspaceMcp,
+                } as unknown as MCPServerConfig
+                ;(mgr as any).mcpServers.set('svc', cfg)
+
+                await (mgr as any).initOneServerInternal('svc', cfg)
+
+                const request = showMessageStub.firstCall.args[0]
+                expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal([
+                    'View full configuration',
+                    'Deny',
+                ])
+                expect(request.message).to.include('Package index: (not a URL)\n')
+                expect(request.message).to.include('\n' + notOneUrlSentence + cannotAllow + setToUrl + sameCheck)
+                expect(setStateSpy.calledWith('svc', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
+            })
+        }
+
         it('names a package index path with a dot segment, and says to remove it', async () => {
             const message = await messageFor({ env: { PIP_INDEX_URL: 'https://a.example/team-a/../simple' } })
 
@@ -6840,6 +6868,49 @@ describe('consent gate for MCP registry servers', () => {
             }
         }
 
+        // The agent config and the registry entry are not validated, so a package index can be another JSON value.
+        // Such a value of a variable that holds a list and of one that holds one URL shows the same way.
+        for (const [label, name, value] of [
+            ['an array in a variable that holds a list', 'PIP_EXTRA_INDEX_URL', ['https://a.example/simple']],
+            ['a boolean in a variable that holds a list, named in lower case', 'uv_extra_index_url', true],
+            ['an array in a variable that holds one URL', 'PIP_INDEX_URL', ['https://a.example/simple']],
+            ['a number in a variable that holds one URL', 'NPM_CONFIG_REGISTRY', 8080],
+            ['null in a variable that holds one URL', 'PIP_INDEX_URL', null],
+        ] as const) {
+            it(`shows a package index that is ${label} as not a URL, offers no Allow and does not throw`, async () => {
+                const { message, titles } = await promptFor({ [name]: value as unknown as string })
+
+                expect(titles).to.deep.equal(['Deny'])
+                expect(message).to.include('Package index: (not a URL)\n')
+                expect(message).to.include(
+                    '\n' +
+                        notOneUrlSentence +
+                        'The command that runs would therefore differ from the command above, so this server cannot be allowed here.\n' +
+                        'This value comes from your MCP registry, so it cannot be corrected from here. '
+                )
+                expect(message).to.not.include('a.example')
+            })
+        }
+
+        it("shows a package index of the server's own settings that is not a string as not a URL", async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = {
+                ...localCfg(),
+                __additionalEnv__: { PIP_EXTRA_INDEX_URL: ['https://a.example/simple'] as unknown as string },
+            }
+
+            await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+            const request = showMessageStub.firstCall.args[0]
+            expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal(['Deny'])
+            expect(request.message).to.include('Package index: (not a URL)\n')
+            expect(request.message).to.include(
+                "A package index above is set by an environment variable in the server's own settings. " +
+                    "Change it in the server's settings in the MCP view and save the server.\n"
+            )
+        })
+
         for (const name of ['PIP_INDEX_URL', 'NPM_CONFIG_REGISTRY']) {
             it(`reads ${name} as one URL, so a tab inside it gets no Allow`, async () => {
                 const { message, titles } = await promptFor({ [name]: 'https://a.example\t@b.example/simple' })
@@ -8321,6 +8392,67 @@ describe('approval of a registry server from the install preview, with the real 
         await mgr.initOneServerInternal(mcpUtils.sanitizeName(registryName), changed)
         sinon.assert.calledOnce(showMessageRequest)
         expect(mgr.getServerState(mcpUtils.sanitizeName(registryName))?.status).to.equal(McpServerStatus.DISABLED)
+    })
+
+    it('starts the server of an Install without a second prompt when the approval store cannot be written', async () => {
+        const consentStore = require('./mcpConsentStore')
+        const failedWrites: string[] = []
+        const warnSpy = sinon.spy(fakeLogging, 'warn')
+        const showMessageRequest = sinon.stub().resolves({ title: 'Deny' })
+        const mgr: any = await McpManager.init([], {
+            ...features,
+            workspace: {
+                ...fakeWorkspace,
+                fs: {
+                    ...fakeWorkspace.fs,
+                    getUserHomeDir: () => fakeHome,
+                    exists: async () => false,
+                    // No file can be written, so the approval store keeps no approval
+                    writeFile: async (p: string) => {
+                        failedWrites.push(p)
+                        throw new Error('disk full')
+                    },
+                },
+            },
+            lsp: { window: { showMessageRequest, showDocument: sinon.stub().resolves({}) } },
+        } as any)
+        await mgr.setWorkspaceTrust('trusted')
+        sinon.stub(mcpUtils, 'saveServerSpecificAgentConfig').resolves()
+        mgr.agentConfig = {
+            name: 'default',
+            description: 'default',
+            mcpServers: {},
+            tools: [],
+            allowedTools: [],
+            toolsSettings: {},
+            resources: [],
+        }
+        // Stops the start right after the consent gate
+        sinon.stub(mgr, 'cleanupExistingServer').rejects(new Error('PASSED_THE_GATE'))
+
+        // What Install in the preview does: approve the previewed configuration, then add and start the server
+        await mgr.recordRegistryServerApproval(registryName, remoteCfg(), globalAgentUri)
+        const error = await mgr.addRegistryServer(registryName, remoteCfg(), globalAgentUri).then(
+            () => undefined,
+            (e: Error) => e
+        )
+
+        expect(error?.message).to.equal('PASSED_THE_GATE')
+        sinon.assert.notCalled(showMessageRequest)
+        // The approval store was written and the write failed, so the store holds no approval of the server
+        const storeFile = require('path').join(fakeHome, '.aws', 'amazonq', 'mcp-approvals.json')
+        expect(failedWrites).to.include(storeFile)
+        expect(warnSpy.getCalls().some(call => String(call.args[0]).includes('failed to write'))).to.be.true
+        const installed = mgr.mcpServers.get(mcpUtils.sanitizeName(registryName))
+        expect(
+            await consentStore.hasApproval(
+                mgr.features.workspace,
+                fakeLogging,
+                mcpUtils.sanitizeName(registryName),
+                installed,
+                mcpUtils.getGlobalAgentConfigPath(fakeHome)
+            )
+        ).to.be.false
     })
 
     it('checks a registry server that the loader reads, before discoverAllServers starts it', async () => {

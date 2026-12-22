@@ -2475,7 +2475,7 @@ describe('McpEventHandler error handling', () => {
             sinon.assert.notCalled(addRegistryServer)
             expect(view.header.title).to.equal('Install MCP Server')
             expect(view.header.status).to.include({ status: 'info' })
-            sinon.assert.calledWithMatch(features.logging.info, /it was not the server in the preview/)
+            sinon.assert.calledWithMatch(features.logging.info, /because no install preview of it was open$/)
 
             await confirm('docs-server')
             sinon.assert.calledOnce(addRegistryServer)
