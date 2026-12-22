@@ -196,10 +196,11 @@ function urlForLog(url: string | URL): string {
 }
 
 /**
- * The reason of a failed metadata request for a log line, without text of the response body. A message in the form of
- * an HTTP error of OAuthClient.json gives the part before the response text: the status, the origin and the label. A
- * SyntaxError, which in a metadata request only JSON.parse of the response body throws, gives a fixed text. Any other
- * error gives its message, and a value that is not an Error gives its text.
+ * The reason of a failed metadata or token request for a log line, without text of the response body. A message in
+ * the form of an HTTP error of OAuthClient.json gives the part before the response text: the status, the origin and
+ * the label. A SyntaxError, which in these requests only JSON.parse of the response body throws, gives a fixed text,
+ * because its message can hold the start of the body. Any other error gives its message, and a value that is not an
+ * Error gives its text.
  */
 function failureForLog(e: unknown): string {
     if (e instanceof SyntaxError) {
@@ -210,7 +211,11 @@ function failureForLog(e: unknown): string {
     return /^HTTP \d+@\S+ \([^)]*\)(?= — )/.exec(message)?.[0] ?? message
 }
 
-/** The MCP server URL for the OAuth `resource` parameter: a copy without its user name, password and fragment */
+/**
+ * The MCP server URL for the OAuth `resource` parameter: a copy without its user name, password and fragment. The
+ * path and query are kept, as in resourceUrlFromServerUrl of the MCP SDK (RFC 8707 section 2 allows a query), so the
+ * authorization server receives the query of the MCP server URL.
+ */
 function resourceParameter(rs: URL): string {
     const resource = resourceUrlFromServerUrl(rs)
     resource.username = ''
@@ -496,9 +501,7 @@ export class OAuthClient {
                 }
             )
         } catch (e) {
-            this.logger.warn(
-                `OAuth: refresh grant with the pinned endpoints failed — ${e instanceof Error ? e.message : String(e)}`
-            )
+            this.logger.warn(`OAuth: refresh grant with the pinned endpoints failed — ${failureForLog(e)}`)
             return undefined
         }
     }
@@ -1417,9 +1420,10 @@ export class OAuthClient {
                 socket.once('close', () => clearTimeout(timer))
             })
             request.on('timeout', () => request.destroy(new Error(`OAuth: the ${label} did not respond in time`)))
-            // Node 20 and later fail a request with an AggregateError that has an empty message when a host name has
-            // two or more addresses and the connection to each of them fails. An error without a message is replaced
-            // by one that names the label and, if the error has one, its code, with the original error as its cause.
+            // By default (autoSelectFamily), Node 20 and later fail a request with an AggregateError that has an empty
+            // message when a host name has two or more addresses and the connection to each of them fails. An error
+            // without a message is replaced by one that names the label and, if the error has one, its code, with the
+            // original error as its cause.
             request.on('error', (error: NodeJS.ErrnoException) =>
                 reject(
                     error.message

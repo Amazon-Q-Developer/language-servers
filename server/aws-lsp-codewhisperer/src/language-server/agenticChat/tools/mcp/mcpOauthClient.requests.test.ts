@@ -486,10 +486,15 @@ describe('OAuthClient request connections', function () {
         await assert.rejects(
             discover(`http://closed.example.test:${closedPort}/meta`, loopbackServer),
             (error: Error) => {
-                assert.equal(error.message, 'OAuth: could not connect to the authorization server (ECONNREFUSED)')
                 // The error of Node for the two connections, which has an empty message
                 assert.ok(error.cause instanceof AggregateError)
                 assert.equal(error.cause.message, '')
+                assert.equal(error.cause.errors.length, 2)
+                // Its code is the code of its first error: ECONNREFUSED, or ETIMEDOUT where a refused connection takes
+                // longer than Node's attempt timeout for each address (250 ms by default), as on Windows
+                const code = (error.cause as NodeJS.ErrnoException).code
+                assert.ok(code === 'ECONNREFUSED' || code === 'ETIMEDOUT', `code ${code}`)
+                assert.equal(error.message, `OAuth: could not connect to the authorization server (${code})`)
                 return true
             }
         )
@@ -798,9 +803,16 @@ describe('OAuthClient request connections', function () {
         }
 
         it('passes the error of a host name that does not resolve', async () => {
-            resolveAs({})
+            // Not the ENOTFOUND error that connectLookup makes for a name with no address
+            const dnsError = Object.assign(new Error('getaddrinfo EAI_AGAIN unknown.example.com'), {
+                code: 'EAI_AGAIN',
+            })
+            sinon.stub(OAuthClient as any, 'lookupHost').rejects(dnsError)
 
-            await assert.rejects(lookup('unknown.example.com', publicServer, true), /ENOTFOUND unknown\.example\.com/)
+            await assert.rejects(lookup('unknown.example.com', publicServer, true), (error: unknown) => {
+                assert.equal(error, dnsError)
+                return true
+            })
         })
 
         it('fails when the host name resolves to no address', async () => {
@@ -1487,7 +1499,7 @@ describe('OAuthClient response bodies', function () {
     it('logs protected resource metadata that is not JSON without the response text', async () => {
         const info = sinon.spy()
         OAuthClient.initialize({} as any, { info, warn: () => {} } as any, {} as any)
-        // A short text, which the message of the JSON parse error holds in full
+        // A short text, which the message of the JSON parse error holds in full on Node 20 and later
         answer = (_req, res) => res.writeHead(200).end('Cannot GET /SECRET')
 
         const prm = await (OAuthClient as any).discoverProtectedResourceMetadata(rs)

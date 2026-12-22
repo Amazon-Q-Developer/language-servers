@@ -1362,6 +1362,36 @@ describe('OAuthClient getValidAccessToken()', () => {
                 expect(write.called).to.be.false
             })
         }
+
+        for (const [situation, outcome, reason] of [
+            [
+                'a token response that is not JSON, without its text',
+                // A short text, which the message of the JSON parse error holds in full on Node 20 and later
+                () => Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse('access_token=SECRET') }),
+                'the response is not valid JSON',
+            ],
+            [
+                'a connection error, with its message',
+                () => Promise.reject(new Error('OAuth: could not connect to the token endpoint (ECONNREFUSED)')),
+                'OAuth: could not connect to the token endpoint (ECONNREFUSED)',
+            ],
+        ] as const) {
+            it(`logs the failed refresh with the pinned endpoints for ${situation}`, async () => {
+                stubDisk({ token_endpoint: 'https://pinned.example.com/token' })
+                const warn: sinon.SinonSpy = sinon.spy(fakeLogger as any, 'warn')
+                const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat').callsFake(outcome)
+
+                const token = await OAuthClient.getValidAccessToken(new URL('https://api.example.com/mcp'), {
+                    interactive: false,
+                })
+
+                expect(token).to.be.undefined
+                expect(fetchStub.calledOnce).to.be.true
+                expect(warn.getCalls().map(call => String(call.args[0]))).to.deep.equal([
+                    `OAuth: refresh grant with the pinned endpoints failed — ${reason}`,
+                ])
+            })
+        }
     })
 
     describe('interactive refresh', () => {
