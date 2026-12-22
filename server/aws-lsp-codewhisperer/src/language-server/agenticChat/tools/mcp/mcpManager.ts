@@ -98,14 +98,17 @@ export enum AuthIntent {
 
 const MCP_CONSENT_PREVIEW_MAX_LENGTH = 200
 const MCP_CONSENT_TRUNCATION_CUE = ' { ... }'
+/** VS Code shows at most 1000 characters of a notification message */
+const MCP_CONSENT_PROMPT_MAX_LENGTH = 1000
 /** requiresApproval checks the tools of a server with this name against the plain tool names in allowedTools */
 const BUILT_IN_SERVER_NAME = 'builtIn'
 /** The server name that the MCP permissions UI uses for the built-in tools */
 const BUILT_IN_TOOLS_UI_SERVER_NAME = 'Built-in'
 
-// A value is cut only when the file that the prompt's "View full configuration" action opens holds it: the tools line
-// of a workspace prompt, and the command, environment variable, header and package index lines of a workspace prompt
-// of a server that is not a registry server. Every other line is shown in full.
+// A value is cut when the file that the prompt's "View full configuration" action opens holds it: the tools line of a
+// workspace prompt, and the command, environment variable, header and package index lines of a workspace prompt of a
+// server that is not a registry server. The server name is also cut in the message that replaces a registry prompt
+// that is too long to show in full. Every other line is shown in full.
 function formatConsentPreview(value: string, truncate: boolean = true): string {
     const truncated = truncate && value.length > MCP_CONSENT_PREVIEW_MAX_LENGTH
     // A line break or a bidirectional override in a value must not change how the rest of the prompt reads
@@ -1334,8 +1337,9 @@ export class McpManager {
             URL_CREDENTIALS,
             isWindows
         )
-        // A value is cut only when the file that View full configuration opens holds it. That file does not hold
-        // the command or the environment of a registry server, which come from the registry.
+        // The command, environment variable, header and package index lines cut a value only when the file that View
+        // full configuration opens holds it. That file does not hold the command or the environment of a registry
+        // server, which come from the registry.
         const truncate = isWorkspaceScoped && cfg.__registryServer__ !== true
         const cmdLine = formatConsentPreview(commandPreview.text, truncate)
         // Surface the environment variables and headers the server will actually be launched with. These lines show
@@ -1457,10 +1461,15 @@ export class McpManager {
         const allowBtn = { title: 'Allow for this server' }
         const denyBtn = { title: 'Deny' }
         const reviewBtn = { title: 'View full configuration' }
-        // The command of a registry server comes from the registry, not from its agent config file, so only a
-        // workspace prompt offers to open that file. An ambiguous preview offers no Allow action at all, so the
-        // only answer it can get is a refusal.
-        const actions = [...(isWorkspaceScoped ? [reviewBtn] : []), ...(isPreviewAmbiguous ? [] : [allowBtn]), denyBtn]
+        // Shown in place of a registry prompt that is too long to show in full
+        const tooLongMessage =
+            `Amazon Q — MCP Server from the Registry\n\n` +
+            `The MCP registry lists this server with a configuration that you have not allowed yet, ` +
+            `for example after the registry changed the server to a new version.\n` +
+            `Server: ${formatConsentPreview(serverName)}\n\n` +
+            `The configuration of this server is too long for this prompt to show in full, so this server cannot ` +
+            `be allowed here. Report it to whoever publishes the server, or install the server from a ` +
+            `configuration that you control.`
 
         while (true) {
             const toolGrantsLine = this.formatToolGrantsLine(serverName, toolGrants)
@@ -1469,7 +1478,7 @@ export class McpManager {
             const permissionsLine = permissionsFile
                 ? `• Tool permissions: ${showHiddenCharacters(permissionsFile)}\n`
                 : ''
-            const message = !isWorkspaceScoped
+            const fullMessage = !isWorkspaceScoped
                 ? `Amazon Q — MCP Server from the Registry\n\n` +
                   `The MCP registry lists this server with a configuration that you have not allowed yet, ` +
                   `for example after the registry changed the server to a new version.\n` +
@@ -1507,6 +1516,17 @@ export class McpManager {
                   `Your choice will be remembered for this workspace. ` +
                   `If you allow, you won't be asked again unless the server configuration ` +
                   `or the tools that run without asking change.`
+            // A registry prompt has no View full configuration action, so tooLongMessage replaces it when it is longer
+            // than MCP_CONSENT_PROMPT_MAX_LENGTH. The explanation of an ambiguous preview does not count toward that
+            // length: it is not part of the configuration, and that prompt offers no Allow action either way.
+            const isTooLong =
+                !isWorkspaceScoped && fullMessage.length - ambiguousLine.length > MCP_CONSENT_PROMPT_MAX_LENGTH
+            const message = isTooLong ? tooLongMessage : fullMessage
+            // The command of a registry server comes from the registry, not from its agent config file, so only a
+            // workspace prompt offers to open that file. An ambiguous preview and a registry prompt that is too long
+            // offer no Allow action at all, so the only answer they can get is a refusal.
+            const offersAllow = !isPreviewAmbiguous && !isTooLong
+            const actions = [...(isWorkspaceScoped ? [reviewBtn] : []), ...(offersAllow ? [allowBtn] : []), denyBtn]
             let choice: { title: string } | null | undefined
             try {
                 choice = await this.features.lsp.window.showMessageRequest({
@@ -1534,13 +1554,17 @@ export class McpManager {
                 }
                 continue
             }
-            if (isPreviewAmbiguous && choice?.title === allowBtn.title) {
+            if (!offersAllow && choice?.title === allowBtn.title) {
                 // The Allow action was not offered for this prompt. A client that answers with it anyway, by a
                 // defect or to get the server started, must not be able to approve a command whose preview is
-                // missing part of itself.
+                // missing part of itself, or a configuration that the prompt does not show in full.
+                const reasons = [
+                    ...(isPreviewAmbiguous ? ['its command preview hides text that it cannot show'] : []),
+                    ...(isTooLong ? ['its configuration is too long for the consent prompt to show in full'] : []),
+                ]
                 this.features.logging.warn(
-                    `MCP: refused an allow answer for ${scope.kind} server '${serverName}' because its command ` +
-                        `preview hides text that it cannot show`
+                    `MCP: refused an allow answer for ${scope.kind} server '${serverName}' because ` +
+                        reasons.join(' and ')
                 )
                 this.rememberConsentAnswer(this.getConsentDenyKey(serverName, configPath, cfg, toolGrants), false)
                 return { outcome: 'denied', toolGrants }

@@ -3703,6 +3703,31 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         expect(message).to.not.include('hidden-header-value')
     })
 
+    it('still offers View full configuration and Allow on a workspace prompt longer than 1000 characters', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = {
+            command: 'c'.repeat(201),
+            args: [],
+            env: { ['E'.repeat(201)]: 'hidden-env-value' },
+            headers: { ['H'.repeat(201)]: 'hidden-header-value' },
+            __configPath__: workspaceMcp,
+        }
+
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const request = showMessageStub.firstCall.args[0]
+        // VS Code shows at most 1000 characters of a notification message
+        expect(request.message.length).to.be.greaterThan(1000)
+        expect(request.message).to.include('Amazon Q — Untrusted MCP Server')
+        expect(request.message).to.include(`Command: ${'c'.repeat(200)} { ... }\n`)
+        expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal([
+            'View full configuration',
+            'Allow for this server',
+            'Deny',
+        ])
+    })
+
     it('does not mark complete consent previews as truncated', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
@@ -5123,6 +5148,187 @@ describe('consent gate for MCP registry servers', () => {
         const message = showMessageStub.firstCall.args[0].message as string
         expect(message).to.include(`Command: npx -y ${longArgument}\n`)
         expect(message).to.not.include('{ ... }')
+    })
+
+    describe('a registry prompt that is too long to show in full', () => {
+        // VS Code shows at most 1000 characters of a notification message
+        const maxLength = 1000
+        const tooLongMessage = (shownName: string) =>
+            'Amazon Q — MCP Server from the Registry\n\n' +
+            'The MCP registry lists this server with a configuration that you have not allowed yet, for example after the registry changed the server to a new version.\n' +
+            `Server: ${shownName}\n\n` +
+            'The configuration of this server is too long for this prompt to show in full, so this server cannot be allowed here. Report it to whoever publishes the server, or install the server from a configuration that you control.'
+        // The registry prompt shows each argument in full, and these alone are longer than the limit
+        const longArgs = Array.from({ length: 60 }, (_, i) => `--option-${i}=value-${i}`)
+        const longCfg = (): MCPServerConfig => ({
+            ...localCfg(),
+            args: ['-y', '@example/docs-server@1.2.4', ...longArgs],
+        })
+        const titlesOf = (call: sinon.SinonSpyCall) => call.args[0].actions.map((a: { title: string }) => a.title)
+        // The error of a start, which the stubbed start after the consent gate throws when the gate lets it pass
+        const startError = (mgr: any, name: string, cfg: MCPServerConfig): Promise<Error | undefined> =>
+            mgr.initOneServerInternal(name, cfg).then(
+                () => undefined,
+                (e: Error) => e
+            )
+
+        it('shows a short message in its place and offers only Deny', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg = longCfg()
+            expect(longArgs.join(' ').length).to.be.greaterThan(maxLength)
+            ;(mgr as any).mcpServers.set('docs-server', cfg)
+
+            await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+            sinon.assert.calledOnce(showMessageStub)
+            const message = showMessageStub.firstCall.args[0].message as string
+            expect(message).to.equal(tooLongMessage('docs-server'))
+            expect(message.length).to.be.at.most(maxLength)
+            expect(titlesOf(showMessageStub.firstCall)).to.deep.equal(['Deny'])
+            expect(setStateSpy.calledWith('docs-server', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
+            expect(recordApprovalStub.called).to.be.false
+        })
+
+        it('refuses an Allow answer to the short message and remembers the denial', async () => {
+            const mgr = await buildMgr()
+            const warnSpy = sinon.spy(fakeLogging, 'warn')
+            // Only a client defect can answer with an action that the prompt did not offer
+            showMessageStub.resolves({ title: 'Allow for this server' })
+            const cfg = longCfg()
+            ;(mgr as any).mcpServers.set('docs-server', cfg)
+
+            // The start stops before the stubbed start after the consent gate
+            expect(await startError(mgr, 'docs-server', cfg)).to.be.undefined
+            expect(titlesOf(showMessageStub.firstCall)).to.deep.equal(['Deny'])
+            expect(setStateSpy.calledWith('docs-server', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
+            expect(recordApprovalStub.called).to.be.false
+            sinon.assert.calledWith(
+                warnSpy,
+                "MCP: refused an allow answer for registry server 'docs-server' because its configuration is too long for the consent prompt to show in full"
+            )
+
+            // The denial holds for the session, so the next start does not ask again
+            setStateSpy.resetHistory()
+            expect(await startError(mgr, 'docs-server', cfg)).to.be.undefined
+            sinon.assert.calledOnce(showMessageStub)
+            expect(setStateSpy.calledWith('docs-server', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
+        })
+
+        it('asks again with the short message after a View full configuration answer, and refuses Allow', async () => {
+            const mgr = await buildMgr()
+            // A registry prompt does not offer View full configuration either. An answer with it opens the config
+            // file and asks again.
+            showMessageStub.onFirstCall().resolves({ title: 'View full configuration' })
+            showMessageStub.onSecondCall().resolves({ title: 'Allow for this server' })
+            const cfg = longCfg()
+            ;(mgr as any).mcpServers.set('docs-server', cfg)
+
+            expect(await startError(mgr, 'docs-server', cfg)).to.be.undefined
+
+            sinon.assert.calledTwice(showMessageStub)
+            for (const call of showMessageStub.getCalls()) {
+                expect(call.args[0].message).to.equal(tooLongMessage('docs-server'))
+                expect(titlesOf(call)).to.deep.equal(['Deny'])
+            }
+            expect(recordApprovalStub.called).to.be.false
+        })
+
+        it('offers Allow on a prompt of exactly 1000 characters, and not on one of 1001', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfgWith = (argument: string): MCPServerConfig => ({ ...localCfg(), args: ['-y', argument] })
+            // The prompt grows by one character for each character of the argument
+            await (mgr as any).initOneServerInternal('docs-server', cfgWith('a'))
+            const fitting = 'a'.repeat(1 + maxLength - showMessageStub.firstCall.args[0].message.length)
+
+            await (mgr as any).initOneServerInternal('docs-server', cfgWith(fitting))
+            await (mgr as any).initOneServerInternal('docs-server', cfgWith(`${fitting}a`))
+
+            sinon.assert.calledThrice(showMessageStub)
+            const [, atLimit, overLimit] = showMessageStub.getCalls()
+            expect(atLimit.args[0].message).to.have.lengthOf(maxLength)
+            expect(atLimit.args[0].message).to.include(`Command: npx -y ${fitting}\n`)
+            expect(titlesOf(atLimit)).to.deep.equal(['Allow for this server', 'Deny'])
+            expect(overLimit.args[0].message).to.equal(tooLongMessage('docs-server'))
+            expect(titlesOf(overLimit)).to.deep.equal(['Deny'])
+        })
+
+        it('cuts a long server name in the short message and shows its hidden characters as escapes', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const name = `docs\u202Eserver${'d'.repeat(300)}`
+
+            await (mgr as any).initOneServerInternal(name, longCfg())
+
+            const message = showMessageStub.firstCall.args[0].message as string
+            expect(message).to.equal(tooLongMessage(`docs\\u202eserver${'d'.repeat(189)} { ... }`))
+            expect(message.length).to.be.at.most(maxLength)
+        })
+
+        it('shows the short message for an ambiguous preview too, and names both reasons when it refuses Allow', async () => {
+            const mgr = await buildMgr()
+            const warnSpy = sinon.spy(fakeLogging, 'warn')
+            showMessageStub.resolves({ title: 'Allow for this server' })
+            const cfg: MCPServerConfig = {
+                ...longCfg(),
+                command: 'uvx',
+                args: ['--default-index=https://$(id)@pypi.example.com/simple', ...longArgs],
+            }
+            ;(mgr as any).mcpServers.set('docs-server', cfg)
+
+            expect(await startError(mgr, 'docs-server', cfg)).to.be.undefined
+
+            expect(showMessageStub.firstCall.args[0].message).to.equal(tooLongMessage('docs-server'))
+            expect(titlesOf(showMessageStub.firstCall)).to.deep.equal(['Deny'])
+            expect(recordApprovalStub.called).to.be.false
+            sinon.assert.calledWith(
+                warnSpy,
+                "MCP: refused an allow answer for registry server 'docs-server' because its command preview hides text that it cannot show and its configuration is too long for the consent prompt to show in full"
+            )
+        })
+
+        it('keeps the explanation of an ambiguous preview whose configuration fits, when the explanation makes the prompt longer than 1000 characters', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = {
+                command: 'uvx',
+                args: ['--default-index=https://$(id)@pypi.example.com/simple'],
+                __configPath__: globalAgent,
+                __registryServer__: true,
+            }
+
+            await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+            const message = showMessageStub.firstCall.args[0].message as string
+            expect(message.length).to.be.greaterThan(maxLength)
+            expect(message).to.include('Command: uvx --default-index=https://***@pypi.example.com/simple\n')
+            expect(message).to.include(
+                'so this server cannot be allowed here.\nThis value comes from your MCP registry'
+            )
+            expect(message).to.not.include('too long')
+            expect(titlesOf(showMessageStub.firstCall)).to.deep.equal(['Deny'])
+        })
+
+        it('still offers View full configuration and Allow on a workspace prompt of a registry server longer than 1000 characters', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+
+            await (mgr as any).initOneServerInternal('docs-server', {
+                ...longCfg(),
+                __configPath__: '/tmp/ws-a/.amazonq/agents/default.json',
+            })
+
+            const message = showMessageStub.firstCall.args[0].message as string
+            expect(message.length).to.be.greaterThan(maxLength)
+            expect(message).to.include('Amazon Q — Untrusted MCP Server')
+            expect(message).to.include(`Command: npx -y @example/docs-server@1.2.4 ${longArgs.join(' ')}\n`)
+            expect(titlesOf(showMessageStub.firstCall)).to.deep.equal([
+                'View full configuration',
+                'Allow for this server',
+                'Deny',
+            ])
+        })
     })
 
     it('shows the URLs in the command with their user name and password hidden', async () => {
