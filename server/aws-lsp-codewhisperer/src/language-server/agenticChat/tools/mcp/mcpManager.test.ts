@@ -4494,6 +4494,44 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         expect(message).to.not.match(/\u202e/u)
     })
 
+    it('shows link syntax in every value of a workspace prompt as text', async () => {
+        const mgr = await buildMgr()
+        const commandLink = '[Open](command:workbench.action.terminal.new)'
+        const shownCommandLink = '[Open]\\u0028command:workbench.action.terminal.new)'
+        // A native path: the agent config next to an mcp.json is found by the platform's path separator
+        const configPath = path.join(path.sep, 'tmp', commandLink, '.amazonq', 'mcp.json')
+        const permissionsFile = path.join(path.dirname(configPath), 'agents', 'default.json')
+        ;(mgr as any).features.workspace.fs.exists = async (p: string) => p === permissionsFile
+        ;(mgr as any).agentConfig = { allowedTools: [`@svc/${commandLink}`] }
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = {
+            command: 'sh',
+            args: ['-c', commandLink],
+            env: { [commandLink]: 'v', PIP_INDEX_URL: `https://pypi.example.com/${commandLink}` },
+            headers: { [commandLink]: 'v' },
+            __configPath__: configPath,
+        }
+
+        await (mgr as any).initOneServerInternal('svc', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        const shown = (text: string) => text.split(commandLink).join(shownCommandLink)
+        expect(message).to.include(`Command: sh -c ${shownCommandLink}\n`)
+        const envPrefix = 'Environment variables: '
+        const envLine = message.split('\n').find(line => line.startsWith(envPrefix)) ?? ''
+        expect(envLine.slice(envPrefix.length).split(', ').sort()).to.deep.equal(
+            ['PIP_INDEX_URL', shownCommandLink].sort()
+        )
+        expect(message).to.include(`Package index: https://pypi.example.com/${shownCommandLink}\n`)
+        expect(message).to.include(`Headers: ${shownCommandLink}\n`)
+        expect(message).to.include(`Tools that run without asking (1): "${shownCommandLink}"\n`)
+        expect(message).to.include(`• Source: ${shown(configPath)}\n• Tool permissions: ${shown(permissionsFile)}\n`)
+        // LINK_REGEX of src/vs/base/common/linkedText.ts in microsoft/vscode
+        expect(message.match(/\[([^\]]+)\]\(((?:https?:\/\/|command:|file:)[^\)\s]+)(?: (["'])(.+?)(\3))?\)/gi)).to.be
+            .null
+        expect(message).to.not.include('](')
+    })
+
     it('asks again after a denial when a grant for all tools of the server is added', async () => {
         const mgr = await buildMgr()
         showMessageStub.resolves({ title: 'Deny' })
@@ -5228,6 +5266,68 @@ describe('consent gate for MCP registry servers', () => {
         expect(message).to.not.include('\u202E')
         expect(message).to.not.include('\u200B')
         expect(message).to.not.include('first\nsecond')
+    })
+
+    describe('link syntax in a value', () => {
+        // LINK_REGEX of src/vs/base/common/linkedText.ts in microsoft/vscode: the text that VS Code shows in a
+        // notification message as a link that shows only its label
+        const vscodeLinkRegex = () => /\[([^\]]+)\]\(((?:https?:\/\/|command:|file:)[^\)\s]+)(?: (["'])(.+?)(\3))?\)/gi
+        const commandLink = '[Open](command:workbench.action.terminal.new)'
+        const shownCommandLink = '[Open]\\u0028command:workbench.action.terminal.new)'
+
+        it('shows link syntax in the server name and in an argument as text', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = { ...localCfg(), args: ['-y', '@example/docs-server@1.2.4', commandLink] }
+
+            await (mgr as any).initOneServerInternal(`docs${commandLink}`, cfg)
+
+            const message = showMessageStub.firstCall.args[0].message as string
+            expect(message).to.include(`Server: docs${shownCommandLink}\n`)
+            expect(message).to.include(`Command: npx -y @example/docs-server@1.2.4 ${shownCommandLink}\n`)
+            expect(message.match(vscodeLinkRegex())).to.be.null
+        })
+
+        it('keeps the escape of link syntax when a short message cuts the server name', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            // The configuration part is too long, so a short message shows the name, cut to 200 characters of shown
+            // text: with hidden characters before the link syntax, and with the link syntax only
+            const cfg: MCPServerConfig = { ...localCfg(), args: ['-y', '@example/docs-server@1.2.4', 'x'.repeat(1000)] }
+            const names = [`${'\u200b'.repeat(20)}${commandLink}${'n'.repeat(300)}`, `${commandLink}${'n'.repeat(300)}`]
+
+            for (const name of names) {
+                await (mgr as any).initOneServerInternal(name, cfg)
+            }
+
+            const [withHiddenCharacters, withLinkOnly] = showMessageStub
+                .getCalls()
+                .map((call: sinon.SinonSpyCall) => call.args[0].message as string)
+            expect(withHiddenCharacters).to.include(
+                `Server: ${'\\u200b'.repeat(20)}${shownCommandLink}${'n'.repeat(30)} { ... }\n\n`
+            )
+            expect(withLinkOnly).to.include(`Server: ${shownCommandLink}${'n'.repeat(150)} { ... }\n\n`)
+            for (const message of [withHiddenCharacters, withLinkOnly]) {
+                expect(message).to.include('too long for this prompt to show in full')
+                expect(message.match(vscodeLinkRegex())).to.be.null
+            }
+        })
+
+        it("shows a value without '](' as it is, and escapes only the '(' right after a ']'", async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = {
+                ...localCfg(),
+                args: ['-y', '@example/docs-server@1.2.4', '--opt=[a]', '(b)', 'f(x)', '[x](y)z'],
+            }
+
+            await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+            const message = showMessageStub.firstCall.args[0].message as string
+            // Only the '(' right after a ']' is escaped
+            expect(message).to.include('Command: npx -y @example/docs-server@1.2.4 --opt=[a] (b) f(x) [x]\\u0028y)z\n')
+            expect(message.split('\\u0028')).to.have.lengthOf(2)
+        })
     })
 
     it('shows the URL and header names of a remote registry server', async () => {

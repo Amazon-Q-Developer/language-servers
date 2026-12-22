@@ -112,15 +112,16 @@ const BUILT_IN_TOOLS_UI_SERVER_NAME = 'Built-in'
 // shown in full.
 function formatConsentPreview(value: string, truncate: boolean = true): string {
     const truncated = truncate && value.length > MCP_CONSENT_PREVIEW_MAX_LENGTH
-    // A line break or a bidirectional override in a value must not change how the rest of the prompt reads
-    const shown = showHiddenCharacters(truncated ? value.slice(0, MCP_CONSENT_PREVIEW_MAX_LENGTH) : value)
+    // A line break or a bidirectional override in a value must not change how the rest of the prompt reads, and link
+    // syntax in a value must not show as a link
+    const shown = showConsentValue(truncated ? value.slice(0, MCP_CONSENT_PREVIEW_MAX_LENGTH) : value)
     return truncated ? `${shown}${MCP_CONSENT_TRUNCATION_CUE}` : shown
 }
 
 /**
- * formatConsentPreview(value), no longer than MCP_CONSENT_PREVIEW_MAX_LENGTH characters plus the cue. When the hidden
- * characters that formatConsentPreview writes as \u escapes make its text longer, this keeps the text of as many whole
- * characters from the start of the value as fit in MCP_CONSENT_PREVIEW_MAX_LENGTH characters, and adds the cue.
+ * formatConsentPreview(value), no longer than MCP_CONSENT_PREVIEW_MAX_LENGTH characters plus the cue. When the \u
+ * escapes that formatConsentPreview writes make its text longer, this keeps the text of as many whole characters from
+ * the start of the value as fit in MCP_CONSENT_PREVIEW_MAX_LENGTH characters, and adds the cue.
  */
 function formatBoundedConsentPreview(value: string): string {
     const preview = formatConsentPreview(value)
@@ -128,14 +129,26 @@ function formatBoundedConsentPreview(value: string): string {
         return preview
     }
     let shown = ''
+    let previous = ''
     for (const character of value) {
-        const text = showHiddenCharacters(character)
+        // With the ']' before it, showConsentValue writes the '(' of a '](' as \u0028
+        const text = previous === ']' ? showConsentValue(`]${character}`).slice(1) : showConsentValue(character)
         if (shown.length + text.length > MCP_CONSENT_PREVIEW_MAX_LENGTH) {
             break
         }
         shown += text
+        previous = character
     }
     return `${shown}${MCP_CONSENT_TRUNCATION_CUE}`
+}
+
+/**
+ * `text` as showHiddenCharacters shows it, with the '(' of each '](' also written as \u0028. VS Code shows
+ * '[label](target)' in a notification message as a link that shows only the label, for an http, https, command or
+ * file target.
+ */
+function showConsentValue(text: string): string {
+    return showHiddenCharacters(text).replace(/\]\(/g, ']\\u0028')
 }
 
 /**
@@ -1544,9 +1557,7 @@ export class McpManager {
             const toolGrantsLine = this.formatToolGrantsLine(serverName, toolGrants)
             const permissionsFile =
                 toolGrants.length > 0 ? await this.getSeparateToolPermissionsFile(configPath) : undefined
-            const permissionsLine = permissionsFile
-                ? `• Tool permissions: ${showHiddenCharacters(permissionsFile)}\n`
-                : ''
+            const permissionsLine = permissionsFile ? `• Tool permissions: ${showConsentValue(permissionsFile)}\n` : ''
             // The prompt from its start through the last line that shows a value of the configuration. What follows
             // holds no value that runs: the explanation of an ambiguous preview, the source and tool permissions
             // paths, which View full configuration opens, and the closing advice.
@@ -1554,14 +1565,14 @@ export class McpManager {
                 ? `Amazon Q — MCP Server from the Registry\n\n` +
                   `The MCP registry lists this server with a configuration that you have not allowed yet, ` +
                   `for example after the registry changed the server to a new version.\n` +
-                  `Server: ${showHiddenCharacters(serverName)}\n` +
+                  `Server: ${showConsentValue(serverName)}\n` +
                   `Command: ${cmdLine}\n` +
                   envLine +
                   packageIndexLine +
                   headerLine
                 : `Amazon Q — Untrusted MCP Server\n\n` +
                   `A workspace configuration file wants to start an MCP server.\n` +
-                  `Server: ${showHiddenCharacters(serverName)}\n` +
+                  `Server: ${showConsentValue(serverName)}\n` +
                   `Command: ${cmdLine}\n` +
                   envLine +
                   packageIndexLine +
@@ -1580,7 +1591,7 @@ export class McpManager {
                   `If you allow, you are asked again when this configuration changes or when you save the server in the MCP view.`
                 : configurationPart +
                   ambiguousLine +
-                  `• Source: ${showHiddenCharacters(configPath)}\n` +
+                  `• Source: ${showConsentValue(configPath)}\n` +
                   permissionsLine +
                   `\n` +
                   `Running this server executes the above command on your machine, ` +
