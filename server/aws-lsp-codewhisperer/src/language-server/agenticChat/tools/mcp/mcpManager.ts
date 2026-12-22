@@ -107,13 +107,35 @@ const BUILT_IN_TOOLS_UI_SERVER_NAME = 'Built-in'
 
 // A value is cut when the file that the prompt's "View full configuration" action opens holds it: the tools line of a
 // workspace prompt, and the command, environment variable, header and package index lines of a workspace prompt of a
-// server that is not a registry server. The server name is also cut in the message that replaces a registry prompt
-// that is too long to show in full. Every other line is shown in full.
+// server that is not a registry server. The message that replaces a prompt of a registry server that is too long to
+// show in full also cuts the server name and the source path that it shows (formatBoundedConsentPreview). Every other
+// line is shown in full.
 function formatConsentPreview(value: string, truncate: boolean = true): string {
     const truncated = truncate && value.length > MCP_CONSENT_PREVIEW_MAX_LENGTH
     // A line break or a bidirectional override in a value must not change how the rest of the prompt reads
     const shown = showHiddenCharacters(truncated ? value.slice(0, MCP_CONSENT_PREVIEW_MAX_LENGTH) : value)
     return truncated ? `${shown}${MCP_CONSENT_TRUNCATION_CUE}` : shown
+}
+
+/**
+ * formatConsentPreview(value), no longer than MCP_CONSENT_PREVIEW_MAX_LENGTH characters plus the cue. When the hidden
+ * characters that formatConsentPreview writes as \u escapes make its text longer, this keeps the text of as many whole
+ * characters from the start of the value as fit in MCP_CONSENT_PREVIEW_MAX_LENGTH characters, and adds the cue.
+ */
+function formatBoundedConsentPreview(value: string): string {
+    const preview = formatConsentPreview(value)
+    if (preview.length <= MCP_CONSENT_PREVIEW_MAX_LENGTH + MCP_CONSENT_TRUNCATION_CUE.length) {
+        return preview
+    }
+    let shown = ''
+    for (const character of value) {
+        const text = showHiddenCharacters(character)
+        if (shown.length + text.length > MCP_CONSENT_PREVIEW_MAX_LENGTH) {
+            break
+        }
+        shown += text
+    }
+    return `${shown}${MCP_CONSENT_TRUNCATION_CUE}`
 }
 
 /**
@@ -1461,15 +1483,23 @@ export class McpManager {
         const allowBtn = { title: 'Allow for this server' }
         const denyBtn = { title: 'Deny' }
         const reviewBtn = { title: 'View full configuration' }
-        // Shown in place of a registry prompt that is too long to show in full
-        const tooLongMessage =
-            `Amazon Q — MCP Server from the Registry\n\n` +
-            `The MCP registry lists this server with a configuration that you have not allowed yet, ` +
-            `for example after the registry changed the server to a new version.\n` +
-            `Server: ${formatConsentPreview(serverName)}\n\n` +
-            `The configuration of this server is too long for this prompt to show in full, so this server cannot ` +
-            `be allowed here. Report it to whoever publishes the server, or install the server from a ` +
-            `configuration that you control.`
+        // Shown in place of a prompt of a registry server that is too long to show in full (isTooLong): the registry
+        // prompt, or the workspace prompt of a registry server in a workspace agent config
+        const tooLongMessage = !isWorkspaceScoped
+            ? `Amazon Q — MCP Server from the Registry\n\n` +
+              `The MCP registry lists this server with a configuration that you have not allowed yet, ` +
+              `for example after the registry changed the server to a new version.\n` +
+              `Server: ${formatBoundedConsentPreview(serverName)}\n\n` +
+              `The configuration of this server is too long for this prompt to show in full, so this server cannot ` +
+              `be allowed here. Report it to whoever publishes the server, or install the server from a ` +
+              `configuration that you control.`
+            : `Amazon Q — Untrusted MCP Server\n\n` +
+              `A workspace configuration file wants to start an MCP server.\n` +
+              `Server: ${formatBoundedConsentPreview(serverName)}\n` +
+              `• Source: ${formatBoundedConsentPreview(configPath)}\n\n` +
+              `The configuration of this server is too long for this prompt to show in full, so this server cannot ` +
+              `be allowed here. Report it to whoever publishes the server, or remove the server from the workspace ` +
+              `configuration.`
 
         while (true) {
             const toolGrantsLine = this.formatToolGrantsLine(serverName, toolGrants)
@@ -1516,15 +1546,17 @@ export class McpManager {
                   `Your choice will be remembered for this workspace. ` +
                   `If you allow, you won't be asked again unless the server configuration ` +
                   `or the tools that run without asking change.`
-            // A registry prompt has no View full configuration action, so tooLongMessage replaces it when it is longer
-            // than MCP_CONSENT_PROMPT_MAX_LENGTH. The explanation of an ambiguous preview does not count toward that
-            // length: it is not part of the configuration, and that prompt offers no Allow action either way.
-            const isTooLong =
-                !isWorkspaceScoped && fullMessage.length - ambiguousLine.length > MCP_CONSENT_PROMPT_MAX_LENGTH
+            // A prompt of a registry server shows its command, environment variable, header and package index lines
+            // uncut (truncate is false), and View full configuration, which only a workspace prompt offers, opens a
+            // file that does not hold what comes from the registry. So tooLongMessage replaces such a prompt when it
+            // is longer than MCP_CONSENT_PROMPT_MAX_LENGTH. The explanation of an ambiguous preview does not count
+            // toward that length: it is not part of the configuration, and that prompt offers no Allow action either
+            // way.
+            const isTooLong = !truncate && fullMessage.length - ambiguousLine.length > MCP_CONSENT_PROMPT_MAX_LENGTH
             const message = isTooLong ? tooLongMessage : fullMessage
             // The command of a registry server comes from the registry, not from its agent config file, so only a
-            // workspace prompt offers to open that file. An ambiguous preview and a registry prompt that is too long
-            // offer no Allow action at all, so the only answer they can get is a refusal.
+            // workspace prompt offers to open that file. An ambiguous preview and a prompt of a registry server that
+            // is too long offer no Allow action at all, so the only answer they can get is a refusal.
             const offersAllow = !isPreviewAmbiguous && !isTooLong
             const actions = [...(isWorkspaceScoped ? [reviewBtn] : []), ...(offersAllow ? [allowBtn] : []), denyBtn]
             let choice: { title: string } | null | undefined
