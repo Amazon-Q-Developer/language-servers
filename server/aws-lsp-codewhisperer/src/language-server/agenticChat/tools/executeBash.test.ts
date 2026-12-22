@@ -7,6 +7,9 @@ import {
     credentialFileWarningMessage,
     binaryFileWarningMessage,
     CommandCategory,
+    splitCommandWords,
+    hasSegmentWindowsTrims,
+    isDriveRelative,
 } from './executeBash'
 import { multiplyLinkedFileWarning } from './toolShared'
 import { TestFeatures } from '@aws/language-server-runtimes/testing'
@@ -15,6 +18,7 @@ import { URI } from 'vscode-uri'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
+import { execFileSync } from 'child_process'
 
 describe('ExecuteBash Tool', () => {
     let features: TestFeatures
@@ -1680,5 +1684,310 @@ describe('ExecuteBash requiresAcceptance ReadOnly path handling (expanded, real 
         const result = await throwing.requiresAcceptance({ command: 'cat report.txt', cwd: ws })
         assert.equal(result.requiresAcceptance, true, 'an internal resolver error must fail closed')
         assert.equal(result.commandCategory, CommandCategory.ReadOnly)
+    })
+})
+
+describe('ExecuteBash requiresAcceptance checks paths the way the shell opens them (real filesystem)', function () {
+    // Layout: <root>/home holds the files outside the workspace, <root>/home/project is the workspace.
+    let root: string
+    let home: string
+    let ws: string
+    const marker = 'sample-text'
+
+    const makeExecBash = (workspaceDir: string): ExecuteBash =>
+        new ExecuteBash({
+            ...new TestFeatures(),
+            workspace: {
+                ...new TestFeatures().workspace,
+                getAllWorkspaceFolders: () => [{ uri: URI.file(workspaceDir).toString(), name: 'ws' }],
+            },
+        } as any)
+
+    // Runs the command as the tool would, in the raw cwd, with HOME set to the test folder
+    const runInShell = (command: string, cwd: string): string => {
+        try {
+            return execFileSync('/bin/bash', ['-c', command], {
+                cwd,
+                env: { PATH: process.env.PATH, HOME: home },
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'ignore'],
+            })
+        } catch (error) {
+            return String((error as { stdout?: string }).stdout ?? '')
+        }
+    }
+
+    before(function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+    })
+
+    beforeEach(function () {
+        root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'eb-shell-'))
+        home = path.join(root, 'home')
+        ws = path.join(home, 'project')
+        fs.mkdirSync(path.join(home, 'outside'), { recursive: true })
+        fs.mkdirSync(path.join(ws, 'sub'), { recursive: true })
+        fs.writeFileSync(path.join(home, 'outside', 'notes.txt'), marker)
+        fs.writeFileSync(path.join(home, 'outside', 'key.txt'), marker)
+        fs.writeFileSync(path.join(ws, 'README.md'), 'readme')
+        fs.writeFileSync(path.join(ws, '-notes.txt'), 'notes')
+        fs.symlinkSync('../outside', path.join(ws, '-x'))
+        fs.symlinkSync('../outside/key.txt', path.join(ws, '-k'))
+        fs.symlinkSync(root, path.join(ws, '-r'))
+        fs.symlinkSync('../outside', path.join(ws, 'docs'))
+        fs.symlinkSync('/', path.join(ws, 'a='))
+        fs.symlinkSync('loop-b', path.join(ws, 'loop-a'))
+        fs.symlinkSync('loop-a', path.join(ws, 'loop-b'))
+        fs.symlinkSync('up/..', path.join(ws, 'up'))
+    })
+
+    afterEach(() => {
+        fs.rmSync(root, { recursive: true, force: true })
+    })
+
+    const asks: { command: string; cwd?: (ws: string) => string; opens: boolean }[] = [
+        { command: 'cat -- -x/notes.txt', opens: true },
+        { command: 'head -n 2 -- -k', opens: true },
+        { command: 'cat -- -r/home/outside/notes.txt', opens: true },
+        { command: 'ls -- -r/home/outside', opens: false },
+        // BSD tools stop reading flags at the first file name
+        { command: 'cat README.md -x/notes.txt', opens: false },
+        { command: 'cat outside/notes.txt', cwd: w => `${w}/docs/..`, opens: true },
+        { command: 'ls', cwd: w => `${w}/docs/..`, opens: false },
+        { command: 'cat docs/../outside/notes.txt', opens: true },
+        { command: 'cat a=~/outside/notes.txt', opens: true },
+        { command: 'ls a=~', opens: false },
+        { command: 'ls -LR', opens: false },
+        { command: 'ls -RL', opens: false },
+        { command: 'ls -lRL', opens: false },
+        { command: 'ls -R -L', opens: false },
+        { command: 'ls --dereference -R', opens: false },
+        { command: 'ls --recursive --dereference', opens: false },
+        { command: 'ls --recur --deref', opens: false },
+        { command: 'ls -RH docs', opens: false },
+        { command: 'dir -RL', opens: false },
+        { command: 'dir -LR', opens: false },
+        { command: 'dir --recursive --dereference', opens: false },
+        // Links that never end: the check stops after a fixed number of links
+        { command: 'cat loop-a/notes.txt', opens: false },
+        { command: 'cat up/notes.txt', opens: false },
+        { command: 'ls', cwd: w => `${w}/loop-a`, opens: false },
+    ]
+    for (const { command, cwd, opens } of asks) {
+        it(`asks before ${JSON.stringify(command)}${cwd ? ' in ' + cwd('<workspace>') : ''}`, async () => {
+            const workingDirectory = cwd ? cwd(ws) : ws
+            if (opens) {
+                assert.ok(runInShell(command, workingDirectory).includes(marker), 'the shell reads the file')
+            }
+
+            const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: workingDirectory })
+
+            assert.equal(result.requiresAcceptance, true)
+        })
+    }
+
+    it('lists the names behind links', () => {
+        // A small folder with one link, so "ls -LR" lists only what is behind that link
+        const plain = path.join(root, 'plain')
+        fs.mkdirSync(plain)
+        fs.symlinkSync('../home/outside', path.join(plain, 'docs'))
+        assert.ok(runInShell('ls -LR', plain).includes('key.txt'))
+        assert.ok(runInShell('ls -- -r/home/outside', ws).includes('key.txt'))
+    })
+
+    const allowed: { command: string; cwd?: (ws: string) => string }[] = [
+        { command: 'cat README.md' },
+        { command: 'cat -- README.md' },
+        { command: 'cat -- -notes.txt' },
+        { command: 'ls -la' },
+        { command: 'ls -R' },
+        { command: 'ls -lR' },
+        // -H follows only links named on the command line, and those are checked as paths
+        { command: 'ls -RH' },
+        { command: 'head -n 2 README.md' },
+        { command: 'cat sub/../README.md' },
+        { command: 'cat README.md', cwd: w => `${w}/sub/..` },
+        { command: 'ls', cwd: w => `${w}/sub` },
+    ]
+    for (const { command, cwd } of allowed) {
+        it(`runs ${JSON.stringify(command)}${cwd ? ' in ' + cwd('<workspace>') : ''} without asking`, async () => {
+            const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: cwd ? cwd(ws) : ws })
+
+            assert.equal(result.requiresAcceptance, false)
+        })
+    }
+
+    for (const command of ['cat docs/notes.txt', 'cat -- ./-x/notes.txt', 'cat ../outside/notes.txt']) {
+        it(`still asks before ${JSON.stringify(command)}`, async () => {
+            const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
+
+            assert.equal(result.requiresAcceptance, true)
+        })
+    }
+
+    it('answers quickly for links that never end', async function () {
+        this.timeout(10_000)
+        const started = Date.now()
+
+        for (const command of ['cat loop-a/notes.txt', 'cat up/notes.txt']) {
+            const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
+            assert.equal(result.requiresAcceptance, true)
+        }
+
+        assert.ok(Date.now() - started < 5_000)
+    })
+})
+
+describe('splitCommandWords', () => {
+    it('keeps "\\" in Windows paths', () => {
+        assert.deepEqual(splitCommandWords('type D:\\data\\notes.txt', true), ['type', 'D:\\data\\notes.txt'])
+        assert.deepEqual(splitCommandWords('type docs\\notes.txt', true), ['type', 'docs\\notes.txt'])
+        assert.deepEqual(splitCommandWords('dir \\\\server\\share', true), ['dir', '\\\\server\\share'])
+    })
+
+    it('keeps "\\" in quoted Windows paths with spaces', () => {
+        assert.deepEqual(splitCommandWords('type "C:\\Program Files\\data\\notes.txt"', true), [
+            'type',
+            'C:\\Program Files\\data\\notes.txt',
+        ])
+        assert.deepEqual(splitCommandWords("type 'D:\\data files\\notes.txt'", true), [
+            'type',
+            'D:\\data files\\notes.txt',
+        ])
+    })
+
+    it('reads "\\" before a quote as part of the path on Windows, as cmd.exe does', () => {
+        // cmd.exe ends the quoted word at the quote after "\"
+        assert.deepEqual(splitCommandWords('dir "D:\\data folder\\" /b', true), ['dir', 'D:\\data folder\\', '/b'])
+        assert.deepEqual(splitCommandWords('type "D:\\data\\a\\"b.txt', true), ['type', 'D:\\data\\a\\b.txt'])
+        assert.throws(() => splitCommandWords('type "D:\\data\\a\\"b c.txt"', true))
+    })
+
+    it('reads "\\" as an escape on other platforms', () => {
+        assert.deepEqual(splitCommandWords('cat notes\\ one.txt', false), ['cat', 'notes one.txt'])
+        assert.deepEqual(splitCommandWords('cat "a\\"b.txt"', false), ['cat', 'a"b.txt'])
+        assert.deepEqual(splitCommandWords('type D:\\data\\notes.txt', false), ['type', 'D:datanotes.txt'])
+    })
+})
+
+describe('hasSegmentWindowsTrims', () => {
+    it('finds a segment that ends in "." or a space on Windows', () => {
+        for (const filePath of [
+            'C:\\work\\project\\docs.',
+            'C:\\work\\project\\docs ',
+            'C:\\work\\project\\docs.\\notes.txt',
+            'docs. \\notes.txt',
+            'notes.',
+            'docs.../notes.txt',
+        ]) {
+            assert.equal(hasSegmentWindowsTrims(filePath, true), true, filePath)
+        }
+    })
+
+    it('accepts "." and ".." segments and ordinary names on Windows', () => {
+        for (const filePath of [
+            'C:\\work\\project\\docs',
+            'C:\\work\\project\\.\\docs',
+            '..\\docs\\notes.txt',
+            '.',
+            '..',
+            '.config\\notes.txt',
+            'C:\\',
+            'notes.txt',
+        ]) {
+            assert.equal(hasSegmentWindowsTrims(filePath, true), false, filePath)
+        }
+    })
+
+    it('finds nothing on other platforms', () => {
+        assert.equal(hasSegmentWindowsTrims('/work/project/docs.', false), false)
+        assert.equal(hasSegmentWindowsTrims('/work/project/docs ', false), false)
+    })
+})
+
+describe('isDriveRelative', () => {
+    it('finds a drive-relative argument on Windows', () => {
+        for (const arg of ['D:notes.txt', 'D:', 'e:data\\notes.txt', 'D:..']) {
+            assert.equal(isDriveRelative(arg, true), true, arg)
+        }
+    })
+
+    it('accepts absolute and plain arguments on Windows', () => {
+        for (const arg of ['D:\\data\\notes.txt', 'D:/data/notes.txt', 'notes.txt', 'a=b', 'data:x', '-D:x']) {
+            assert.equal(isDriveRelative(arg, true), false, arg)
+        }
+    })
+
+    it('finds nothing on other platforms', () => {
+        for (const arg of ['D:notes.txt', 'D:', 'e:data\\notes.txt']) {
+            assert.equal(isDriveRelative(arg, false), false, arg)
+        }
+    })
+})
+
+describe('ExecuteBash requiresAcceptance with Windows paths (real filesystem, Windows only)', function () {
+    let root: string
+    let ws: string
+    let outside: string
+
+    const makeExecBash = (workspaceDir: string): ExecuteBash =>
+        new ExecuteBash({
+            ...new TestFeatures(),
+            workspace: {
+                ...new TestFeatures().workspace,
+                getAllWorkspaceFolders: () => [{ uri: URI.file(workspaceDir).toString(), name: 'ws' }],
+            },
+        } as any)
+
+    before(function () {
+        if (process.platform !== 'win32') {
+            this.skip()
+        }
+    })
+
+    beforeEach(() => {
+        root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'eb-win-')))
+        ws = path.join(root, 'project')
+        outside = path.join(root, 'outside')
+        fs.mkdirSync(path.join(ws, 'sub'), { recursive: true })
+        fs.mkdirSync(path.join(outside, 'data files'), { recursive: true })
+        fs.writeFileSync(path.join(ws, 'sub', 'notes.txt'), 'notes')
+        fs.writeFileSync(path.join(outside, 'notes.txt'), 'notes')
+        fs.writeFileSync(path.join(outside, 'data files', 'notes.txt'), 'notes')
+        fs.symlinkSync(outside, path.join(ws, 'docs'), 'junction')
+    })
+
+    afterEach(() => {
+        fs.rmSync(root, { recursive: true, force: true })
+    })
+
+    const asks: { command: (outside: string) => string; cwd?: (ws: string) => string; title: string }[] = [
+        { title: 'type <outside>\\notes.txt', command: o => `type ${o}\\notes.txt` },
+        { title: 'type "<outside>\\data files\\notes.txt"', command: o => `type "${o}\\data files\\notes.txt"` },
+        { title: 'dir "<outside>\\data files\\"', command: o => `dir "${o}\\data files\\"` },
+        { title: 'type docs\\notes.txt', command: () => 'type docs\\notes.txt' },
+        { title: 'type D:notes.txt', command: () => 'type D:notes.txt' },
+        { title: 'dir D:', command: () => 'dir D:' },
+        { title: 'type sub.\\notes.txt', command: () => 'type sub.\\notes.txt' },
+        { title: 'type notes.txt in <workspace>\\sub.', command: () => 'type notes.txt', cwd: w => `${w}\\sub.` },
+        { title: 'type notes.txt in "<workspace>\\sub "', command: () => 'type notes.txt', cwd: w => `${w}\\sub ` },
+    ]
+    for (const { title, command, cwd } of asks) {
+        it(`asks before ${title}`, async () => {
+            const result = await makeExecBash(ws).requiresAcceptance({
+                command: command(outside),
+                cwd: cwd ? cwd(ws) : ws,
+            })
+
+            assert.equal(result.requiresAcceptance, true)
+        })
+    }
+
+    it('runs "type sub\\notes.txt" without asking', async () => {
+        const result = await makeExecBash(ws).requiresAcceptance({ command: 'type sub\\notes.txt', cwd: ws })
+
+        assert.equal(result.requiresAcceptance, false)
     })
 })

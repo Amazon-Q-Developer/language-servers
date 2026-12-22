@@ -143,6 +143,50 @@ export interface ExecuteBashOutput {
  */
 const IS_WINDOWS_PLATFORM = process.platform === 'win32'
 
+/**
+ * Splits a command into its words. cmd.exe does not read "\" as an escape: it separates the
+ * segments of a Windows path ("D:\data\notes.txt", "docs\notes.txt"), so on Windows each "\" is
+ * kept in the word instead of being dropped as a POSIX escape.
+ */
+export function splitCommandWords(command: string, isWindows: boolean = IS_WINDOWS_PLATFORM): string[] {
+    if (!isWindows) {
+        return split(command)
+    }
+    // Double each "\" that split() would read as an escape (outside quotes and inside double
+    // quotes), so it yields a single "\". Inside single quotes split() keeps "\" as it is.
+    let kept = ''
+    let quote: string | undefined
+    for (const char of command) {
+        if (quote) {
+            quote = char === quote ? undefined : quote
+        } else if (char === "'" || char === '"') {
+            quote = char
+        }
+        kept += char === '\\' && quote !== "'" ? '\\\\' : char
+    }
+    return split(kept)
+}
+
+/**
+ * True on Windows when a path has a segment that ends in "." or a space (other than "." and "..").
+ * Windows drops those characters when it opens the path ("docs." opens "docs"), while Node's path
+ * functions keep them, so the checks would look at a different place than the one opened.
+ */
+export function hasSegmentWindowsTrims(filePath: string, isWindows: boolean = IS_WINDOWS_PLATFORM): boolean {
+    return (
+        isWindows &&
+        filePath.split(/[\\/]/).some(segment => segment !== '.' && segment !== '..' && /[. ]$/.test(segment))
+    )
+}
+
+/**
+ * True on Windows for a drive-relative argument ("D:notes.txt", "D:", "e:data\notes.txt"). It names
+ * a place in the current folder of that drive, not in the cwd.
+ */
+export function isDriveRelative(arg: string, isWindows: boolean = IS_WINDOWS_PLATFORM): boolean {
+    return isWindows && /^[a-zA-Z]:(?![\\/])/.test(arg)
+}
+
 export class ExecuteBash {
     private childProcess?: ChildProcess
     private readonly logging: Features['logging']
@@ -211,7 +255,7 @@ export class ExecuteBash {
             const expansionPattern = IS_WINDOWS_PLATFORM ? /[%!^*?[\]]/ : /[$`{}*?[\]]/
             const requiresShellApproval = expansionPattern.test(params.command) || /[<>();&|\r\n]/.test(params.command)
 
-            const args = split(params.command)
+            const args = splitCommandWords(params.command)
             if (!args || args.length === 0) {
                 return { requiresAcceptance: true }
             }
@@ -276,13 +320,9 @@ export class ExecuteBash {
                     // arguments such as "notes.txt" or "sub/notes.txt" that would
                     // otherwise bypass the boundary and credential checks. Flags and
                     // plain-text tokens are intentionally not treated as paths.
-                    if (!this.looksLikePath(arg) && !this.looksLikeRelativePath(arg, params.cwd)) {
-                        continue
-                    }
-
-                    // Special handling for tilde paths in Unix-like systems
-                    if (!IS_WINDOWS_PLATFORM && arg.startsWith('~')) {
-                        // Treat tilde paths as absolute paths (they will be expanded by the shell)
+                    // Tilde paths in Unix-like systems are treated as absolute paths (the shell expands
+                    // them), including one after "=" or ":", which bash also expands ("a=~/notes").
+                    if (!IS_WINDOWS_PLATFORM && /(^|[=:])~/.test(arg)) {
                         return {
                             requiresAcceptance: true,
                             warning: destructiveCommandWarningMessage,
@@ -290,16 +330,38 @@ export class ExecuteBash {
                         }
                     }
 
-                    // Resolve to an absolute path against cwd, then canonicalize it in
-                    // a symlink-aware way (eliminates ".." traversal AND follows a
-                    // symlink whose name is in-workspace but whose target is outside).
-                    let candidate: string
-                    if (!isAbsolute(arg) && params.cwd) {
-                        candidate = resolve(params.cwd, arg)
-                    } else {
-                        candidate = resolve(arg)
+                    if (isDriveRelative(arg)) {
+                        return {
+                            requiresAcceptance: true,
+                            warning: outOfWorkspaceWarningmessage,
+                            commandCategory: highestCommandCategory,
+                        }
                     }
-                    const fullPath = await resolveSymlinkAwarePath(candidate)
+
+                    if (!this.looksLikePath(arg) && !this.looksLikeRelativePath(arg, params.cwd)) {
+                        continue
+                    }
+
+                    // Windows opens "docs.\notes.txt" as "docs\notes.txt", which the checks below
+                    // would not look at
+                    if (hasSegmentWindowsTrims(arg)) {
+                        return {
+                            requiresAcceptance: true,
+                            warning: outOfWorkspaceWarningmessage,
+                            commandCategory: highestCommandCategory,
+                        }
+                    }
+
+                    // Resolve to an absolute path against cwd, then canonicalize it in
+                    // a symlink-aware way (follows a symlink whose name is in-workspace
+                    // but whose target is outside). The cwd and the argument are passed
+                    // unnormalized, so a ".." applies after the links before it, as the
+                    // shell applies it.
+                    const relativeToCwd = !isAbsolute(arg) && params.cwd
+                    const candidate = relativeToCwd ? resolve(params.cwd!, arg) : resolve(arg)
+                    const fullPath = await resolveSymlinkAwarePath(
+                        relativeToCwd ? `${params.cwd}${IS_WINDOWS_PLATFORM ? '\\' : '/'}${arg}` : arg
+                    )
 
                     // Check if this is a credential or binary file that needs
                     // protection. The existence / regular-file guard stays on the
@@ -366,6 +428,15 @@ export class ExecuteBash {
                 const command = cmdArgs[0]
                 const category = commandCategories.get(command)
 
+                // A recursive ls or dir that follows links lists folders that the checks above never see
+                if ((command === 'ls' || command === 'dir') && ExecuteBash.listsThroughLinks(cmdArgs.slice(1))) {
+                    return {
+                        requiresAcceptance: true,
+                        warning: outOfWorkspaceWarningmessage,
+                        commandCategory: highestCommandCategory,
+                    }
+                }
+
                 // Special case: curl/wget with pipes should be treated as destructive (curl | bash pattern)
                 if ((command === 'curl' || command === 'wget') && params.command.includes('|')) {
                     return {
@@ -408,8 +479,10 @@ export class ExecuteBash {
                 }
             }
             // Finally, check the cwd. A command without one runs in the language server's working
-            // directory, which the checks above cannot resolve arguments against.
-            if (cwdNeedingApproval || !params.cwd) {
+            // directory, which the checks above cannot resolve arguments against. On Windows, a cwd
+            // such as "<workspace>\docs." starts the command in "<workspace>\docs", which the
+            // checks above did not look at.
+            if (cwdNeedingApproval || !params.cwd || hasSegmentWindowsTrims(params.cwd)) {
                 return {
                     requiresAcceptance: true,
                     warning: outOfWorkspaceWarningmessage,
@@ -470,7 +543,9 @@ export class ExecuteBash {
             needsExactApproval(cwd) ||
             needsExactApproval(canonicalCwd) ||
             parse(canonicalCwd).root === canonicalCwd ||
-            canonicalCwd.split(/[\\/]/).some(segment => segment.startsWith('.'))
+            canonicalCwd.split(/[\\/]/).some(segment => segment.startsWith('.')) ||
+            hasSegmentWindowsTrims(cwd) ||
+            hasSegmentWindowsTrims(canonicalCwd)
         ) {
             return false
         }
@@ -485,6 +560,16 @@ export class ExecuteBash {
                 !isSameOrInside(join(homeFolder, 'Library')) &&
                 !isSameOrInside(join(homeFolder, 'AppData', 'Roaming'))
         )
+    }
+
+    /** True when ls flags ask to list folders recursively and to follow links (ls -LR) */
+    private static listsThroughLinks(args: string[]): boolean {
+        const flags = args.slice(0, args.includes('--') ? args.indexOf('--') : undefined)
+        const short = flags.filter(flag => /^-[^-]/.test(flag)).join('')
+        // GNU ls also accepts a long option by a unique prefix ("--recur")
+        const has = (letter: string, long: string) =>
+            short.includes(letter) || flags.some(flag => flag.length > 3 && long.startsWith(flag))
+        return has('R', '--recursive') && has('L', '--dereference')
     }
 
     /** True for a file that shares its data with another name on disk (a hard link) */
@@ -533,7 +618,7 @@ export class ExecuteBash {
      *
      * To avoid forcing harmless command flags and plain-text arguments
      * out-of-workspace, an argument is treated as a path ONLY when a cwd is
-     * available to resolve it against, it is not a flag, and one of:
+     * available to resolve it against and one of:
      *   - it contains a path separator ("sub/notes.txt"), or
      *   - it has a file extension ("notes.txt"), or
      *   - a real filesystem entry exists at cwd/arg (including a dangling
@@ -546,7 +631,9 @@ export class ExecuteBash {
     private looksLikeRelativePath(arg: string, cwd?: string): boolean {
         // Without a cwd there is no base to resolve a relative argument against, so it is not
         // treated as a path. requiresAcceptance asks for approval for a command without a cwd.
-        if (!cwd || arg.length === 0 || arg.startsWith('-')) {
+        // An argument that starts with "-" is still checked: after "--", or after a file name
+        // for tools that stop reading flags there, it names a file.
+        if (!cwd || arg.length === 0) {
             return false
         }
 
@@ -562,7 +649,8 @@ export class ExecuteBash {
         // at cwd/arg. lstat (not stat) is used so a dangling symlink still counts,
         // while plain-text tokens and command names that do not exist do not.
         try {
-            lstatSync(resolve(cwd, arg))
+            // Windows opens "notes." as "notes", so look for the entry it would open
+            lstatSync(resolve(cwd, hasSegmentWindowsTrims(arg) ? arg.replace(/[. ]+$/, '') || arg : arg))
             return true
         } catch {
             return false
