@@ -82,8 +82,36 @@ function errnoError(code: string, message: string): NodeJS.ErrnoException {
  * always distinguish a resolved location from one that could not be resolved.
  */
 export async function resolveSymlinkAwarePath(inputPath: string): Promise<string> {
+    return resolveLinksFirst(inputPath, { links: 0 }, inputPath)
+}
+
+/** The most links one resolution follows, as on Linux */
+const maxSymbolicLinks = 40
+
+/** The segments of a path, split at each separator */
+function pathSegments(inputPath: string): string[] {
+    return inputPath.split(process.platform === 'win32' ? /[\\/]/ : '/')
+}
+
+/** Appends path segments to a folder without normalizing them, so a ".." in them is kept */
+function appendSegments(folder: string, segments: string): string {
+    return folder.endsWith(path.sep) || folder.endsWith('/') ? folder + segments : folder + path.sep + segments
+}
+
+async function resolveLinksFirst(inputPath: string, state: { links: number }, original: string): Promise<string> {
+    // path.resolve() applies ".." before any link is followed, but the file system follows a link
+    // first: "<link>/.." is the folder above the link's target. Resolve the part before the first
+    // ".." through the file system, then apply the ".." to that location.
+    const segments = pathSegments(inputPath)
+    const parentSegment = segments.indexOf('..')
+    if (parentSegment !== -1) {
+        const before = parentSegment === 0 ? '.' : segments.slice(0, parentSegment).join(path.sep) + path.sep
+        const parent = path.dirname(await resolveLinksFirst(before, state, original))
+        const after = segments.slice(parentSegment + 1).join(path.sep)
+        return after ? resolveLinksFirst(appendSegments(parent, after), state, original) : parent
+    }
+
     let current = path.resolve(inputPath)
-    const visited = new Set<string>()
 
     // eslint-disable-next-line no-constant-condition
     while (true) {
@@ -102,17 +130,20 @@ export async function resolveSymlinkAwarePath(inputPath: string): Promise<string
             if (parent === current) {
                 return current
             }
-            const resolvedParent = await resolveSymlinkAwarePath(parent)
+            const resolvedParent = await resolveLinksFirst(parent, state, original)
             return path.join(resolvedParent, path.basename(current))
         }
 
         if (stats.isSymbolicLink()) {
-            if (visited.has(current)) {
-                throw errnoError('ELOOP', `Too many levels of symbolic links: ${inputPath}`)
+            if (++state.links > maxSymbolicLinks) {
+                throw errnoError('ELOOP', `Too many levels of symbolic links: ${original}`)
             }
-            visited.add(current)
             const linkTarget = await fs.promises.readlink(current)
-            current = path.resolve(path.dirname(current), linkTarget)
+            const next = path.isAbsolute(linkTarget) ? linkTarget : appendSegments(path.dirname(current), linkTarget)
+            if (pathSegments(next).includes('..')) {
+                return resolveLinksFirst(next, state, original)
+            }
+            current = path.resolve(next)
             continue
         }
 

@@ -1287,3 +1287,66 @@ describe('toolShared', () => {
         })
     })
 })
+
+describe('resolveSymlinkAwarePath applies ".." where the file system does (real filesystem)', function () {
+    let root: string
+
+    beforeEach(function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ts-dotdot-')))
+        fs.mkdirSync(path.join(root, 'target', 'inner'), { recursive: true })
+        fs.mkdirSync(path.join(root, 'ws', 'sub'), { recursive: true })
+        fs.symlinkSync(path.join(root, 'target', 'inner'), path.join(root, 'ws', 'link'))
+        fs.symlinkSync('../file', path.join(root, 'ws', 'link', 'up'))
+        fs.writeFileSync(path.join(root, 'target', 'file'), 'synthetic')
+    })
+
+    afterEach(() => {
+        if (root) {
+            fs.rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    it('resolves "<link>/.." to the folder above the link target', async () => {
+        assert.strictEqual(await resolveSymlinkAwarePath(`${root}/ws/link/..`), path.join(root, 'target'))
+        assert.strictEqual(await resolveSymlinkAwarePath(`${root}/ws/link/../file`), path.join(root, 'target', 'file'))
+    })
+
+    it('resolves a relative link target with ".." from the folder the link is really in', async () => {
+        assert.strictEqual(await resolveSymlinkAwarePath(`${root}/ws/link/up`), path.join(root, 'target', 'file'))
+    })
+
+    it('stops with ELOOP for links that never end', async function () {
+        this.timeout(10_000)
+        fs.symlinkSync('loop-b', path.join(root, 'ws', 'loop-a'))
+        fs.symlinkSync('loop-a', path.join(root, 'ws', 'loop-b'))
+        fs.symlinkSync('up/..', path.join(root, 'ws', 'up'))
+
+        for (const input of [`${root}/ws/loop-a`, `${root}/ws/loop-a/file`, `${root}/ws/up`, `${root}/ws/up/file`]) {
+            await assert.rejects(resolveSymlinkAwarePath(input), { code: 'ELOOP' }, input)
+        }
+    })
+
+    it('follows a chain of links up to the limit', async () => {
+        let previous = path.join(root, 'target', 'file')
+        for (let i = 0; i < 40; i++) {
+            const link = path.join(root, 'ws', `chain-${i}`)
+            fs.symlinkSync(previous, link)
+            previous = link
+        }
+        assert.strictEqual(await resolveSymlinkAwarePath(previous), path.join(root, 'target', 'file'))
+
+        fs.symlinkSync(previous, path.join(root, 'ws', 'chain-40'))
+        await assert.rejects(resolveSymlinkAwarePath(path.join(root, 'ws', 'chain-40')), { code: 'ELOOP' })
+    })
+
+    it('keeps ".." after a real folder and after a missing one', async () => {
+        assert.strictEqual(await resolveSymlinkAwarePath(`${root}/ws/sub/..`), path.join(root, 'ws'))
+        assert.strictEqual(
+            await resolveSymlinkAwarePath(`${root}/ws/missing/../new.txt`),
+            path.join(root, 'ws', 'new.txt')
+        )
+    })
+})
