@@ -1410,8 +1410,12 @@ export class McpManager {
             cfg.__registryServer__ === true
                 ? markUserEnvArguments(cfg.args ?? [], cfg.__additionalEnv__ ?? {})
                 : (cfg.args ?? [])
+        // As in the start, a config whose command is truthy starts a stdio server, and any other config connects to
+        // its URL. The command line of a server that connects to its URL shows only the URL, because the HTTP start
+        // uses no arguments.
+        const isStdio = !!cfg.command
         const commandPreview = hideUrlCredentials(
-            [cfg.command ?? cfg.url ?? '(none)', ...shownArgs].join(' '),
+            (isStdio ? [cfg.command, ...shownArgs] : [cfg.url ?? '(none)']).join(' '),
             URL_CREDENTIALS,
             isWindows
         )
@@ -1423,10 +1427,10 @@ export class McpManager {
         const cmdLine = formatConsentPreview(commandPreview.text, truncate)
         // Surface the environment variables and headers the server will actually be launched with. These lines show
         // names only, never values, because a config may hold tokens; values are covered by the fingerprint, so any
-        // value change re-prompts. The command line shows the command and its arguments, values included (such as
-        // -e KEY=value), with the user name and password of a URL hidden and, for a registry server, the marker in
-        // place of a value from the env of its agent config entry that is longer than the marker, in a '-e' argument
-        // (markUserEnvArguments).
+        // value change re-prompts. The command line shows the command and its arguments of a stdio server, values
+        // included (such as -e KEY=value), or the URL of any other server, with the user name and password of a URL
+        // hidden and, for a registry server, the marker in place of a value from the env of its agent config entry
+        // that is longer than the marker, in a '-e' argument (markUserEnvArguments).
         const env = effectiveEnv(cfg)
         const envKeys = Object.keys(env)
         const headerNames = Object.keys(effectiveHeaders(cfg))
@@ -1439,9 +1443,13 @@ export class McpManager {
         // The exception is a package index, whose value is shown with each user name and password that
         // PACKAGE_INDEX_URL_CREDENTIALS finds after a '//' replaced by a marker, in any URL of a part. A variable that
         // the tools read as a list (PACKAGE_INDEX_LIST_SEPARATORS) is split into its URLs; any other is one URL.
-        // An empty value is left out, as the start leaves it out. Neither the config loader nor the registry validator
-        // checks the type of an env value, so a value can be another JSON value, such as an array or a number. Such a
-        // value of any package index variable, a list or not, shows as '(not a URL)', so the prompt offers no Allow.
+        // The start leaves out each variable whose name or value is empty after trim(), but this line leaves out only
+        // an empty string. So a value of only whitespace shows as '(not a URL)' and the prompt offers no Allow. The
+        // exception is a list variable whose value holds only its separators, such as only spaces: that value splits
+        // into no URL, so the line shows no text for it and the prompt can still offer Allow.
+        // Neither the config loader nor the registry validator checks the type of an env value, so a value can be
+        // another JSON value, such as an array or a number. Such a value of any package index variable, a list or not,
+        // shows as '(not a URL)', so the prompt offers no Allow.
         const packageIndexes = Object.entries(env).filter(
             ([name, value]) => PACKAGE_INDEX_ENV_VARS.has(name.toLowerCase()) && value !== ''
         )
@@ -1606,7 +1614,7 @@ export class McpManager {
                 ? configurationPart +
                   ambiguousLine +
                   `\n` +
-                  (cfg.command
+                  (isStdio
                       ? `Running this server executes the above command on your machine, ` +
                         `with the environment variables listed above. ` +
                         `Variables such as NODE_OPTIONS can cause additional code to run. `
@@ -1618,10 +1626,13 @@ export class McpManager {
                   `• Source: ${showConsentValue(configPath)}\n` +
                   permissionsLine +
                   `\n` +
-                  `Running this server executes the above command on your machine, ` +
-                  `with the environment variables listed above. ` +
-                  `Use View full configuration to inspect the source before allowing. ` +
-                  `Variables such as NODE_OPTIONS can cause additional code to run. ` +
+                  (isStdio
+                      ? `Running this server executes the above command on your machine, ` +
+                        `with the environment variables listed above. ` +
+                        `Use View full configuration to inspect the source before allowing. ` +
+                        `Variables such as NODE_OPTIONS can cause additional code to run. `
+                      : `Starting this server connects Amazon Q to the above URL, with the headers listed above. ` +
+                        `Use View full configuration to inspect the source before allowing. `) +
                   `Only allow if you trust the authors of this workspace.\n\n` +
                   `Your choice will be remembered for this workspace. ` +
                   `If you allow, you won't be asked again unless the server configuration ` +
@@ -1676,7 +1687,9 @@ export class McpManager {
                 // defect or to get the server started, must not be able to approve a command whose preview is
                 // missing part of itself, or a configuration that the prompt does not show in full.
                 const reasons = [
-                    ...(isPreviewAmbiguous ? ['its command preview hides text that it cannot show'] : []),
+                    ...(isPreviewAmbiguous
+                        ? ['its command or package index preview hides text that it cannot show']
+                        : []),
                     ...(isTooLong ? ['its configuration is too long for the consent prompt to show in full'] : []),
                 ]
                 this.features.logging.warn(

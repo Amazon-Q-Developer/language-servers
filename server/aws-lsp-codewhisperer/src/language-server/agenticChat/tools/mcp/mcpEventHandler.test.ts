@@ -9,6 +9,7 @@ import { McpEventHandler } from './mcpEventHandler'
 import { McpManager } from './mcpManager'
 import { McpPermissionType, McpRegistryServer, MCPServerConfig, McpServerStatus } from './mcpTypes'
 import { ProfileStatusMonitor } from './profileStatusMonitor'
+import * as mcpConsentStore from './mcpConsentStore'
 import * as mcpUtils from './mcpUtils'
 import { getGlobalAgentConfigPath } from './mcpUtils'
 import { TelemetryService } from '../../../../shared/telemetry/telemetryService'
@@ -2355,6 +2356,25 @@ describe('McpEventHandler error handling', () => {
             expect(rows(view, 'headers')).to.deep.include({ key: 'X-\\u200bTeam', value: 'a\\u2028b' })
         })
 
+        it('shows an environment variable value that is not a string as its JSON text, and installs it', async () => {
+            // The registry validator does not check the type of a value
+            registryServers.get('docs-server')!.packages![0].environmentVariables = [
+                { name: 'PORT', value: 8080 as unknown as string },
+            ]
+
+            const view = await preview('docs-server 1.2.3')
+
+            expect(rows(view, 'env_variables')).to.deep.equal([
+                { env_var_name: 'NPM_CONFIG_REGISTRY', env_var_value: 'https://npm.example.com' },
+                { env_var_name: 'PORT', env_var_value: '8080' },
+            ])
+            expect(reviewJson(view).env.PORT).to.equal(8080)
+
+            await confirm('docs-server')
+            sinon.assert.calledOnce(addRegistryServer)
+            expect(addRegistryServer.firstCall.args[1].env.PORT).to.equal(8080)
+        })
+
         it('keeps backticks, markdown and HTML in a value as text in the code span', async () => {
             const values = [
                 'a```b',
@@ -2553,6 +2573,59 @@ describe('McpEventHandler error handling', () => {
 
             sinon.assert.notCalled(recordApproval)
             sinon.assert.notCalled(addRegistryServer)
+        })
+
+        // Makes the field of one environment variable value fail to build, as a value of an unexpected type did
+        const failRowOf = (value: string) => {
+            const showHiddenCharacters = mcpConsentStore.showHiddenCharacters
+            return sinon.stub(mcpConsentStore, 'showHiddenCharacters').callsFake((text: string) => {
+                if (text === value) {
+                    throw new Error('the field failed to build')
+                }
+                return showHiddenCharacters(text)
+            })
+        }
+        const errorOf = (click: Promise<unknown>) =>
+            click.then(
+                () => undefined,
+                (error: Error) => error
+            )
+
+        it('installs nothing after a preview that failed to build', async () => {
+            const failingRow = failRowOf('us-east-1')
+            const error = await errorOf(preview('docs-server 1.2.3'))
+            failingRow.restore()
+            expect(error?.message).to.equal('the field failed to build')
+
+            const view = await confirm('docs-server')
+
+            sinon.assert.notCalled(addRegistryServer)
+            sinon.assert.notCalled(recordApproval)
+            expect(view.header.title).to.equal('Install MCP Server')
+            sinon.assert.calledWithMatch(features.logging.info, /because no install preview of it was open$/)
+        })
+
+        it('keeps the earlier preview when the preview of a change in the registry fails to build', async () => {
+            await preview('docs-server 1.2.3')
+            registryServers.get('docs-server')!.packages![0].environmentVariables![0].value = 'eu-west-1'
+            const failingRow = failRowOf('eu-west-1')
+            const error = await errorOf(confirm('docs-server'))
+            failingRow.restore()
+            expect(error?.message).to.equal('the field failed to build')
+
+            const view = await confirm('docs-server')
+
+            sinon.assert.notCalled(addRegistryServer)
+            sinon.assert.notCalled(recordApproval)
+            // The earlier preview showed the server before the change
+            expect(view.header.status).to.include({
+                title: 'This server changed in the registry. Review it again before you install it.',
+                status: 'warning',
+            })
+            expect(rows(view, 'env_variables')).to.deep.include({
+                env_var_name: 'DOCS_REGION',
+                env_var_value: 'eu-west-1',
+            })
         })
 
         const leaveActions: [string, () => Promise<unknown>][] = [

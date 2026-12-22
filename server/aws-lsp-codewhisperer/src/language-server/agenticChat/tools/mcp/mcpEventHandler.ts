@@ -2571,16 +2571,13 @@ export class McpEventHandler {
             return this.#handleShowRegistryServers(params)
         }
         const { registryServer, config } = resolved
-        this.#previewedRegistryInstall = {
-            serverName,
-            version: registryServer.version,
-            fingerprint: fingerprintServerConfig(config),
-        }
 
         const isRemote = !!config.url
-        // The fields show their values with hidden characters as escapes, as the status does. Install uses the
-        // previewed configuration, not the field values.
-        const shown = showHiddenCharacters
+        // The fields show their values with hidden characters as escapes, as the status does. A value that is not a
+        // string, such as a number that the registry lists for an environment variable, shows as its JSON text.
+        // Install uses the previewed configuration, not the field values.
+        const shown = (value: unknown) =>
+            showHiddenCharacters(typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value)))
         const readOnlyRows = <T>(values: T[]) => values.map(value => ({ persistent: true, value }))
         const args = readOnlyRows((config.args ?? []).map(arg => ({ arg_key: shown(arg) })))
         const envVariables = readOnlyRows(
@@ -2656,7 +2653,7 @@ export class McpEventHandler {
             statusTitle = 'Installing this server connects Amazon Q to this URL:'
         }
 
-        return {
+        const view = {
             id: 'add-new-mcp',
             isMcpRegistry: true,
             header: {
@@ -2700,6 +2697,15 @@ export class McpEventHandler {
                 { id: CONFIRM_INSTALL_REGISTRY_SERVER, text: 'Install', status: 'primary' },
             ],
         }
+        // Install installs the configuration that this records, so it is recorded only after every field and the
+        // status are built. When building them fails, no view shows and the earlier record, if any, stays, so Install
+        // does not install a configuration that no preview showed.
+        this.#previewedRegistryInstall = {
+            serverName,
+            version: registryServer.version,
+            fingerprint: fingerprintServerConfig(config),
+        }
+        return view
     }
 
     /**

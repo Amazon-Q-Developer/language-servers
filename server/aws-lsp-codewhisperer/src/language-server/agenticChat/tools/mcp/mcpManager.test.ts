@@ -3703,6 +3703,80 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         expect(message).to.not.include('hidden-header-value')
     })
 
+    describe('the command line and closing text of a workspace prompt', () => {
+        const { fingerprintServerConfig } = require('./mcpConsentStore')
+        const url = 'https://other.example/mcp'
+        const workspaceMessage = (commandLine: string, closingText: string) =>
+            'Amazon Q — Untrusted MCP Server\n\n' +
+            'A workspace configuration file wants to start an MCP server.\n' +
+            'Server: svc\n' +
+            `Command: ${commandLine}\n` +
+            'Environment variables: (none)\n' +
+            `• Source: ${workspaceMcp}\n` +
+            '\n' +
+            closingText +
+            'Only allow if you trust the authors of this workspace.\n\n' +
+            'Your choice will be remembered for this workspace. ' +
+            "If you allow, you won't be asked again unless the server configuration " +
+            'or the tools that run without asking change.'
+
+        // The config loader loads an entry whose command is not a non-empty string as a URL server when its url is
+        // one, and keeps its command and args. The start connects to the URL of any config whose command is falsy,
+        // and uses no arguments. The fingerprints are those of these configurations before the prompt showed the URL.
+        const urlServers: [string, unknown, string][] = [
+            ['an empty string', '', 'sha256:db2233323f162b273c855086a322de9b762167c783bcad0d704b3df6c2ec9bd7'],
+            ['0', 0, 'sha256:d54bb0bd5e2e871c61f2355ed89a2b626062d80fecef6825fe11b2f19ac1650e'],
+        ]
+        for (const [description, command, fingerprint] of urlServers) {
+            it(`shows the URL and not the arguments of a server whose command is ${description}`, async () => {
+                const mgr = await buildMgr()
+                showMessageStub.resolves({ title: 'Deny' })
+                const cfg = { command, url, args: ['npx', '-y', 'pkg'], __configPath__: workspaceMcp } as any
+
+                await (mgr as any).initOneServerInternal('svc', cfg)
+
+                const request = showMessageStub.firstCall.args[0]
+                expect(request.message).to.equal(
+                    workspaceMessage(
+                        url,
+                        'Starting this server connects Amazon Q to the above URL, with the headers listed above. ' +
+                            'Use View full configuration to inspect the source before allowing. '
+                    )
+                )
+                expect(request.message).to.not.include('npx')
+                expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal([
+                    'View full configuration',
+                    'Allow for this server',
+                    'Deny',
+                ])
+                // The approval covers the same configuration as before
+                sinon.assert.calledWith(hasApprovalStub, sinon.match.any, sinon.match.any, 'svc', cfg, workspaceMcp)
+                expect(fingerprintServerConfig(cfg)).to.equal(fingerprint)
+            })
+        }
+
+        it('shows the command and arguments of a stdio server as before', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg: MCPServerConfig = { command: 'npx', args: ['-y', 'pkg'], __configPath__: workspaceMcp }
+
+            await (mgr as any).initOneServerInternal('svc', cfg)
+
+            expect(showMessageStub.firstCall.args[0].message).to.equal(
+                workspaceMessage(
+                    'npx -y pkg',
+                    'Running this server executes the above command on your machine, ' +
+                        'with the environment variables listed above. ' +
+                        'Use View full configuration to inspect the source before allowing. ' +
+                        'Variables such as NODE_OPTIONS can cause additional code to run. '
+                )
+            )
+            expect(fingerprintServerConfig(cfg)).to.equal(
+                'sha256:beaa38966a8d4d3e3b6ea84b9c208e8ccd383bb28c63697e7fdd9214a66dc69d'
+            )
+        })
+    })
+
     describe('a workspace prompt whose configuration part is too long to show in full', () => {
         // VS Code shows at most 1000 characters of a notification message
         const maxLength = 1000
@@ -5461,6 +5535,28 @@ describe('consent gate for MCP registry servers', () => {
         expect(message).to.not.include('hidden-header-value')
     })
 
+    it('shows the URL and not the arguments of a registry server whose command is an empty string', async () => {
+        const mgr = await buildMgr()
+        showMessageStub.resolves({ title: 'Deny' })
+        const cfg: MCPServerConfig = {
+            command: '',
+            url: 'https://other.example/mcp',
+            args: ['npx', '-y', 'pkg'],
+            __configPath__: globalAgent,
+            __registryServer__: true,
+        }
+
+        await (mgr as any).initOneServerInternal('docs-server', cfg)
+
+        const message = showMessageStub.firstCall.args[0].message as string
+        expect(message).to.include('Command: https://other.example/mcp\n')
+        expect(message).to.not.include('npx')
+        expect(message).to.include(
+            'Starting this server connects Amazon Q to the above URL, with the headers listed above. ' +
+                'Only allow if you expect this server and this configuration from your MCP registry.'
+        )
+    })
+
     for (const [credentials, registry] of [
         ['user name and password', 'https://index-user:hidden-password@npm.example.com/'],
         ['user name', 'https://index-user@npm.example.com/'],
@@ -5886,7 +5982,7 @@ describe('consent gate for MCP registry servers', () => {
             expect(recordApprovalStub.called).to.be.false
             sinon.assert.calledWith(
                 warnSpy,
-                "MCP: refused an allow answer for registry server 'docs-server' because its command preview hides text that it cannot show and its configuration is too long for the consent prompt to show in full"
+                "MCP: refused an allow answer for registry server 'docs-server' because its command or package index preview hides text that it cannot show and its configuration is too long for the consent prompt to show in full"
             )
         })
 
