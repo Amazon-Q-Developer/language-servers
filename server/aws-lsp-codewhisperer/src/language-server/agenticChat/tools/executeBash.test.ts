@@ -1789,7 +1789,11 @@ describe('ExecuteBash requiresAcceptance checks paths the way the shell opens th
     }
 
     it('lists the names behind links', () => {
-        assert.ok(runInShell('ls -LR', ws).includes('key.txt'))
+        // A small folder with one link, so "ls -LR" lists only what is behind that link
+        const plain = path.join(root, 'plain')
+        fs.mkdirSync(plain)
+        fs.symlinkSync('../home/outside', path.join(plain, 'docs'))
+        assert.ok(runInShell('ls -LR', plain).includes('key.txt'))
         assert.ok(runInShell('ls -- -r/home/outside', ws).includes('key.txt'))
     })
 
