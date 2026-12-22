@@ -107,9 +107,9 @@ const BUILT_IN_TOOLS_UI_SERVER_NAME = 'Built-in'
 
 // A value is cut when the file that the prompt's "View full configuration" action opens holds it: the tools line of a
 // workspace prompt, and the command, environment variable, header and package index lines of a workspace prompt of a
-// server that is not a registry server. The message that replaces a prompt of a registry server that is too long to
-// show in full also cuts the server name and the source path that it shows (formatBoundedConsentPreview). Every other
-// line is shown in full.
+// server that is not a registry server. A message that replaces a prompt whose configuration is too long to show in
+// full also cuts the server name and the source path that it shows (formatBoundedConsentPreview). Every other line is
+// shown in full.
 function formatConsentPreview(value: string, truncate: boolean = true): string {
     const truncated = truncate && value.length > MCP_CONSENT_PREVIEW_MAX_LENGTH
     // A line break or a bidirectional override in a value must not change how the rest of the prompt reads
@@ -365,6 +365,27 @@ function urlWithoutCredentials(text: string): ConsentPreview {
 /** A value from a config file in quotes, with the characters that showHiddenCharacters escapes escaped */
 function quoteForConsentPreview(value: string): string {
     return showHiddenCharacters(JSON.stringify(value))
+}
+
+/** Shown in a consent prompt in place of the value of an environment variable that the user set for a server */
+const USER_ENV_VALUE_MARKER = "(set in the server's settings)"
+
+/**
+ * `args` with each argument that directly follows a '-e' argument and is exactly KEY=VALUE for an entry of `userEnv`
+ * whose key and value are not empty or only whitespace (the entries that the registry converter passes as '-e'
+ * arguments) written as KEY= and USER_ENV_VALUE_MARKER. Every other argument is left as it is.
+ */
+function markUserEnvArguments(args: readonly string[], userEnv: Record<string, string>): string[] {
+    const keyOfArgument = new Map<string, string>()
+    for (const [key, value] of Object.entries(userEnv)) {
+        if (key.trim() && value.trim() && !keyOfArgument.has(`${key}=${value}`)) {
+            keyOfArgument.set(`${key}=${value}`, key)
+        }
+    }
+    return args.map((arg, i) => {
+        const key = i > 0 && args[i - 1] === '-e' ? keyOfArgument.get(arg) : undefined
+        return key === undefined ? arg : `${key}=${USER_ENV_VALUE_MARKER}`
+    })
 }
 
 /**
@@ -1354,8 +1375,15 @@ export class McpManager {
         // A URL in the command, such as the package index of a PyPI server, is shown with its user name and
         // password replaced by a marker
         const isWindows = process.platform === 'win32'
+        // An OCI registry server gets each environment variable that the user added in the MCP view as a '-e'
+        // argument. Such an argument shows USER_ENV_VALUE_MARKER in place of the user's own value, so a long token does
+        // not make the prompt too long to allow. The fingerprint and the approval still cover the value.
+        const shownArgs =
+            cfg.__registryServer__ === true
+                ? markUserEnvArguments(cfg.args ?? [], cfg.__additionalEnv__ ?? {})
+                : (cfg.args ?? [])
         const commandPreview = hideUrlCredentials(
-            [cfg.command ?? cfg.url ?? '(none)', ...(cfg.args ?? [])].join(' '),
+            [cfg.command ?? cfg.url ?? '(none)', ...shownArgs].join(' '),
             URL_CREDENTIALS,
             isWindows
         )
@@ -1367,7 +1395,8 @@ export class McpManager {
         // Surface the environment variables and headers the server will actually be launched with. These lines show
         // names only, never values, because a config may hold tokens; values are covered by the fingerprint, so any
         // value change re-prompts. The command line shows the command and its arguments, values included (such as
-        // -e KEY=value), with only the user name and password of a URL hidden.
+        // -e KEY=value), with the user name and password of a URL hidden and, for a registry server, the marker in
+        // place of the user's own value of a '-e' argument (markUserEnvArguments).
         const env = effectiveEnv(cfg)
         const envKeys = Object.keys(env)
         const headerNames = Object.keys(effectiveHeaders(cfg))
@@ -1472,8 +1501,7 @@ export class McpManager {
                     `A package index set through an environment variable is checked the same way.\n`
                   : (isRegistryValueAmbiguous
                         ? `This value comes from your MCP registry, so it cannot be corrected from here. ` +
-                          `Report it to whoever publishes the server, or install the server from a configuration ` +
-                          `that you control.\n`
+                          `Report it to whoever publishes the server.\n`
                         : '') +
                     (isUserIndexAmbiguous
                         ? `A package index above is set by an environment variable in the server's own settings. ` +
@@ -1483,23 +1511,34 @@ export class McpManager {
         const allowBtn = { title: 'Allow for this server' }
         const denyBtn = { title: 'Deny' }
         const reviewBtn = { title: 'View full configuration' }
-        // Shown in place of a prompt of a registry server that is too long to show in full (isTooLong): the registry
-        // prompt, or the workspace prompt of a registry server in a workspace agent config
+        // The environment variables and headers that the user added to a registry server in the MCP view
+        const hasUserAdditions =
+            Object.keys(userEnv).length > 0 || Object.keys(cfg.__additionalHeaders__ ?? {}).length > 0
+        const userAdditionsAdvice = hasUserAdditions
+            ? ` If you added environment variables or headers to this server in the MCP view, shorten them there.`
+            : ''
+        // Shown in place of a prompt whose configuration part is too long to show in full (isTooLong): one for the
+        // registry prompt, one for the workspace prompt of a registry server, and one for any other workspace prompt
         const tooLongMessage = !isWorkspaceScoped
             ? `Amazon Q — MCP Server from the Registry\n\n` +
               `The MCP registry lists this server with a configuration that you have not allowed yet, ` +
               `for example after the registry changed the server to a new version.\n` +
               `Server: ${formatBoundedConsentPreview(serverName)}\n\n` +
               `The configuration of this server is too long for this prompt to show in full, so this server cannot ` +
-              `be allowed here. Report it to whoever publishes the server, or install the server from a ` +
-              `configuration that you control.`
+              `be allowed here. Report it to whoever publishes the server.` +
+              userAdditionsAdvice
             : `Amazon Q — Untrusted MCP Server\n\n` +
               `A workspace configuration file wants to start an MCP server.\n` +
               `Server: ${formatBoundedConsentPreview(serverName)}\n` +
               `• Source: ${formatBoundedConsentPreview(configPath)}\n\n` +
               `The configuration of this server is too long for this prompt to show in full, so this server cannot ` +
-              `be allowed here. Report it to whoever publishes the server, or remove the server from the workspace ` +
-              `configuration.`
+              `be allowed here. ` +
+              (cfg.__registryServer__ === true
+                  ? `Report it to whoever publishes the server, or remove the server from the workspace ` +
+                    `configuration.` +
+                    userAdditionsAdvice
+                  : `Use View full configuration to read it. If you trust this workspace, shorten the server's ` +
+                    `configuration in that file and save it again.`)
 
         while (true) {
             const toolGrantsLine = this.formatToolGrantsLine(serverName, toolGrants)
@@ -1508,7 +1547,10 @@ export class McpManager {
             const permissionsLine = permissionsFile
                 ? `• Tool permissions: ${showHiddenCharacters(permissionsFile)}\n`
                 : ''
-            const fullMessage = !isWorkspaceScoped
+            // The prompt from its start through the last line that shows a value of the configuration. What follows
+            // holds no value that runs: the explanation of an ambiguous preview, the source and tool permissions
+            // paths, which View full configuration opens, and the closing advice.
+            const configurationPart = !isWorkspaceScoped
                 ? `Amazon Q — MCP Server from the Registry\n\n` +
                   `The MCP registry lists this server with a configuration that you have not allowed yet, ` +
                   `for example after the registry changed the server to a new version.\n` +
@@ -1516,7 +1558,17 @@ export class McpManager {
                   `Command: ${cmdLine}\n` +
                   envLine +
                   packageIndexLine +
+                  headerLine
+                : `Amazon Q — Untrusted MCP Server\n\n` +
+                  `A workspace configuration file wants to start an MCP server.\n` +
+                  `Server: ${showHiddenCharacters(serverName)}\n` +
+                  `Command: ${cmdLine}\n` +
+                  envLine +
+                  packageIndexLine +
                   headerLine +
+                  toolGrantsLine
+            const fullMessage = !isWorkspaceScoped
+                ? configurationPart +
                   ambiguousLine +
                   `\n` +
                   (cfg.command
@@ -1526,14 +1578,7 @@ export class McpManager {
                       : `Starting this server connects Amazon Q to the above URL, with the headers listed above. `) +
                   `Only allow if you expect this server and this configuration from your MCP registry.\n\n` +
                   `If you allow, you are asked again when this configuration changes or when you save the server in the MCP view.`
-                : `Amazon Q — Untrusted MCP Server\n\n` +
-                  `A workspace configuration file wants to start an MCP server.\n` +
-                  `Server: ${showHiddenCharacters(serverName)}\n` +
-                  `Command: ${cmdLine}\n` +
-                  envLine +
-                  packageIndexLine +
-                  headerLine +
-                  toolGrantsLine +
+                : configurationPart +
                   ambiguousLine +
                   `• Source: ${showHiddenCharacters(configPath)}\n` +
                   permissionsLine +
@@ -1546,16 +1591,14 @@ export class McpManager {
                   `Your choice will be remembered for this workspace. ` +
                   `If you allow, you won't be asked again unless the server configuration ` +
                   `or the tools that run without asking change.`
-            // A prompt of a registry server shows its command, environment variable, header and package index lines
-            // uncut (truncate is false), and View full configuration, which only a workspace prompt offers, opens a
-            // file that does not hold what comes from the registry. So tooLongMessage replaces such a prompt when it
-            // is longer than MCP_CONSENT_PROMPT_MAX_LENGTH. The explanation of an ambiguous preview does not count
-            // toward that length: it is not part of the configuration, and that prompt offers no Allow action either
-            // way.
-            const isTooLong = !truncate && fullMessage.length - ambiguousLine.length > MCP_CONSENT_PROMPT_MAX_LENGTH
+            // VS Code shows the first MCP_CONSENT_PROMPT_MAX_LENGTH characters of a message. When the configuration
+            // part is longer, part of it would not show while Allow is offered, so tooLongMessage replaces the prompt.
+            // The values of a registry server are not cut, and the cut values of any other workspace server can still
+            // add up to more than the limit.
+            const isTooLong = configurationPart.length > MCP_CONSENT_PROMPT_MAX_LENGTH
             const message = isTooLong ? tooLongMessage : fullMessage
             // The command of a registry server comes from the registry, not from its agent config file, so only a
-            // workspace prompt offers to open that file. An ambiguous preview and a prompt of a registry server that
+            // workspace prompt offers to open that file. An ambiguous preview and a prompt whose configuration part
             // is too long offer no Allow action at all, so the only answer they can get is a refusal.
             const offersAllow = !isPreviewAmbiguous && !isTooLong
             const actions = [...(isWorkspaceScoped ? [reviewBtn] : []), ...(offersAllow ? [allowBtn] : []), denyBtn]

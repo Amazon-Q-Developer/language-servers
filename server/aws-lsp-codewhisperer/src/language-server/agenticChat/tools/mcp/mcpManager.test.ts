@@ -3703,29 +3703,215 @@ describe('consent gate for workspace-scoped MCP servers', () => {
         expect(message).to.not.include('hidden-header-value')
     })
 
-    it('still offers View full configuration and Allow on a workspace prompt longer than 1000 characters of a server that is not a registry server', async () => {
-        const mgr = await buildMgr()
-        showMessageStub.resolves({ title: 'Deny' })
-        const cfg: MCPServerConfig = {
+    describe('a workspace prompt whose configuration part is too long to show in full', () => {
+        // VS Code shows at most 1000 characters of a notification message
+        const maxLength = 1000
+        const shortMessage = (shownName: string, shownSource: string) =>
+            'Amazon Q — Untrusted MCP Server\n\n' +
+            'A workspace configuration file wants to start an MCP server.\n' +
+            `Server: ${shownName}\n` +
+            `• Source: ${shownSource}\n\n` +
+            "The configuration of this server is too long for this prompt to show in full, so this server cannot be allowed here. Use View full configuration to read it. If you trust this workspace, shorten the server's configuration in that file and save it again."
+        const titlesOf = (call: sinon.SinonSpyCall) => call.args[0].actions.map((a: { title: string }) => a.title)
+        // The configuration part of a prompt with no ambiguous preview: the prompt before its Source line
+        const configurationPartOf = (message: string): string => {
+            const end = message.indexOf('• Source: ')
+            expect(end).to.be.at.least(0)
+            return message.slice(0, end)
+        }
+        // Each of these values is cut after 200 characters. Without tool grants, their lines fit in the limit.
+        const longValues = (): MCPServerConfig => ({
             command: 'c'.repeat(201),
             args: [],
-            env: { ['E'.repeat(201)]: 'hidden-env-value' },
+            env: {
+                ['E'.repeat(201)]: 'hidden-env-value',
+                PIP_INDEX_URL: `https://pypi.example.com/${'p'.repeat(200)}`,
+            },
             headers: { ['H'.repeat(201)]: 'hidden-header-value' },
             __configPath__: workspaceMcp,
-        }
+        })
+        // Tool names that together are longer than the 200 characters of the tools line
+        const longToolGrants = Array.from({ length: 12 }, (_, i) => `@svc/a_tool_with_a_long_name_${i}`)
 
-        await (mgr as any).initOneServerInternal('svc', cfg)
+        it('shows a short message in place of the prompt, and refuses Allow', async () => {
+            const mgr = await buildMgr()
+            const warnSpy = sinon.spy(fakeLogging, 'warn')
+            ;(mgr as any).agentConfig = { allowedTools: longToolGrants }
+            // Only a client defect can answer with an action that the prompt did not offer
+            showMessageStub.resolves({ title: 'Allow for this server' })
+            const cfg = longValues()
+            ;(mgr as any).mcpServers.set('svc', cfg)
 
-        const request = showMessageStub.firstCall.args[0]
-        // VS Code shows at most 1000 characters of a notification message
-        expect(request.message.length).to.be.greaterThan(1000)
-        expect(request.message).to.include('Amazon Q — Untrusted MCP Server')
-        expect(request.message).to.include(`Command: ${'c'.repeat(200)} { ... }\n`)
-        expect(request.actions.map((a: { title: string }) => a.title)).to.deep.equal([
-            'View full configuration',
-            'Allow for this server',
-            'Deny',
-        ])
+            await (mgr as any).initOneServerInternal('svc', cfg)
+
+            sinon.assert.calledOnce(showMessageStub)
+            const message = showMessageStub.firstCall.args[0].message as string
+            expect(message).to.equal(shortMessage('svc', workspaceMcp))
+            expect(message.length).to.be.at.most(maxLength)
+            expect(titlesOf(showMessageStub.firstCall)).to.deep.equal(['View full configuration', 'Deny'])
+            expect(setStateSpy.calledWith('svc', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
+            expect(recordApprovalStub.called).to.be.false
+            sinon.assert.calledWith(
+                warnSpy,
+                "MCP: refused an allow answer for workspace-scoped server 'svc' because its configuration is too long for the consent prompt to show in full"
+            )
+        })
+
+        it('opens the configuration file after a View full configuration answer to the short message, and asks again', async () => {
+            const mgr = await buildMgr()
+            ;(mgr as any).agentConfig = { allowedTools: longToolGrants }
+            showMessageStub.onFirstCall().resolves({ title: 'View full configuration' })
+            showMessageStub.onSecondCall().resolves({ title: 'Deny' })
+            const cfg = longValues()
+            ;(mgr as any).mcpServers.set('svc', cfg)
+
+            await (mgr as any).initOneServerInternal('svc', cfg)
+
+            sinon.assert.calledOnceWithExactly(showDocumentStub, {
+                uri: 'file:///tmp/ws-a/.amazonq/mcp.json',
+                takeFocus: true,
+            })
+            sinon.assert.calledTwice(showMessageStub)
+            sinon.assert.callOrder(showMessageStub, showDocumentStub, showMessageStub)
+            for (const call of showMessageStub.getCalls()) {
+                expect(call.args[0].message).to.equal(shortMessage('svc', workspaceMcp))
+                expect(titlesOf(call)).to.deep.equal(['View full configuration', 'Deny'])
+            }
+            expect(setStateSpy.calledWith('svc', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
+            expect(recordApprovalStub.called).to.be.false
+        })
+
+        it('offers Allow on a prompt whose configuration part is exactly 1000 characters, and not on one of 1001', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            ;(mgr as any).agentConfig = { allowedTools: longToolGrants }
+            const cfgWith = (command: string): MCPServerConfig => ({
+                command,
+                args: [],
+                env: { ['E'.repeat(201)]: 'hidden-env-value' },
+                headers: { ['H'.repeat(201)]: 'hidden-header-value' },
+                __configPath__: workspaceMcp,
+            })
+            await (mgr as any).initOneServerInternal('svc', cfgWith('a'))
+            const fitting = 'a'.repeat(
+                1 + maxLength - configurationPartOf(showMessageStub.firstCall.args[0].message).length
+            )
+            // The command line is cut after 200 characters, so the configuration part grows by one character for
+            // each character of a command up to that length
+            expect(fitting.length).to.be.below(200)
+
+            await (mgr as any).initOneServerInternal('svc', cfgWith(fitting))
+            await (mgr as any).initOneServerInternal('svc', cfgWith(`${fitting}a`))
+
+            sinon.assert.calledThrice(showMessageStub)
+            const [, atLimit, overLimit] = showMessageStub.getCalls()
+            const atLimitMessage = atLimit.args[0].message as string
+            expect(configurationPartOf(atLimitMessage)).to.have.lengthOf(maxLength)
+            expect(atLimitMessage).to.include(`Command: ${fitting}\n`)
+            expect(titlesOf(atLimit)).to.deep.equal(['View full configuration', 'Allow for this server', 'Deny'])
+            expect(overLimit.args[0].message).to.equal(shortMessage('svc', workspaceMcp))
+            expect(titlesOf(overLimit)).to.deep.equal(['View full configuration', 'Deny'])
+        })
+
+        it('still offers Allow when its configuration part fits and only the Source path and closing advice make it longer than 1000 characters', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            ;(mgr as any).agentConfig = { allowedTools: longToolGrants }
+            const configPath = `/tmp/${'w'.repeat(47)}/.amazonq/mcp.json`
+            const cfg: MCPServerConfig = {
+                command: 'sh',
+                args: ['-c', 'x'],
+                env: Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`SERVICE_ENDPOINT_URL_${i}`, 'v'])),
+                __configPath__: configPath,
+            }
+
+            await (mgr as any).initOneServerInternal('svc', cfg)
+
+            const message = showMessageStub.firstCall.args[0].message as string
+            expect(configPath).to.have.lengthOf(70)
+            expect(configurationPartOf(message).length).to.be.at.most(maxLength)
+            expect(message.length).to.be.greaterThan(maxLength)
+            expect(message).to.include(`• Source: ${configPath}\n`)
+            expect(titlesOf(showMessageStub.firstCall)).to.deep.equal([
+                'View full configuration',
+                'Allow for this server',
+                'Deny',
+            ])
+        })
+
+        it('shows the short message when only the tools line makes the configuration part too long', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            const cfg = longValues()
+
+            await (mgr as any).initOneServerInternal('svc', cfg)
+            ;(mgr as any).agentConfig = { allowedTools: longToolGrants }
+            await (mgr as any).initOneServerInternal('svc', cfg)
+
+            sinon.assert.calledTwice(showMessageStub)
+            const [withoutTools, withTools] = showMessageStub.getCalls()
+            expect(configurationPartOf(withoutTools.args[0].message).length).to.be.at.most(maxLength)
+            expect(titlesOf(withoutTools)).to.deep.equal(['View full configuration', 'Allow for this server', 'Deny'])
+            expect(withTools.args[0].message).to.equal(shortMessage('svc', workspaceMcp))
+            expect(titlesOf(withTools)).to.deep.equal(['View full configuration', 'Deny'])
+        })
+
+        it('asks again with the short message and no Allow when tool grants added while the prompt is open make it too long', async () => {
+            const mgr = await buildMgr()
+            const warnSpy = sinon.spy(fakeLogging, 'warn')
+            ;(mgr as any).agentConfig = { allowedTools: [] }
+            showMessageStub.onFirstCall().callsFake(async () => {
+                ;(mgr as any).agentConfig = { allowedTools: longToolGrants }
+                return { title: 'Allow for this server' }
+            })
+            // Only a client defect can answer with an action that the prompt did not offer
+            showMessageStub.onSecondCall().resolves({ title: 'Allow for this server' })
+            const cfg = longValues()
+            ;(mgr as any).mcpServers.set('svc', cfg)
+
+            await (mgr as any).initOneServerInternal('svc', cfg)
+
+            sinon.assert.calledTwice(showMessageStub)
+            const [first, second] = showMessageStub.getCalls()
+            expect(titlesOf(first)).to.deep.equal(['View full configuration', 'Allow for this server', 'Deny'])
+            expect(second.args[0].message).to.equal(shortMessage('svc', workspaceMcp))
+            expect(titlesOf(second)).to.deep.equal(['View full configuration', 'Deny'])
+            expect(recordApprovalStub.called).to.be.false
+            expect(setStateSpy.calledWith('svc', McpServerStatus.DISABLED, 0, 'consent not granted')).to.be.true
+            sinon.assert.calledWith(
+                warnSpy,
+                "MCP: refused an allow answer for workspace-scoped server 'svc' because its configuration is too long for the consent prompt to show in full"
+            )
+        })
+
+        it('keeps the short message within 1000 characters when the server name and source path are long or hold hidden characters', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            // A long name alone makes the configuration part too long. A hidden character is shown as a \u escape of
+            // six characters.
+            const cases: Array<[string, string, string]> = [
+                [
+                    'n'.repeat(300),
+                    `/tmp/${'p'.repeat(300)}/.amazonq/mcp.json`,
+                    shortMessage(`${'n'.repeat(200)} { ... }`, `/tmp/${'p'.repeat(195)} { ... }`),
+                ],
+                [
+                    '\u200b'.repeat(300),
+                    `/tmp/${'\u200b'.repeat(300)}/.amazonq/mcp.json`,
+                    shortMessage(`${'\\u200b'.repeat(33)} { ... }`, `/tmp/${'\\u200b'.repeat(32)} { ... }`),
+                ],
+            ]
+
+            for (const [name, configPath] of cases) {
+                await (mgr as any).initOneServerInternal(name, { ...longValues(), __configPath__: configPath })
+            }
+
+            const messages = showMessageStub.getCalls().map((call: sinon.SinonSpyCall) => call.args[0].message)
+            expect(messages).to.deep.equal(cases.map(([, , expected]) => expected))
+            for (const message of messages) {
+                expect(message.length).to.be.at.most(maxLength)
+            }
+        })
     })
 
     it('does not mark complete consent previews as truncated', async () => {
@@ -5154,17 +5340,21 @@ describe('consent gate for MCP registry servers', () => {
         // VS Code shows at most 1000 characters of a notification message
         const maxLength = 1000
         const workspaceAgent = '/tmp/ws-a/.amazonq/agents/default.json'
-        const tooLongMessage = (shownName: string) =>
+        const userAdditionsAdvice =
+            ' If you added environment variables or headers to this server in the MCP view, shorten them there.'
+        const tooLongMessage = (shownName: string, hasUserAdditions = false) =>
             'Amazon Q — MCP Server from the Registry\n\n' +
             'The MCP registry lists this server with a configuration that you have not allowed yet, for example after the registry changed the server to a new version.\n' +
             `Server: ${shownName}\n\n` +
-            'The configuration of this server is too long for this prompt to show in full, so this server cannot be allowed here. Report it to whoever publishes the server, or install the server from a configuration that you control.'
-        const workspaceTooLongMessage = (shownName: string, shownSource: string) =>
+            'The configuration of this server is too long for this prompt to show in full, so this server cannot be allowed here. Report it to whoever publishes the server.' +
+            (hasUserAdditions ? userAdditionsAdvice : '')
+        const workspaceTooLongMessage = (shownName: string, shownSource: string, hasUserAdditions = false) =>
             'Amazon Q — Untrusted MCP Server\n\n' +
             'A workspace configuration file wants to start an MCP server.\n' +
             `Server: ${shownName}\n` +
             `• Source: ${shownSource}\n\n` +
-            'The configuration of this server is too long for this prompt to show in full, so this server cannot be allowed here. Report it to whoever publishes the server, or remove the server from the workspace configuration.'
+            'The configuration of this server is too long for this prompt to show in full, so this server cannot be allowed here. Report it to whoever publishes the server, or remove the server from the workspace configuration.' +
+            (hasUserAdditions ? userAdditionsAdvice : '')
         // A prompt of a registry server shows each argument in full, and these alone are longer than the limit
         const longArgs = Array.from({ length: 60 }, (_, i) => `--option-${i}=value-${i}`)
         const longCfg = (): MCPServerConfig => ({
@@ -5172,6 +5362,14 @@ describe('consent gate for MCP registry servers', () => {
             args: ['-y', '@example/docs-server@1.2.4', ...longArgs],
         })
         const titlesOf = (call: sinon.SinonSpyCall) => call.args[0].actions.map((a: { title: string }) => a.title)
+        // The configuration part of a prompt of localCfg(): the prompt through its environment variables line, the
+        // last line that shows a value of that configuration
+        const lastValueLine = 'Environment variables: DOCS_REGION\n'
+        const configurationPartOf = (message: string): string => {
+            const end = message.indexOf(lastValueLine)
+            expect(end).to.be.at.least(0)
+            return message.slice(0, end + lastValueLine.length)
+        }
         // The error of a start, which the stubbed start after the consent gate throws when the gate lets it pass
         const startError = (mgr: any, name: string, cfg: MCPServerConfig): Promise<Error | undefined> =>
             mgr.initOneServerInternal(name, cfg).then(
@@ -5241,24 +5439,147 @@ describe('consent gate for MCP registry servers', () => {
             expect(recordApprovalStub.called).to.be.false
         })
 
-        it('offers Allow on a prompt of exactly 1000 characters, and not on one of 1001', async () => {
+        it('offers Allow on a registry prompt whose configuration part is exactly 1000 characters, and not on one of 1001', async () => {
             const mgr = await buildMgr()
             showMessageStub.resolves({ title: 'Deny' })
             const cfgWith = (argument: string): MCPServerConfig => ({ ...localCfg(), args: ['-y', argument] })
-            // The prompt grows by one character for each character of the argument
+            // The configuration part grows by one character for each character of the argument
             await (mgr as any).initOneServerInternal('docs-server', cfgWith('a'))
-            const fitting = 'a'.repeat(1 + maxLength - showMessageStub.firstCall.args[0].message.length)
+            const fitting = 'a'.repeat(
+                1 + maxLength - configurationPartOf(showMessageStub.firstCall.args[0].message).length
+            )
 
             await (mgr as any).initOneServerInternal('docs-server', cfgWith(fitting))
             await (mgr as any).initOneServerInternal('docs-server', cfgWith(`${fitting}a`))
 
             sinon.assert.calledThrice(showMessageStub)
             const [, atLimit, overLimit] = showMessageStub.getCalls()
-            expect(atLimit.args[0].message).to.have.lengthOf(maxLength)
-            expect(atLimit.args[0].message).to.include(`Command: npx -y ${fitting}\n`)
+            const atLimitMessage = atLimit.args[0].message as string
+            expect(configurationPartOf(atLimitMessage)).to.have.lengthOf(maxLength)
+            // The closing advice after the configuration part does not count toward the limit
+            expect(atLimitMessage.length).to.be.greaterThan(maxLength)
+            expect(atLimitMessage).to.include(`Command: npx -y ${fitting}\n`)
             expect(titlesOf(atLimit)).to.deep.equal(['Allow for this server', 'Deny'])
             expect(overLimit.args[0].message).to.equal(tooLongMessage('docs-server'))
             expect(titlesOf(overLimit)).to.deep.equal(['Deny'])
+        })
+
+        it('adds the advice about values added in the MCP view to a short message only when the server has such values', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            // A server name each, so that no prompt is skipped for a denial of the same configuration
+            const cases: Array<[string, MCPServerConfig, string]> = [
+                ['docs-a', longCfg(), tooLongMessage('docs-a')],
+                ['docs-b', { ...longCfg(), __additionalEnv__: {} }, tooLongMessage('docs-b')],
+                [
+                    'docs-c',
+                    { ...longCfg(), __additionalEnv__: { DOCS_TOKEN: 'user-value' } },
+                    tooLongMessage('docs-c', true),
+                ],
+                [
+                    'docs-d',
+                    { ...longCfg(), __additionalHeaders__: { 'X-Team': 'user-value' } },
+                    tooLongMessage('docs-d', true),
+                ],
+                [
+                    'docs-e',
+                    { ...longCfg(), __configPath__: workspaceAgent },
+                    workspaceTooLongMessage('docs-e', workspaceAgent),
+                ],
+                [
+                    'docs-f',
+                    { ...longCfg(), __configPath__: workspaceAgent, __additionalEnv__: { DOCS_TOKEN: 'user-value' } },
+                    workspaceTooLongMessage('docs-f', workspaceAgent, true),
+                ],
+            ]
+
+            for (const [name, cfg] of cases) {
+                await (mgr as any).initOneServerInternal(name, cfg)
+            }
+
+            const messages = showMessageStub.getCalls().map((call: sinon.SinonSpyCall) => call.args[0].message)
+            expect(messages).to.deep.equal(cases.map(([, , expected]) => expected))
+        })
+
+        it("shows the user's own values of -e arguments as a marker, so long tokens do not make the prompt too long to allow", async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+            // An OCI registry server gets the environment variables that the user added as '-e KEY=VALUE' arguments
+            const userEnv = Object.fromEntries(
+                Array.from({ length: 5 }, (_, i) => [`DOCS_TOKEN_${i}`, String.fromCharCode(97 + i).repeat(192)])
+            )
+            const ociCfg = (configPath: string): MCPServerConfig => ({
+                command: 'docker',
+                args: [
+                    'run',
+                    '-i',
+                    '--rm',
+                    ...Object.entries(userEnv).flatMap(([key, value]) => ['-e', `${key}=${value}`]),
+                    'example/docs-server:1.2.4',
+                ],
+                env: {},
+                __additionalEnv__: userEnv,
+                __configPath__: configPath,
+                __registryServer__: true,
+            })
+            // With the values shown, the command line alone would be longer than the limit
+            expect(ociCfg(globalAgent).args!.join(' ').length).to.be.greaterThan(maxLength)
+
+            await (mgr as any).initOneServerInternal('docs-server', ociCfg(globalAgent))
+            await (mgr as any).initOneServerInternal('docs-server', ociCfg(workspaceAgent))
+
+            const shownCommand =
+                'Command: docker run -i --rm ' +
+                Object.keys(userEnv)
+                    .map(key => `-e ${key}=(set in the server's settings)`)
+                    .join(' ') +
+                ' example/docs-server:1.2.4\n'
+            const [registryPrompt, workspacePrompt] = showMessageStub.getCalls()
+            for (const call of [registryPrompt, workspacePrompt]) {
+                const message = call.args[0].message as string
+                expect(message).to.include(shownCommand)
+                expect(message).to.not.match(/a{192}|b{192}|c{192}|d{192}|e{192}/)
+            }
+            expect(titlesOf(registryPrompt)).to.deep.equal(['Allow for this server', 'Deny'])
+            expect(titlesOf(workspacePrompt)).to.deep.equal([
+                'View full configuration',
+                'Allow for this server',
+                'Deny',
+            ])
+        })
+
+        it('shows in full a -e argument whose value is not the value that the user set for that key', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+
+            await (mgr as any).initOneServerInternal('docs-server', {
+                command: 'docker',
+                args: ['run', '-e', 'REGISTRY_KEY=registry-value', '-e', 'DOCS_TOKEN=registry-value', 'example/docs'],
+                __additionalEnv__: { DOCS_TOKEN: 'user-value' },
+                __configPath__: globalAgent,
+                __registryServer__: true,
+            })
+
+            expect(showMessageStub.firstCall.args[0].message).to.include(
+                'Command: docker run -e REGISTRY_KEY=registry-value -e DOCS_TOKEN=registry-value example/docs\n'
+            )
+        })
+
+        it('shows in full an argument that holds a value that the user set when it does not follow a -e argument', async () => {
+            const mgr = await buildMgr()
+            showMessageStub.resolves({ title: 'Deny' })
+
+            await (mgr as any).initOneServerInternal('docs-server', {
+                command: 'docker',
+                args: ['run', '--label', 'DOCS_TOKEN=user-value', '-e', 'DOCS_TOKEN=user-value', 'example/docs'],
+                __additionalEnv__: { DOCS_TOKEN: 'user-value' },
+                __configPath__: globalAgent,
+                __registryServer__: true,
+            })
+
+            expect(showMessageStub.firstCall.args[0].message).to.include(
+                "Command: docker run --label DOCS_TOKEN=user-value -e DOCS_TOKEN=(set in the server's settings) example/docs\n"
+            )
         })
 
         it('cuts a long server name in the short message and shows its hidden characters as escapes', async () => {
@@ -5318,7 +5639,7 @@ describe('consent gate for MCP registry servers', () => {
             expect(titlesOf(showMessageStub.firstCall)).to.deep.equal(['Deny'])
         })
 
-        it('shows a short workspace message in place of a workspace prompt of a registry server longer than 1000 characters, and refuses Allow', async () => {
+        it('shows a short workspace message in place of a workspace prompt of a registry server whose configuration part is longer than 1000 characters, and refuses Allow', async () => {
             const mgr = await buildMgr()
             const warnSpy = sinon.spy(fakeLogging, 'warn')
             // Only a client defect can answer with an action that the prompt did not offer
@@ -5366,7 +5687,7 @@ describe('consent gate for MCP registry servers', () => {
             expect(recordApprovalStub.called).to.be.false
         })
 
-        it('offers Allow on a workspace prompt of a registry server of exactly 1000 characters, and not on one of 1001', async () => {
+        it('offers Allow on a workspace prompt of a registry server whose configuration part is exactly 1000 characters, and not on one of 1001', async () => {
             const mgr = await buildMgr()
             showMessageStub.resolves({ title: 'Deny' })
             const cfgWith = (argument: string): MCPServerConfig => ({
@@ -5374,18 +5695,24 @@ describe('consent gate for MCP registry servers', () => {
                 args: ['-y', argument],
                 __configPath__: workspaceAgent,
             })
-            // The prompt grows by one character for each character of the argument
+            // The configuration part grows by one character for each character of the argument. With no tool
+            // grants, it ends with the environment variables line.
             await (mgr as any).initOneServerInternal('docs-server', cfgWith('a'))
-            const fitting = 'a'.repeat(1 + maxLength - showMessageStub.firstCall.args[0].message.length)
+            const fitting = 'a'.repeat(
+                1 + maxLength - configurationPartOf(showMessageStub.firstCall.args[0].message).length
+            )
 
             await (mgr as any).initOneServerInternal('docs-server', cfgWith(fitting))
             await (mgr as any).initOneServerInternal('docs-server', cfgWith(`${fitting}a`))
 
             sinon.assert.calledThrice(showMessageStub)
             const [, atLimit, overLimit] = showMessageStub.getCalls()
-            expect(atLimit.args[0].message).to.have.lengthOf(maxLength)
-            expect(atLimit.args[0].message).to.include('Amazon Q — Untrusted MCP Server')
-            expect(atLimit.args[0].message).to.include(`Command: npx -y ${fitting}\n`)
+            const atLimitMessage = atLimit.args[0].message as string
+            expect(configurationPartOf(atLimitMessage)).to.have.lengthOf(maxLength)
+            // The source path and the closing advice after the configuration part do not count toward the limit
+            expect(atLimitMessage.length).to.be.greaterThan(maxLength)
+            expect(atLimitMessage).to.include('Amazon Q — Untrusted MCP Server')
+            expect(atLimitMessage).to.include(`Command: npx -y ${fitting}\n`)
             expect(titlesOf(atLimit)).to.deep.equal(['View full configuration', 'Allow for this server', 'Deny'])
             expect(overLimit.args[0].message).to.equal(workspaceTooLongMessage('docs-server', workspaceAgent))
             expect(titlesOf(overLimit)).to.deep.equal(['View full configuration', 'Deny'])
@@ -5400,22 +5727,32 @@ describe('consent gate for MCP registry servers', () => {
             const longSource = `/tmp/${'p'.repeat(300)}/.amazonq/agents/default.json`
             const hiddenSource = `/tmp/${'\u200b'.repeat(300)}/.amazonq/agents/default.json`
 
+            // The advice about values added in the MCP view makes a message longer, so each case has such a value
+            const withAddition = { __additionalEnv__: { DOCS_TOKEN: 'user-value' } }
             for (const [name, configPath] of [
                 [longName, globalAgent],
                 [hiddenName, globalAgent],
                 [longName, longSource],
                 [hiddenName, hiddenSource],
             ]) {
-                await (mgr as any).initOneServerInternal(name, { ...longCfg(), __configPath__: configPath })
+                await (mgr as any).initOneServerInternal(name, {
+                    ...longCfg(),
+                    ...withAddition,
+                    __configPath__: configPath,
+                })
             }
 
             const messages = showMessageStub.getCalls().map((call: sinon.SinonSpyCall) => call.args[0].message)
             // Each value is cut to the text of the whole characters that fit in 200 characters, and the cue
             expect(messages).to.deep.equal([
-                tooLongMessage(`${'n'.repeat(200)} { ... }`),
-                tooLongMessage(`${'\\u200b'.repeat(33)} { ... }`),
-                workspaceTooLongMessage(`${'n'.repeat(200)} { ... }`, `/tmp/${'p'.repeat(195)} { ... }`),
-                workspaceTooLongMessage(`${'\\u200b'.repeat(33)} { ... }`, `/tmp/${'\\u200b'.repeat(32)} { ... }`),
+                tooLongMessage(`${'n'.repeat(200)} { ... }`, true),
+                tooLongMessage(`${'\\u200b'.repeat(33)} { ... }`, true),
+                workspaceTooLongMessage(`${'n'.repeat(200)} { ... }`, `/tmp/${'p'.repeat(195)} { ... }`, true),
+                workspaceTooLongMessage(
+                    `${'\\u200b'.repeat(33)} { ... }`,
+                    `/tmp/${'\\u200b'.repeat(32)} { ... }`,
+                    true
+                ),
             ])
             for (const message of messages) {
                 expect(message.length).to.be.at.most(maxLength)
