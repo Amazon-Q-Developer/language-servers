@@ -503,6 +503,47 @@ describe('McpMynahUi', () => {
             mcpMynahUi.mcpServerClick(updateParams)
             sinon.assert.notCalled(messager.onListMcpServers as sinon.SinonStub)
         })
+
+        describe('the edit form of a server with an error', () => {
+            const status = { title: 'Server "b" not found', icon: 'cancel-circle', status: 'error' }
+
+            it('opens the view of a server that is not found, which has no fields, with no details menu', () => {
+                mcpMynahUi.mcpServerClick({
+                    id: 'edit-mcp',
+                    header: { title: 'Edit MCP Server', status },
+                    list: [],
+                } as any)
+
+                sinon.assert.calledWith(mynahUi.toggleSplashLoader as sinon.SinonStub, false)
+                sinon.assert.calledOnce(mynahUi.openDetailedList as sinon.SinonStub)
+                const { detailedList } = (mynahUi.openDetailedList as sinon.SinonStub).lastCall.args[0]
+                assert.deepStrictEqual(detailedList.header.status, status)
+                assert.strictEqual(detailedList.header.actions, undefined)
+            })
+
+            it('gives the details menu the name of the server in the form', () => {
+                mcpMynahUi.mcpServerClick({
+                    id: 'edit-mcp',
+                    header: { title: 'Edit MCP Server', status },
+                    filterOptions: [
+                        { type: 'radiogroup', id: 'scope', title: 'Scope', options: [] },
+                        { type: 'textinput', id: 'name', title: 'Name', value: 'b' },
+                    ],
+                    list: [],
+                } as any)
+
+                const { detailedList } = (mynahUi.openDetailedList as sinon.SinonStub).lastCall.args[0]
+                const [menu] = detailedList.header.actions
+                assert.strictEqual(menu.id, 'mcp-details-menu')
+                assert.deepStrictEqual(
+                    menu.items.map((item: any) => [item.id, item.data]),
+                    [
+                        ['mcp-disable-server', { serverName: 'b' }],
+                        ['mcp-delete-server', { serverName: 'b' }],
+                    ]
+                )
+            })
+        })
     })
 
     describe('private helper methods', () => {

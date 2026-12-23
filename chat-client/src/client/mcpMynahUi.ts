@@ -176,7 +176,8 @@ export class McpMynahUi {
 
         const serverName = (params.filterOptions?.[1] as any)?.value
 
-        if (isEditMode && hasError) {
+        // A view with no fields, such as the one for a server that is not found, names no server to disable or delete
+        if (isEditMode && hasError && serverName) {
             detailedList.header.actions = [
                 {
                     id: MCP_IDS.DETAILS_MENU,

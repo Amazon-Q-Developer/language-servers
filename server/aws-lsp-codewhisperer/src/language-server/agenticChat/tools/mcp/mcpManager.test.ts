@@ -3129,6 +3129,34 @@ describe('McpManager error handling', () => {
         expect(errors).to.be.undefined
     })
 
+    it('gives each error as the given function shows it, separated by a blank line', async () => {
+        loadStub = sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
+            servers: new Map(),
+            serverNameMapping: new Map(),
+            errors: new Map(),
+            agentConfig: {
+                name: 'test-agent',
+                description: 'Test agent',
+                mcpServers: {},
+                tools: [],
+                allowedTools: [],
+                toolsSettings: {},
+                includedFiles: [],
+                resources: [],
+            },
+        })
+        const mgr = await McpManager.init([], features)
+        mgr.configLoadErrors.set('file1.json', 'File not found error')
+        mgr.configLoadErrors.set('registry', 'MCP Registry: unavailable')
+
+        expect(mgr.getConfigLoadErrors(text => `<${text}>`)).to.equal(
+            '<File: file1.json, Error: File not found error>\n\n<MCP Registry: unavailable>'
+        )
+        expect(mgr.getConfigLoadErrors()).to.equal(
+            'File: file1.json, Error: File not found error\n\nMCP Registry: unavailable'
+        )
+    })
+
     it('logs error and updates server state', async () => {
         // Create a mock response with no errors initially
         loadStub = sinon.stub(mcpUtils, 'loadAgentConfig').resolves({

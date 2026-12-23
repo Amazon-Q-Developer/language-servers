@@ -173,6 +173,8 @@ export class McpEventHandler {
 
         // Check for errors in loading MCP config files
         const configLoadErrors = mcpManager.getConfigLoadErrors()
+        // The header status renders them as markdown, and they can hold a folder path from the workspace
+        const shownConfigLoadErrors = mcpManager.getConfigLoadErrors(showMarkdownValue)
 
         // Only register the event listener once
         if (!this.#eventListenerRegistered) {
@@ -344,7 +346,7 @@ export class McpEventHandler {
         const header = {
             title: 'MCP Servers',
             description: effectiveMcpState === false ? '' : "Add MCP servers to extend Q's capabilities.",
-            status: this.#getListMcpServersStatus(configLoadErrors, mcpState, hasRegistryErrors),
+            status: this.#getListMcpServersStatus(shownConfigLoadErrors, mcpState, hasRegistryErrors),
             actions: this.#getListMcpServersActions(configLoadErrors, effectiveMcpState, isRegistryActive),
         }
 
@@ -1453,11 +1455,7 @@ export class McpEventHandler {
                 id: params.id,
                 header: {
                     title: 'Edit MCP Server',
-                    status: {
-                        title: `Server "${serverName}" not found`,
-                        icon: 'cancel-circle',
-                        status: 'error' as Status,
-                    },
+                    status: this.#formErrorStatus(`Server "${serverName}" not found`),
                 },
                 list: [],
             }
@@ -1525,11 +1523,7 @@ export class McpEventHandler {
                 id: params.id,
                 header: {
                     title: 'Edit MCP Server',
-                    status: {
-                        title: `Server "${serverName}" not found`,
-                        icon: 'cancel-circle',
-                        status: 'error' as Status,
-                    },
+                    status: this.#formErrorStatus(`Server "${serverName}" not found`),
                 },
                 list: [],
             }
@@ -2254,9 +2248,10 @@ export class McpEventHandler {
     }
 
     /**
-     * The status of an add or edit form that shows an error, such as why a Save did not go through. The text can hold a
-     * folder path from the workspace, such as the path of a refused config write, and the chat client renders the
-     * status title as markdown, so the title shows the text as showMarkdownValue does.
+     * The status of an MCP form or view that shows an error, such as why a Save did not go through, a server that is
+     * not found, or the last error of a server. The text can hold a folder path from the workspace, such as the path of
+     * a refused config write, and the chat client renders the status title as markdown, so the title shows the text as
+     * showMarkdownValue does.
      */
     #formErrorStatus(error: string): { title: string; icon: string; status: Status } {
         return { title: showMarkdownValue(error), icon: 'cancel-circle', status: 'error' }
@@ -2285,13 +2280,10 @@ export class McpEventHandler {
             return { title: trustHold, icon: 'warning', status: 'warning' }
         }
 
-        // Only return status if there's an error
+        // Only return status if there's an error. The error can hold a path from the workspace, so it is shown as
+        // #formErrorStatus shows an error.
         if (serverState.lastError) {
-            return {
-                title: serverState.lastError,
-                icon: 'cancel-circle',
-                status: 'error',
-            }
+            return this.#formErrorStatus(serverState.lastError)
         }
 
         return undefined

@@ -3397,9 +3397,10 @@ export class McpManager {
     }
 
     /**
-     * Returns any errors that occurred during loading of MCP configuration files
+     * Returns any errors that occurred during loading of MCP configuration files, separated by a blank line. Each error
+     * is given as `showError` shows it, by default as it is.
      */
-    public getConfigLoadErrors(): string | undefined {
+    public getConfigLoadErrors(showError: (text: string) => string = text => text): string | undefined {
         if (this.configLoadErrors.size === 0) {
             return undefined
         }
@@ -3408,9 +3409,9 @@ export class McpManager {
             .map(([server, error]) => {
                 // For registry errors, just return the error message without prefix
                 if (server === 'registry') {
-                    return error
+                    return showError(error)
                 }
-                return `File: ${server}, Error: ${error}`
+                return showError(`File: ${server}, Error: ${error}`)
             })
             .join('\n\n')
     }

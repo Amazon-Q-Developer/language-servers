@@ -219,6 +219,38 @@ describe('McpEventHandler error handling', () => {
         }
     })
 
+    it('shows each config load error in the header status as text, separated by a blank line', async () => {
+        loadStub = sinon.stub(mcpUtils, 'loadAgentConfig').resolves({
+            servers: new Map(),
+            serverNameMapping: new Map(),
+            errors: new Map(),
+            agentConfig: {
+                name: 'test-agent',
+                description: 'Test agent',
+                mcpServers: {},
+                tools: [],
+                allowedTools: [],
+                toolsSettings: {},
+                includedFiles: [],
+                resources: [],
+            },
+        })
+        await McpManager.init([], features)
+        // A folder path that a workspace can choose, with link syntax and HTML, and an error with a line break
+        McpManager.instance.configLoadErrors.set('/w/[Open](https://example.com/x)/.amazonq/mcp.json', 'Invalid <b>')
+        McpManager.instance.configLoadErrors.set('serverA', 'R&D\nsecond line')
+
+        const result: any = await eventHandler.onListMcpServers({})
+
+        expect(result.header.status).to.deep.equal({
+            title:
+                'File: /w/[Open]\\u0028https://example.com/x)/.amazonq/mcp.json, Error: Invalid &lt;b&gt;\n\n' +
+                'File: serverA, Error: R&amp;D\\u000asecond line',
+            icon: 'cancel-circle',
+            status: 'error',
+        })
+    })
+
     it('marks servers with validation errors as FAILED', async () => {
         // Create a server config with an error
         const serverConfig = new Map([
@@ -812,6 +844,48 @@ describe('McpEventHandler error handling', () => {
                     expect(result.isMcpRegistry).to.equal(true)
                     expect(result.header.status.title).to.equal(shownRefusal)
                     expectShownAsText(result.header.status.title)
+                })
+
+                it('shows the last error of a server as text on the edit form and the server view', async () => {
+                    await setupServers(
+                        new Map([['srv', { command: 'npx', disabled: false }]]),
+                        { srv: McpServerStatus.FAILED },
+                        { srv: refusal }
+                    )
+
+                    const editForm: any = await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'srv' })
+                    const serverView: any = await eventHandler.onMcpServerClick({
+                        id: 'open-mcp-server',
+                        title: 'srv',
+                    })
+
+                    expect(editForm.header.status).to.deep.equal({
+                        title: shownRefusal,
+                        icon: 'cancel-circle',
+                        status: 'error',
+                    })
+                    expect(serverView.header.status.title).to.equal(shownRefusal)
+                    expectShownAsText(serverView.header.status.title)
+                })
+
+                it('shows the name of a server that is not found as text, on the edit and registry edit forms', async () => {
+                    const name = '[Open](https://example.com/x)<b>'
+                    const shownTitle = 'Server "[Open]\\u0028https://example.com/x)&lt;b&gt;" not found'
+                    await setupServers(new Map(), {})
+
+                    const editForm: any = await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: name })
+                    sinon
+                        .stub(McpManager.instance, 'getRegistryService')
+                        .returns({ isRegistryActive: () => true } as any)
+                    const registryEditForm: any = await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: name })
+
+                    expect(editForm.header.status).to.deep.equal({
+                        title: shownTitle,
+                        icon: 'cancel-circle',
+                        status: 'error',
+                    })
+                    expect(registryEditForm.header.status.title).to.equal(shownTitle)
+                    expectShownAsText(registryEditForm.header.status.title)
                 })
             })
         })
