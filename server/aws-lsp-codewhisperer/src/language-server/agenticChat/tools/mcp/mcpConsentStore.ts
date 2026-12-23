@@ -124,7 +124,8 @@ export function showHiddenCharacters(text: string): string {
 /**
  * `text` as showHiddenCharacters shows it, with the '(' of each '](' also written as \u0028. VS Code shows
  * '[label](target)' in a notification message as a link that shows only the label, for an http, https, command or
- * file target.
+ * file target. The chat client shows it in the status title of an MCP form as such a link too, for an http or https
+ * target.
  */
 export function showConsentValue(text: string): string {
     return showHiddenCharacters(text).replace(/\]\(/g, ']\\u0028')

@@ -594,7 +594,7 @@ export class McpEventHandler {
             id: params.id,
             header: {
                 title: 'Add MCP Server',
-                status: error ? { title: error, icon: 'cancel-circle', status: 'error' as Status } : serverStatusError,
+                status: error ? this.#formErrorStatus(error) : serverStatusError,
                 actions: [],
             },
             list: [],
@@ -1675,8 +1675,8 @@ export class McpEventHandler {
                       },
                   ]
 
-        const serverStatusError = error
-            ? { title: error, icon: 'cancel-circle', status: 'error' as Status }
+        const serverStatusError: { title?: string; icon?: string; status?: Status } = error
+            ? this.#formErrorStatus(error)
             : this.#getServerStatusError(serverName) || {}
         const hasStatus = !!serverStatusError.status
         // A server waiting for workspace trust has a warning, not an error
@@ -1964,8 +1964,8 @@ export class McpEventHandler {
 
     /**
      * Tells the user why a delete, enable, disable, permission save or install did not change the server, with the
-     * text that Save shows on its form for any error. The notification shows that text as showConsentValue does, so no
-     * text in it can form a VS Code notification link.
+     * text that Save shows on its form for any error. The notification shows that text as showConsentValue does, as
+     * the form does (see #formErrorStatus), so no text in it can form a VS Code notification link.
      */
     async #showChangeError(error: unknown): Promise<void> {
         try {
@@ -2250,6 +2250,17 @@ export class McpEventHandler {
             }
         }
         return undefined
+    }
+
+    /**
+     * The status of an add or edit form that shows an error, such as why a Save did not go through. The chat client
+     * shows the status title as markdown, where '[label](target)' with an http or https target is a link that shows
+     * only the label, and the text can hold a folder path from the workspace, such as the path of a refused config
+     * write. The title shows the text as showConsentValue does, as the notification of #showChangeError does, so that
+     * no text in it can form a link.
+     */
+    #formErrorStatus(error: string): { title: string; icon: string; status: Status } {
+        return { title: showConsentValue(error), icon: 'cancel-circle', status: 'error' }
     }
 
     /**

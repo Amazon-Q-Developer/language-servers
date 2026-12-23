@@ -681,6 +681,103 @@ describe('McpEventHandler error handling', () => {
                 expect(result.isMcpRegistry).to.equal(true)
                 expect(result.header.status.title).to.equal('disk busy')
             })
+
+            describe('link syntax in the reason that a form shows', () => {
+                // A folder path that a workspace can choose, with a right-to-left override and link syntax
+                const folder = '/fake/\u202e[Open](https://example.com/x)'
+                const refusal =
+                    `The agent config "${folder}/.amazonq/agents/default.json" was not saved because it is ` +
+                    'outside the workspace folder after symbolic links are followed'
+                const shownRefusal = refusal.replace('\u202e', '\\u202e').replace('](', ']\\u0028')
+                // The link syntax of the markdown renderer of Mynah UI (src/helper/marked.ts in aws/mynah-ui), which
+                // the chat client uses for the status title of a form: text that it shows as a link with that label
+                const mynahLink = /\[(?:\[([^\]]+)\]|([^\]]+))\]\(([^)]+)\)/
+
+                it('shows the reason on the add form as text', async () => {
+                    await setupServers(new Map(), {})
+                    sinon.stub(mcpUtils, 'checkAgentConfigWrite').rejects(new mcpUtils.ConfigWriteRefusedError(refusal))
+                    const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
+
+                    const result: any = await eventHandler.onMcpServerClick({
+                        id: 'save-mcp',
+                        optionsValues: {
+                            name: 'my server',
+                            transport: 'stdio',
+                            command: 'npx',
+                            args: [],
+                            env_variables: [],
+                            timeout: '60',
+                            scope: 'workspace',
+                        },
+                    } as any)
+
+                    sinon.assert.notCalled(addServer)
+                    expect(result.id).to.equal('add-new-mcp')
+                    expect(result.header.status).to.deep.equal({
+                        title: shownRefusal,
+                        icon: 'cancel-circle',
+                        status: 'error',
+                    })
+                    expect(result.header.status.title).to.not.match(mynahLink)
+                })
+
+                it('shows the reason on the edit form as text', async () => {
+                    await setupServers(new Map([['srv', { command: 'npx', disabled: false }]]), {
+                        srv: McpServerStatus.ENABLED,
+                    })
+                    sinon
+                        .stub(McpManager.instance, 'removeServer')
+                        .rejects(new mcpUtils.ConfigWriteRefusedError(refusal))
+                    const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
+
+                    await eventHandler.onMcpServerClick({ id: 'edit-mcp', title: 'srv' })
+                    const result: any = await eventHandler.onMcpServerClick({
+                        id: 'save-mcp',
+                        optionsValues: {
+                            name: 'srv',
+                            transport: 'stdio',
+                            command: 'npx',
+                            args: [],
+                            env_variables: [],
+                            timeout: '60',
+                            scope: 'global',
+                        },
+                    } as any)
+
+                    sinon.assert.notCalled(addServer)
+                    expect(result.id).to.equal('edit-mcp')
+                    expect(result.header.status.title).to.equal(shownRefusal)
+                    expect(result.header.status.title).to.not.match(mynahLink)
+                })
+
+                it('shows the reason on the registry edit form as text', async () => {
+                    await setupServers(new Map([['srv', { url: 'https://example.com/mcp', disabled: false }]]), {
+                        srv: McpServerStatus.ENABLED,
+                    })
+                    sinon.stub(McpManager.instance, 'getRegistryService').returns({
+                        isRegistryActive: () => true,
+                        getServerByName: () => ({
+                            name: 'srv',
+                            version: '1.0.0',
+                            remotes: [{ type: 'streamable-http', url: 'https://example.com/mcp' }],
+                        }),
+                    } as any)
+                    sinon.stub(mcpUtils, 'checkAgentConfigWrite').rejects(new mcpUtils.ConfigWriteRefusedError(refusal))
+                    const removeServer = sinon.stub(McpManager.instance, 'removeServer').resolves()
+
+                    const result: any = await eventHandler.onMcpServerClick({
+                        id: 'save-mcp',
+                        title: 'srv',
+                        optionsValues: { name: 'srv', timeout: '60', scope: 'workspace', additional_headers: [] },
+                    } as any)
+
+                    sinon.assert.notCalled(removeServer)
+                    expect(result.id).to.equal('edit-mcp')
+                    expect(result.isMcpRegistry).to.equal(true)
+                    expect(result.header.status.title).to.equal(shownRefusal)
+                    expect(result.header.status.title).to.not.match(mynahLink)
+                })
+            })
         })
 
         describe('a rename together with a transport change on the edit form', () => {
