@@ -14,8 +14,13 @@ import {
 } from '@aws/language-server-runtimes/protocol'
 
 import {
+    checkAgentConfigWrite,
+    checkMcpConfigWrite,
+    ConfigWriteRefusedError,
+    getAgentConfigPathForMcpConfig,
     getGlobalAgentConfigPath,
     getWorkspaceAgentConfigPaths,
+    readAgentConfigToChange,
     sanitizeName,
     normalizePathFromUri,
     getWorkspaceMcpConfigPaths,
@@ -24,11 +29,20 @@ import {
 } from './mcpUtils'
 import {
     McpPermissionType,
+    McpRegistryServer,
     MCPServerConfig,
     MCPServerPermission,
     McpServerRuntimeState,
     McpServerStatus,
 } from './mcpTypes'
+import {
+    fingerprintServerConfig,
+    formatServerConfigForReview,
+    showConsentValue,
+    showHiddenCharacters,
+    showMarkdownValue,
+} from './mcpConsentStore'
+import { codeSpan } from '../../textFormatting'
 import { TelemetryService } from '../../../../shared/telemetry/telemetryService'
 import { ProfileStatusMonitor } from './profileStatusMonitor'
 import { McpRegistryService } from './mcpRegistryService'
@@ -49,6 +63,9 @@ enum TransportType {
     HTTP = 'http',
 }
 
+/** Button of the install preview of a registry server that installs the server */
+const CONFIRM_INSTALL_REGISTRY_SERVER = 'confirm-install-registry-server'
+
 export class McpEventHandler {
     private static readonly FILE_WATCH_DEBOUNCE_MS = 2000
     #features: Features
@@ -57,15 +74,41 @@ export class McpEventHandler {
     #shouldDisplayListMCPServers: boolean
     #telemetryController: ChatTelemetryController
     #pendingPermissionConfig: { serverName: string; permission: MCPServerPermission } | undefined
-    #newlyAddedServers: Set<string> = new Set()
+    /**
+     * Servers that the add form added in this session, by name, with the configuration that the add created. A
+     * successful add removes its entry.
+     */
+    #newlyAddedServers: Map<string, MCPServerConfig | undefined> = new Map()
     #fileWatcher: ChokidarFileWatcher
     #folderApprovalsWatcher: ChokidarFileWatcher
     #disposed = false
     #isProgrammaticChange: boolean = false
     #debounceTimer: NodeJS.Timeout | null = null
     #lastProgrammaticState: boolean = false
-    #serverNameBeforeUpdate: string | undefined
+    /**
+     * A rename on the edit form that is not saved yet: the name that the server is stored under, and the name on the
+     * form. Nothing is renamed until Save. An edit form for any name other than the new name forgets it.
+     */
+    #renameInEdit: { from: string; to: string } | undefined
     #converter: McpServerConfigConverter = new McpServerConfigConverter()
+    /** The registry server configuration that the install preview showed. Install installs only this configuration. */
+    #previewedRegistryInstall: { serverName: string; version: string; fingerprint: string } | undefined
+
+    /** The name that the server on the edit form named `formName` is stored under */
+    #storedServerName(formName: string): string {
+        return this.#renameInEdit?.to === formName ? this.#renameInEdit.from : formName
+    }
+
+    /**
+     * Whether `name` names a stored server other than the one on the edit form, as written or after sanitizing,
+     * because servers are stored under their sanitized names. Only the name that the edited server is stored under
+     * is its own: after an unsaved rename, a server that appears under the new name is another server.
+     */
+    #isOtherServerName(name: string, servers: Map<string, MCPServerConfig>, editedServerName?: string): boolean {
+        const edited = editedServerName === undefined ? [] : [this.#storedServerName(editedServerName)]
+        const collides = (candidate: string) => !edited.includes(candidate) && servers.has(candidate)
+        return collides(name) || collides(sanitizeName(name))
+    }
 
     #releaseProgrammaticAfterDebounce(padMs = 500) {
         setTimeout(() => {
@@ -114,7 +157,12 @@ export class McpEventHandler {
      * Handles the list MCP servers event
      */
     async onListMcpServers(params: ListMcpServersParams) {
+        // The list ends an edit
         this.#currentEditingServerName = undefined
+        this.#renameInEdit = undefined
+        // Cancel and Back in the install preview of a registry server open the server list, so the preview is
+        // withdrawn: a confirmation that arrives later installs nothing
+        this.#previewedRegistryInstall = undefined
         let mcpManager
         try {
             mcpManager = McpManager.instance
@@ -125,6 +173,8 @@ export class McpEventHandler {
 
         // Check for errors in loading MCP config files
         const configLoadErrors = mcpManager.getConfigLoadErrors()
+        // The header status renders them as markdown, and they can hold a folder path from the workspace
+        const shownConfigLoadErrors = mcpManager.getConfigLoadErrors(showMarkdownValue)
 
         // Only register the event listener once
         if (!this.#eventListenerRegistered) {
@@ -296,7 +346,7 @@ export class McpEventHandler {
         const header = {
             title: 'MCP Servers',
             description: effectiveMcpState === false ? '' : "Add MCP servers to extend Q's capabilities.",
-            status: this.#getListMcpServersStatus(configLoadErrors, mcpState, hasRegistryErrors),
+            status: this.#getListMcpServersStatus(shownConfigLoadErrors, mcpState, hasRegistryErrors),
             actions: this.#getListMcpServersActions(configLoadErrors, effectiveMcpState, isRegistryActive),
         }
 
@@ -396,6 +446,7 @@ export class McpEventHandler {
         const handlers: Record<string, () => Promise<any>> = {
             'add-new-mcp': () => {
                 this.#currentEditingServerName = undefined
+                this.#renameInEdit = undefined
                 return this.#handleAddNewMcp(params)
             },
             'save-mcp': () => this.#handleSaveMcp(params),
@@ -421,11 +472,17 @@ export class McpEventHandler {
             'mcp-disable-server': () => this.#handleDisableMcpServer(params),
             'mcp-delete-server': () => this.#handleDeleteMcpServer(params),
             'mcp-fix-server': () => this.#handleEditMcpServer(params),
-            'install-registry-server': () => this.#handleInstallRegistryServer(params),
+            'install-registry-server': () => this.#handleShowRegistryInstallPreview(params),
+            [CONFIRM_INSTALL_REGISTRY_SERVER]: () => this.#handleInstallRegistryServer(params),
         }
 
         // Execute the appropriate handler or return default response
         const handler = handlers[params.id]
+        // Any other action in the MCP views leaves the install preview of a registry server, so the preview is
+        // withdrawn. Install in the registry list shows a new preview.
+        if (params.id !== CONFIRM_INSTALL_REGISTRY_SERVER) {
+            this.#previewedRegistryInstall = undefined
+        }
         if (handler) {
             return await handler()
         }
@@ -504,7 +561,9 @@ export class McpEventHandler {
 
         if (existingValues.name) {
             const serverName = existingValues.name
-            const sanitizedServerName = sanitizeName(serverName)
+            // A server renamed on this form is stored under its old name, which is already sanitized
+            const storedName = this.#storedServerName(serverName)
+            const sanitizedServerName = storedName === serverName ? sanitizeName(serverName) : storedName
             let serverConfig
             try {
                 serverConfig = McpManager.instance.getAllServerConfigs().get(sanitizedServerName)
@@ -538,7 +597,7 @@ export class McpEventHandler {
             id: params.id,
             header: {
                 title: 'Add MCP Server',
-                status: error ? { title: error, icon: 'cancel-circle', status: 'error' as Status } : serverStatusError,
+                status: error ? this.#formErrorStatus(error) : serverStatusError,
                 actions: [],
             },
             list: [],
@@ -720,22 +779,34 @@ export class McpEventHandler {
             errors.push('Server name cannot be empty')
         } else {
             if (checkExistingServerName) {
-                let existingServers, serverState
+                let existingServers: Map<string, MCPServerConfig>
                 try {
                     existingServers = McpManager.instance.getAllServerConfigs()
-                    serverState = McpManager.instance.getServerState(values.name)
                 } catch (error) {
                     this.#features.logging.debug(`McpManager not initialized for validation: ${error}`)
                     existingServers = new Map()
-                    serverState = undefined
                 }
 
-                if (
-                    existingServers.has(values.name) &&
-                    values.name !== originalServerName &&
-                    serverState?.status === McpServerStatus.ENABLED
-                ) {
-                    errors.push(`Server name "${values.name}" already exists`)
+                if (originalServerName !== undefined) {
+                    // A rename must not replace another server, in any state, as on a transport change
+                    if (this.#isOtherServerName(values.name, existingServers, originalServerName)) {
+                        errors.push(`Server name "${values.name}" already exists`)
+                    }
+                } else {
+                    // A new server takes no name of another server, in any state. The exception is a server that this
+                    // form added in this session and that is not enabled, which the user saves again: the server of
+                    // that name still has the configuration that the add created.
+                    const addedConfig = this.#newlyAddedServers.get(values.name)
+                    const isAddNotEnabled = (name: string) =>
+                        addedConfig !== undefined &&
+                        existingServers.get(name) === addedConfig &&
+                        McpManager.instance.getServerState(name)?.status !== McpServerStatus.ENABLED
+                    const taken = [values.name, sanitizeName(values.name)].some(
+                        name => existingServers.has(name) && !isAddNotEnabled(name)
+                    )
+                    if (taken) {
+                        errors.push(`Server name "${values.name}" already exists`)
+                    }
                 }
             }
         }
@@ -826,7 +897,10 @@ export class McpEventHandler {
         const originalServerName = this.#currentEditingServerName
         let isEditMode = false
         try {
-            isEditMode = !!(originalServerName && McpManager.instance.getAllServerConfigs().has(originalServerName))
+            isEditMode = !!(
+                originalServerName &&
+                McpManager.instance.getAllServerConfigs().has(this.#storedServerName(originalServerName))
+            )
         } catch (error) {
             this.#features.logging.debug(`McpManager not initialized for isEditMode check: ${error}`)
         }
@@ -936,7 +1010,8 @@ export class McpEventHandler {
 
         try {
             if (isEditMode && originalServerName) {
-                const serverToRemove = this.#serverNameBeforeUpdate || originalServerName
+                // Only a rename on this edit form names another server to remove
+                const serverToRemove = this.#storedServerName(originalServerName)
                 let serverConfig
                 try {
                     serverConfig = McpManager.instance.getAllServerConfigs().get(serverToRemove)
@@ -947,8 +1022,30 @@ export class McpEventHandler {
                 const isLegacyMcpServer = serverConfig?.__configPath__?.endsWith('mcp.json') ?? false
                 const configPath = isLegacyMcpServer ? await this.#getMcpConfigPath(isGlobal) : agentPath
                 try {
+                    // Before the old server is removed: an mcp.json where the edited server goes is write-checked;
+                    // the agent config is write-checked, read and parsed
+                    if (isLegacyMcpServer) {
+                        await checkMcpConfigWrite(this.#features.workspace, this.#features.logging, configPath)
+                    }
+                    const newAgentPath = isLegacyMcpServer ? getAgentConfigPathForMcpConfig(configPath) : configPath
+                    await checkAgentConfigWrite(this.#features.workspace, this.#features.logging, newAgentPath)
+                    await readAgentConfigToChange(
+                        this.#features.workspace,
+                        normalizePathFromUri(newAgentPath, this.#features.logging)
+                    )
+                    const oldName = McpManager.instance.getConfiguredServerName(serverToRemove)
+                    // Taken before the removal removes the old server's tools and allowedTools entries
+                    const restoreOldEntries = McpManager.instance.getAgentConfigRestorer(oldName)
                     await McpManager.instance.removeServer(serverToRemove)
-                    await McpManager.instance.addServer(serverName, config, configPath, isLegacyMcpServer)
+                    try {
+                        await McpManager.instance.addServer(serverName, config, configPath, isLegacyMcpServer)
+                    } catch (error) {
+                        // The edit was not saved: add the old server back
+                        if (serverConfig) {
+                            await this.#addRemovedServerBack(oldName, serverConfig, restoreOldEntries)
+                        }
+                        throw error
+                    }
                 } catch (error) {
                     this.#features.logging.error(`McpManager operation failed: ${error}`)
                     throw error
@@ -956,19 +1053,35 @@ export class McpEventHandler {
             } else {
                 // Create new server
                 try {
+                    // A new server that cannot be saved where it goes is not added
+                    await checkAgentConfigWrite(this.#features.workspace, this.#features.logging, agentPath)
                     await McpManager.instance.addServer(serverName, config, agentPath)
                 } catch (error) {
                     this.#features.logging.error(`McpManager not initialized for addServer: ${error}`)
                     throw error
                 }
-                this.#newlyAddedServers.add(serverName)
+                this.#newlyAddedServers.set(
+                    serverName,
+                    McpManager.instance.getAllServerConfigs().get(sanitizedServerName)
+                )
             }
         } catch (error) {
             this.#features.logging.error(`Failed to enable MCP server: ${error}`)
+            // The change did not go through, for example because the agent config may not be written where the server
+            // is saved: return the form with the reason, as for an invalid form. For a server that is no longer
+            // loaded, the edit form returns its not-found view, and the reason is only in the log line above.
+            const message = error instanceof Error ? error.message : String(error)
+            this.#releaseProgrammaticAfterDebounce()
+            if (isEditMode && originalServerName) {
+                params.id = 'edit-mcp'
+                return this.#handleEditMcpServer({ ...params, title: originalServerName }, message)
+            }
+            params.id = 'add-new-mcp'
+            return this.#handleAddNewMcp(params, message)
         }
 
         this.#currentEditingServerName = undefined
-        this.#serverNameBeforeUpdate = undefined
+        this.#renameInEdit = undefined
 
         // need to check server state now, as there is possibility of error during server initialization
         const serverStatusError = this.#getServerStatusError(serverName)
@@ -999,9 +1112,8 @@ export class McpEventHandler {
                 this.#features.logging.error(`McpManager not initialized for removeServerFromConfigFile: ${error}`)
             }
 
-            if (this.#newlyAddedServers.has(serverName)) {
-                this.#newlyAddedServers.delete(serverName)
-            }
+            // A server that this add form added and that failed stays in #newlyAddedServers, so that the user can
+            // save the add form again under the same name
 
             // Stay on add/edit page and show error to user
             // Keep isProgrammaticChange true during error handling to prevent file watcher triggers
@@ -1024,6 +1136,66 @@ export class McpEventHandler {
 
             // Go to tools permissions page
             return this.#handleOpenMcpServer({ id: 'open-mcp-server', title: sanitizedServerName })
+        }
+    }
+
+    /**
+     * Adds a server that an edit removed back to the config file it came from, with the tools and allowedTools
+     * entries that `restoreEntries` gives back, after the edited server could not be added. Best effort: a failure
+     * is logged. A workspace server asks for consent again, because the removal removed its approval.
+     */
+    async #addRemovedServerBack(serverName: string, cfg: MCPServerConfig, restoreEntries: () => void): Promise<void> {
+        const { __configPath__: configPath, ...fields } = cfg
+        if (!configPath) {
+            return
+        }
+        // addServer saves the entries that are in memory as they are, so they go back before it runs
+        const undoRestore = McpManager.instance.getAgentConfigRestorer(serverName)
+        restoreEntries()
+        try {
+            await McpManager.instance.addServer(serverName, fields, configPath, configPath.endsWith('mcp.json'), {
+                keepToolEntries: true,
+            })
+        } catch (error) {
+            undoRestore()
+            this.#features.logging.error(`Failed to add back MCP server '${serverName}' after a failed edit: ${error}`)
+        }
+    }
+
+    /**
+     * Adds a registry server that an edit removed back to the agent config it came from, with its own environment
+     * variables and headers and the tools and allowedTools entries it had, after the edited server could not be
+     * added. Best effort: a failure is logged. The server asks for consent again, because the removal removed its
+     * approval.
+     */
+    async #addRemovedRegistryServerBack(
+        serverName: string,
+        cfg: MCPServerConfig,
+        entries: { tools: string[]; allowedTools: string[] }
+    ): Promise<void> {
+        const {
+            __configPath__: configPath,
+            __additionalEnv__: additionalEnv,
+            __additionalHeaders__: additionalHeaders,
+            ...fields
+        } = cfg
+        if (!configPath) {
+            return
+        }
+        try {
+            await McpManager.instance.addRegistryServer(
+                serverName,
+                fields,
+                configPath,
+                additionalHeaders,
+                additionalEnv,
+                entries.allowedTools,
+                entries.tools
+            )
+        } catch (error) {
+            this.#features.logging.error(
+                `Failed to add back MCP registry server '${serverName}' after a failed edit: ${error}`
+            )
         }
     }
 
@@ -1150,15 +1322,19 @@ export class McpEventHandler {
         this.#isProgrammaticChange = true
 
         try {
-            const perm = mcpManager.getMcpServerPermissions(serverName)!
-            perm.enabled = true
-            perm.__configPath__ = agentPath
+            // A copy, so the stored permission changes only when updateServerPermission saves it
+            const perm = {
+                ...mcpManager.getMcpServerPermissions(serverName)!,
+                enabled: true,
+                __configPath__: agentPath,
+            }
             await mcpManager.updateServerPermission(serverName, perm)
             this.#emitMCPConfigEvent()
             this.#releaseProgrammaticAfterDebounce()
         } catch (error) {
             this.#features.logging.error(`Failed to enable MCP server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
+            await this.#showChangeError(error)
         }
         return { id: params.id }
     }
@@ -1183,15 +1359,19 @@ export class McpEventHandler {
         // Set flag to ignore file changes during permission update
         this.#isProgrammaticChange = true
         try {
-            const perm = mcpManager.getMcpServerPermissions(serverName)!
-            perm.enabled = false
-            perm.__configPath__ = agentPath
+            // A copy, so the stored permission changes only when updateServerPermission saves it
+            const perm = {
+                ...mcpManager.getMcpServerPermissions(serverName)!,
+                enabled: false,
+                __configPath__: agentPath,
+            }
             await mcpManager.updateServerPermission(serverName, perm)
             this.#emitMCPConfigEvent()
             this.#releaseProgrammaticAfterDebounce()
         } catch (error) {
             this.#features.logging.error(`Failed to disable MCP server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
+            await this.#showChangeError(error)
         }
 
         return { id: params.id }
@@ -1221,6 +1401,7 @@ export class McpEventHandler {
         } catch (error) {
             this.#features.logging.error(`Failed to delete MCP server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
+            await this.#showChangeError(error)
             return { id: params.id }
         }
     }
@@ -1231,6 +1412,10 @@ export class McpEventHandler {
     async #handleEditMcpServer(params: McpServerClickParams, error?: string) {
         const serverName = params.title
         if (!serverName) return { id: params.id }
+        if (serverName !== this.#renameInEdit?.to) {
+            // An edit form for a name other than the new name: a rename belongs to the edit it was made in
+            this.#renameInEdit = undefined
+        }
 
         const isRegistryModeActive = McpManager.instance.getRegistryService()?.isRegistryActive()
         if (isRegistryModeActive) {
@@ -1249,7 +1434,7 @@ export class McpEventHandler {
 
         let config
         try {
-            config = McpManager.instance.getAllServerConfigs().get(serverName)
+            config = McpManager.instance.getAllServerConfigs().get(this.#storedServerName(serverName))
         } catch (error) {
             this.#features.logging.error(`McpManager not initialized for getAllServerConfigs: ${error}`)
             return {
@@ -1270,11 +1455,7 @@ export class McpEventHandler {
                 id: params.id,
                 header: {
                     title: 'Edit MCP Server',
-                    status: {
-                        title: `Server "${serverName}" not found`,
-                        icon: 'cancel-circle',
-                        status: 'error' as Status,
-                    },
+                    status: this.#formErrorStatus(`Server "${serverName}" not found`),
                 },
                 list: [],
             }
@@ -1342,11 +1523,7 @@ export class McpEventHandler {
                 id: params.id,
                 header: {
                     title: 'Edit MCP Server',
-                    status: {
-                        title: `Server "${serverName}" not found`,
-                        icon: 'cancel-circle',
-                        status: 'error' as Status,
-                    },
+                    status: this.#formErrorStatus(`Server "${serverName}" not found`),
                 },
                 list: [],
             }
@@ -1493,8 +1670,8 @@ export class McpEventHandler {
                       },
                   ]
 
-        const serverStatusError = error
-            ? { title: error, icon: 'cancel-circle', status: 'error' as Status }
+        const serverStatusError: { title?: string; icon?: string; status?: Status } = error
+            ? this.#formErrorStatus(error)
             : this.#getServerStatusError(serverName) || {}
         const hasStatus = !!serverStatusError.status
         // A server waiting for workspace trust has a warning, not an error
@@ -1564,18 +1741,19 @@ export class McpEventHandler {
             fieldsToDelete.forEach(field => delete optionsValues[field])
         }
 
-        // Handle server name change in edit mode
+        // Handle server name change in edit mode. Save renames the server; until then only the form has the name.
         if (editingServerName && title && editingServerName !== title) {
             const servers = McpManager.instance.getAllServerConfigs()
-            const existingConfig = servers.get(editingServerName)
-
-            if (existingConfig) {
-                const updatedServers = new Map(servers)
-                updatedServers.delete(editingServerName)
-                updatedServers.set(title, existingConfig)
-                await McpManager.instance.updateServerMap(updatedServers)
+            if (this.#isOtherServerName(title, servers, editingServerName)) {
+                // The rename would replace that server: stay on the edit form of this server and say why
+                params.id = 'edit-mcp'
+                return this.#handleEditMcpServer(
+                    { ...params, title: editingServerName },
+                    `Server name "${title}" already exists`
+                )
             }
-            this.#serverNameBeforeUpdate = editingServerName
+            const storedName = this.#storedServerName(editingServerName)
+            this.#renameInEdit = title === storedName ? undefined : { from: storedName, to: title }
         }
 
         params.id = editingServerName ? 'edit-mcp' : 'add-new-mcp'
@@ -1758,8 +1936,40 @@ export class McpEventHandler {
             return { id: params.id }
         } catch (error) {
             this.#features.logging.error(`Failed to save MCP permissions: ${error}`)
+            if (error instanceof ConfigWriteRefusedError) {
+                // The user is told once. The edit forms save pending changes first, which would try it again.
+                this.#pendingPermissionConfig = undefined
+            }
             this.#releaseProgrammaticAfterDebounce()
+            await this.#showRefusedConfigWrite(error)
             return { id: params.id }
+        }
+    }
+
+    /**
+     * Tells the user that a permission change or a registry install was not made because a config file may not be
+     * written. The add and edit forms show such an error on the form, but these actions have no form, and the server
+     * keeps its state, so its status does not show the error either. Other errors are only logged.
+     */
+    async #showRefusedConfigWrite(error: unknown): Promise<void> {
+        if (error instanceof ConfigWriteRefusedError) {
+            await this.#showChangeError(error)
+        }
+    }
+
+    /**
+     * Tells the user why a delete, enable, disable, permission save or install did not change the server, with the
+     * text that Save shows on its form for any error. The notification shows that text as showConsentValue does, so no
+     * text in it can form a VS Code notification link.
+     */
+    async #showChangeError(error: unknown): Promise<void> {
+        try {
+            await this.#features.lsp.window.showMessage({
+                type: MessageType.Error,
+                message: showConsentValue(error instanceof Error ? error.message : String(error)),
+            })
+        } catch (showError) {
+            this.#features.logging.error(`Failed to show why the MCP server change was not saved: ${showError}`)
         }
     }
 
@@ -2038,6 +2248,16 @@ export class McpEventHandler {
     }
 
     /**
+     * The status of an MCP form or view that shows an error, such as why a Save did not go through, a server that is
+     * not found, or the last error of a server. The text can hold a folder path from the workspace, such as the path of
+     * a refused config write, and the chat client renders the status title as markdown, so the title shows the text as
+     * showMarkdownValue does.
+     */
+    #formErrorStatus(error: string): { title: string; icon: string; status: Status } {
+        return { title: showMarkdownValue(error), icon: 'cancel-circle', status: 'error' }
+    }
+
+    /**
      * Gets the UI status object for a specific MCP server
      */
     #getServerStatusError(serverName: string): { title: string; icon: string; status: Status } | undefined {
@@ -2060,13 +2280,10 @@ export class McpEventHandler {
             return { title: trustHold, icon: 'warning', status: 'warning' }
         }
 
-        // Only return status if there's an error
+        // Only return status if there's an error. The error can hold a path from the workspace, so it is shown as
+        // #formErrorStatus shows an error.
         if (serverState.lastError) {
-            return {
-                title: serverState.lastError,
-                icon: 'cancel-circle',
-                status: 'error',
-            }
+            return this.#formErrorStatus(serverState.lastError)
         }
 
         return undefined
@@ -2230,6 +2447,7 @@ export class McpEventHandler {
         const registryService = McpManager.instance.getRegistryService()
         const registryServer = registryService?.getServerByName(sanitizedServerName)
         if (!registryServer) {
+            params.id = 'edit-mcp'
             return this.#handleEditRegistryMcpServer(params, 'Server not found')
         }
 
@@ -2279,50 +2497,276 @@ export class McpEventHandler {
         this.#isProgrammaticChange = true
 
         try {
-            await McpManager.instance.removeServer(sanitizedServerName)
-            await McpManager.instance.addRegistryServer(
-                sanitizedServerName,
-                config,
-                agentPath,
-                additionalHeaders,
-                additionalEnv
+            // The agent config where the updated server goes must be writable, readable and parsable before the old
+            // server is removed
+            await checkAgentConfigWrite(this.#features.workspace, this.#features.logging, agentPath)
+            await readAgentConfigToChange(
+                this.#features.workspace,
+                normalizePathFromUri(agentPath, this.#features.logging)
             )
+            // Taken before the removal removes them
+            const oldConfig = McpManager.instance.getAllServerConfigs().get(sanitizedServerName)
+            const oldEntries = McpManager.instance.getServerToolEntries(
+                McpManager.instance.getConfiguredServerName(sanitizedServerName)
+            )
+            await McpManager.instance.removeServer(sanitizedServerName)
+            try {
+                await McpManager.instance.addRegistryServer(
+                    sanitizedServerName,
+                    config,
+                    agentPath,
+                    additionalHeaders,
+                    additionalEnv
+                )
+            } catch (error) {
+                // The edit was not saved: add the old server back
+                if (oldConfig) {
+                    await this.#addRemovedRegistryServerBack(sanitizedServerName, oldConfig, oldEntries)
+                }
+                throw error
+            }
             this.#releaseProgrammaticAfterDebounce()
             return this.#handleOpenMcpServer({ id: 'open-mcp-server', title: sanitizedServerName })
         } catch (error) {
             this.#features.logging.error(`Failed to update registry server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
-            return this.#handleEditRegistryMcpServer(params, String(error))
+            // Return the registry edit form with the reason, as the add and edit forms do, without the error type in
+            // front of it. For a server that is no longer loaded, that form returns its not-found view, and the
+            // reason is only in the log line above.
+            params.id = 'edit-mcp'
+            return this.#handleEditRegistryMcpServer(params, error instanceof Error ? error.message : String(error))
         }
     }
 
     /**
-     * Installs a server from the registry
+     * The registry entry named `serverName` and the configuration that the server starts with when it is installed.
+     * Undefined when the registry has no such entry or the entry cannot be converted.
      */
-    async #handleInstallRegistryServer(params: McpServerClickParams) {
+    #resolveRegistryServer(
+        serverName: string
+    ): { registryServer: McpRegistryServer; config: MCPServerConfig } | undefined {
+        const registryServer: McpRegistryServer | undefined = McpManager.instance
+            .getRegistryService()
+            ?.getServerByName(serverName)
+        if (!registryServer) {
+            this.#features.logging.error(`Registry server not found: ${serverName}`)
+            return undefined
+        }
+        try {
+            return { registryServer, config: this.#converter.convertRegistryServer(registryServer) }
+        } catch (error) {
+            this.#features.logging.error(`Invalid registry server '${serverName}': ${error}`)
+            return undefined
+        }
+    }
+
+    /**
+     * Shows what a registry server runs, or what it connects to, before the user installs it: the command,
+     * arguments, environment variables, URL and headers that the registry lists for it.
+     */
+    async #handleShowRegistryInstallPreview(params: McpServerClickParams, changedInRegistry: boolean = false) {
         const serverName = params.title?.split(' ')[0]
         if (!serverName) return
 
-        const registryService = McpManager.instance.getRegistryService()
-        const registryServer = registryService?.getServerByName(serverName)
-        if (!registryServer) {
-            this.#features.logging.error(`Registry server not found: ${serverName}`)
+        const resolved = this.#resolveRegistryServer(serverName)
+        if (!resolved) {
             return this.#handleShowRegistryServers(params)
         }
+        const { registryServer, config } = resolved
 
-        const config = this.#converter.convertRegistryServer(registryServer)
+        const isRemote = !!config.url
+        // The fields show their values with hidden characters as escapes, as the status does. A value that is not a
+        // string, such as a number that the registry lists for an environment variable, shows as its JSON text.
+        // Install uses the previewed configuration, not the field values.
+        const shown = (value: unknown) =>
+            showHiddenCharacters(typeof value === 'string' ? value : (JSON.stringify(value) ?? String(value)))
+        const readOnlyRows = <T>(values: T[]) => values.map(value => ({ persistent: true, value }))
+        const args = readOnlyRows((config.args ?? []).map(arg => ({ arg_key: shown(arg) })))
+        const envVariables = readOnlyRows(
+            Object.entries(config.env ?? {}).map(([name, value]) => ({
+                env_var_name: shown(name),
+                env_var_value: shown(value),
+            }))
+        )
+        const headers = readOnlyRows(
+            Object.entries(config.headers ?? {}).map(([key, value]) => ({ key: shown(key), value: shown(value) }))
+        )
+
+        const definition = isRemote
+            ? [
+                  { type: 'textinput', id: 'url', title: 'URL', value: shown(config.url ?? ''), disabled: true },
+                  ...(headers.length > 0
+                      ? [
+                            {
+                                type: 'list',
+                                id: 'headers',
+                                title: 'Headers',
+                                items: [
+                                    { id: 'key', title: 'Key', type: 'textinput' },
+                                    { id: 'value', title: 'Value', type: 'textinput' },
+                                ],
+                                value: headers,
+                                disabled: true,
+                            },
+                        ]
+                      : []),
+              ]
+            : [
+                  {
+                      type: 'textinput',
+                      id: 'command',
+                      title: 'Command',
+                      value: shown(config.command ?? ''),
+                      disabled: true,
+                  },
+                  ...(args.length > 0
+                      ? [
+                            {
+                                type: 'list',
+                                id: 'args',
+                                title: 'Arguments',
+                                items: [{ id: 'arg_key', type: 'textinput' }],
+                                value: args,
+                                disabled: true,
+                            },
+                        ]
+                      : []),
+                  ...(envVariables.length > 0
+                      ? [
+                            {
+                                type: 'list',
+                                id: 'env_variables',
+                                title: 'Environment variables',
+                                items: [
+                                    { id: 'env_var_name', title: 'Name', type: 'textinput' },
+                                    { id: 'env_var_value', title: 'Value', type: 'textinput' },
+                                ],
+                                value: envVariables,
+                                disabled: true,
+                            },
+                        ]
+                      : []),
+              ]
+
+        let statusTitle = 'Installing this server runs this command on your computer:'
+        if (changedInRegistry) {
+            statusTitle = 'This server changed in the registry. Review it again before you install it.'
+        } else if (isRemote) {
+            statusTitle = 'Installing this server connects Amazon Q to this URL:'
+        }
+
+        const view = {
+            id: 'add-new-mcp',
+            isMcpRegistry: true,
+            header: {
+                title: 'Install MCP Server',
+                description:
+                    'Review this server before you install it. If the registry changes it later, Amazon Q asks you again before the server starts.',
+                // The fields below cut off long values, so the status also shows the whole configuration. The chat
+                // client shows the status as markdown. In a code span, markdown is not applied and the text wraps,
+                // and formatServerConfigForReview writes the characters in ESCAPED_CHARACTERS as escapes.
+                // A code block would not wrap, and its Copy and Insert buttons do nothing in this view.
+                status: {
+                    title: statusTitle,
+                    // On one line, so that a delimiter of three or more backticks cannot open a fenced code block.
+                    // In a code span, markdown turns line ends into spaces anyway.
+                    description: codeSpan(formatServerConfigForReview(config).replace(/\n */g, ' ')),
+                    icon: changedInRegistry ? 'warning' : 'info',
+                    status: (changedInRegistry ? 'warning' : 'info') as Status,
+                },
+            },
+            list: [],
+            filterOptions: [
+                { type: 'textinput', id: 'name', title: 'Name', value: shown(serverName), disabled: true },
+                {
+                    type: 'textinput',
+                    id: 'version',
+                    title: 'Version',
+                    value: shown(registryServer.version),
+                    disabled: true,
+                },
+                {
+                    type: 'textinput',
+                    id: 'transport',
+                    title: 'Transport',
+                    value: isRemote ? TransportType.HTTP : TransportType.STDIO,
+                    disabled: true,
+                },
+                ...definition,
+            ],
+            filterActions: [
+                { id: 'cancel-mcp', text: 'Cancel' },
+                { id: CONFIRM_INSTALL_REGISTRY_SERVER, text: 'Install', status: 'primary' },
+            ],
+        }
+        // Install installs the configuration that this records, so it is recorded only after every field and the
+        // status are built. When building them fails, no view shows and the earlier record, if any, stays, so Install
+        // does not install a configuration that no preview showed.
+        this.#previewedRegistryInstall = {
+            serverName,
+            version: registryServer.version,
+            fingerprint: fingerprintServerConfig(config),
+        }
+        return view
+    }
+
+    /**
+     * Installs a registry server after the user reviewed it in the install preview. If the registry changed the
+     * server's configuration after the preview, or there was no preview, shows the preview instead.
+     */
+    async #handleInstallRegistryServer(params: McpServerClickParams) {
+        const requestedName = params.title?.split(' ')[0]
+        if (!requestedName) return
+        // The chat client sends the Name field of the preview, which shows hidden characters as escapes. That text
+        // stands for the previewed name.
+        const previewedName = this.#previewedRegistryInstall?.serverName
+        const serverName =
+            previewedName !== undefined && requestedName === showHiddenCharacters(previewedName)
+                ? previewedName
+                : requestedName
+
+        const resolved = this.#resolveRegistryServer(serverName)
+        if (!resolved) {
+            return this.#handleShowRegistryServers(params)
+        }
+        const { registryServer, config } = resolved
+        const previewed = this.#previewedRegistryInstall
+        if (
+            previewed?.serverName !== serverName ||
+            previewed.version !== registryServer.version ||
+            previewed.fingerprint !== fingerprintServerConfig(config)
+        ) {
+            const changedInRegistry = previewed?.serverName === serverName
+            this.#features.logging.info(
+                `MCP Registry: showing the install preview of '${serverName}' again because ${
+                    changedInRegistry ? 'its registry entry changed' : 'no install preview of it was open'
+                }`
+            )
+            return this.#handleShowRegistryInstallPreview({ ...params, title: serverName }, changedInRegistry)
+        }
+        this.#previewedRegistryInstall = undefined
         config.__cachedVersion__ = registryServer.version
 
         const agentPath = await this.#getAgentPath(true)
         this.#isProgrammaticChange = true
 
         try {
+            // An install whose agent config may not be written, or cannot be read or parsed, records no approval
+            await checkAgentConfigWrite(this.#features.workspace, this.#features.logging, agentPath)
+            await readAgentConfigToChange(
+                this.#features.workspace,
+                normalizePathFromUri(agentPath, this.#features.logging)
+            )
+            // The user approved this configuration in the preview. Later changes in the registry need approval again
+            // before the server starts.
+            await McpManager.instance.recordRegistryServerApproval(serverName, config, agentPath)
             await McpManager.instance.addRegistryServer(serverName, config, agentPath)
             this.#releaseProgrammaticAfterDebounce()
             return this.#handleOpenMcpServer({ id: 'open-mcp-server', title: serverName })
         } catch (error) {
             this.#features.logging.error(`Failed to install registry server: ${error}`)
             this.#releaseProgrammaticAfterDebounce()
+            await this.#showRefusedConfigWrite(error)
             return this.#handleShowRegistryServers(params)
         }
     }

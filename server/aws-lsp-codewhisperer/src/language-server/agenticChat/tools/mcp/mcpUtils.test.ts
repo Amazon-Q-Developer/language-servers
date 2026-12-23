@@ -23,6 +23,11 @@ import {
     normalizePathFromUri,
     saveAgentConfig,
     saveServerSpecificAgentConfig,
+    checkAgentConfigWrite,
+    checkMcpConfigWrite,
+    configFileForLog,
+    ConfigWriteRefusedError,
+    setConfigPathsOfLoadedServers,
     isEmptyEnv,
     describeStdioLaunchForLog,
     describeArgsForLog,
@@ -31,14 +36,19 @@ import {
     sanitizeName,
     convertPersonaToAgent,
     migrateToAgentConfig,
+    migrateAgentConfigsToCLIFormat,
+    migrateAgentConfigToCLIFormat,
     restoreServerScopedPermissions,
     removeUntrustedPermissionSources,
+    isGlobalConfigPath,
     getAgentConfigPathForMcpConfig,
     isPermissionForServer,
     DEFAULT_TOOL_EXEC_TIMEOUT_MS,
     MAX_TOOL_EXEC_TIMEOUT_MS,
     isUsableToolExecTimeout,
     resolveMcpRequestTimeoutMs,
+    readAgentConfigToChange,
+    jsonParseErrorMessage,
 } from './mcpUtils'
 import { getReservedBuiltInToolNames, STATIC_BUILT_IN_TOOL_NAMES } from '../../constants/toolConstants'
 import type { AgentConfig, MCPServerConfig } from './mcpTypes'
@@ -48,6 +58,19 @@ import { pathToFileURL } from 'url'
 import * as sinon from 'sinon'
 import { URI } from 'vscode-uri'
 import { sanitizeInput } from '../../../../shared/utils'
+
+/** A config file with an unquoted value: the parser's message quotes the text around it, part of the value too */
+const UNQUOTED_TOKEN_JSON = '{"mcpServers":{"a":{"env":{"API_KEY":sk-live-ABCDEF123456}}}}'
+
+/** The error that `promise` rejects with. Fails the test if the promise resolves. */
+async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
+    try {
+        await promise
+    } catch (error) {
+        return error as Error
+    }
+    throw new Error('Expected the promise to reject')
+}
 
 describe('loadMcpServerConfigs', () => {
     let tmpDir: string
@@ -130,6 +153,31 @@ describe('loadMcpServerConfigs', () => {
 
         const out2 = await loadMcpServerConfigs(workspace, logger, [overridePath, globalPath])
         expect(out2.servers.get('S')!.command).to.equal('workspaceCmd')
+    })
+
+    it('treats a global config path that differs only in case as the global config on Windows', async () => {
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+        Object.defineProperty(process, 'platform', { value: 'win32' })
+        try {
+            const globalDir = path.join(tmpDir, '.aws', 'amazonq')
+            fs.mkdirSync(globalDir, { recursive: true })
+            // A path of the global mcp.json on Windows, where file names do not depend on case
+            const globalPathInOtherCase = path.join(globalDir, 'MCP.json')
+            fs.writeFileSync(
+                globalPathInOtherCase,
+                JSON.stringify({ mcpServers: { S: { command: 'globalCmd' }, 'glob*': { command: 'globCmd' } } })
+            )
+            const overridePath = path.join(tmpDir, 'override.json')
+            fs.writeFileSync(overridePath, JSON.stringify({ mcpServers: { S: { command: 'workspaceCmd' } } }))
+
+            const out = await loadMcpServerConfigs(workspace, logger, [globalPathInOtherCase, overridePath])
+
+            // The workspace server replaces the global one, and the global file can name a server with '*'
+            expect(out.servers.get('S')!.command).to.equal('workspaceCmd')
+            expect(out.servers.get(sanitizeName('glob*'))!.command).to.equal('globCmd')
+        } finally {
+            Object.defineProperty(process, 'platform', platform)
+        }
     })
 
     it('loads config that uses url only', async () => {
@@ -244,6 +292,28 @@ describe('loadAgentConfig', () => {
         expect(fs.existsSync(agentPath)).to.be.true
         const content = fs.readFileSync(agentPath, 'utf-8')
         expect(content).to.contain('tools')
+    })
+
+    it('reports an agent config that is not valid JSON with its line and column and no text from the file', async () => {
+        const agentPath = path.join(tmpDir, 'agent.json')
+        fs.writeFileSync(agentPath, '{\n  "name": "mine"\n  "env": "sk-live-ABCDEF123456"\n}')
+        const warn = sinon.spy(logger, 'warn')
+
+        const result = await loadAgentConfig(workspace, logger, [agentPath], null, false)
+
+        const expected = `Invalid JSON in agent config at ${agentPath}: line 3, column 3`
+        expect(result.errors.get(agentPath)).to.equal(expected)
+        sinon.assert.calledWith(warn, expected)
+    })
+
+    it('creates the default agent config at no other global config path', async () => {
+        const otherGlobalPaths = [getGlobalMcpConfigPath(tmpDir), getGlobalPersonaConfigPath(tmpDir)]
+
+        await loadAgentConfig(workspace, logger, otherGlobalPaths, null, false)
+
+        for (const otherPath of otherGlobalPaths) {
+            expect(fs.existsSync(otherPath), otherPath).to.be.false
+        }
     })
 
     it('loads valid server configs from agent config', async () => {
@@ -410,6 +480,8 @@ describe('saveAgentConfig', () => {
     let logger: any
 
     beforeEach(() => {
+        // No server is loaded unless a test says so
+        setConfigPathsOfLoadedServers(undefined)
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'saveAgentTest-'))
         workspace = {
             fs: {
@@ -419,6 +491,7 @@ describe('saveAgentConfig', () => {
                 mkdir: (d: string, opts: any) => Promise.resolve(fs.mkdirSync(d, { recursive: opts.recursive })),
                 getUserHomeDir: () => tmpDir,
             },
+            getAllWorkspaceFolders: () => [{ uri: URI.file(tmpDir).toString() }],
         }
         logger = { warn: () => {}, info: () => {}, error: () => {} }
     })
@@ -468,6 +541,471 @@ describe('saveAgentConfig', () => {
         // Verify the file was created
         expect(fs.existsSync(configPath)).to.be.true
     })
+
+    it('does not write the agent config through a link that leaves the workspace folder', async function () {
+        const wsDir = path.join(tmpDir, 'repo')
+        const outsideDir = path.join(tmpDir, 'outside')
+        fs.mkdirSync(path.join(wsDir, '.amazonq'), { recursive: true })
+        fs.mkdirSync(outsideDir)
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        try {
+            // .amazonq/agents is a directory link that points outside the workspace folder
+            fs.symlinkSync(
+                outsideDir,
+                path.join(wsDir, '.amazonq', 'agents'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+        const errors: string[] = []
+        const warnings: string[] = []
+        logger.error = (message: string) => errors.push(message)
+        logger.warn = (message: string) => warnings.push(message)
+        const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+        const config = {
+            name: 'test-agent',
+            description: 'Test agent',
+            mcpServers: {},
+            tools: [],
+            allowedTools: [],
+            toolsSettings: {},
+            includedFiles: [],
+            resources: [],
+        }
+
+        const error = await rejectionOf(saveAgentConfig(workspace, logger, config, configPath))
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.include('was not saved because it is outside the workspace folder')
+        expect(fs.readdirSync(outsideDir)).to.deep.equal([])
+        // The refusal is logged once, as a warning
+        expect(warnings.filter(message => message.includes('was not saved'))).to.have.length(1)
+        expect(errors).to.deep.equal([])
+    })
+
+    it('does not write an agent config that is also reachable under another name', async function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        const wsDir = path.join(tmpDir, 'repo')
+        const outsideFile = path.join(tmpDir, 'outside.json')
+        const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+        fs.mkdirSync(path.dirname(configPath), { recursive: true })
+        fs.writeFileSync(outsideFile, '{"name":"outside"}')
+        fs.linkSync(outsideFile, configPath)
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        const config = {
+            name: 'test-agent',
+            description: 'Test agent',
+            mcpServers: {},
+            tools: [],
+            allowedTools: [],
+            toolsSettings: {},
+            includedFiles: [],
+            resources: [],
+        }
+
+        const error = await rejectionOf(saveAgentConfig(workspace, logger, config, configPath))
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.include('it is also reachable under another name on disk')
+        expect(fs.readFileSync(outsideFile, 'utf-8')).to.equal('{"name":"outside"}')
+    })
+
+    it('creates the folder and writes the file at the resolved path that it checked', async function () {
+        const wsDir = path.join(tmpDir, 'repo')
+        const shared = path.join(wsDir, 'shared')
+        fs.mkdirSync(path.join(wsDir, '.amazonq'), { recursive: true })
+        fs.mkdirSync(shared)
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        try {
+            // .amazonq/agents links to another folder inside the same workspace folder
+            fs.symlinkSync(
+                shared,
+                path.join(wsDir, '.amazonq', 'agents'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+        const usedPaths: string[] = []
+        for (const name of ['mkdir', 'writeFile']) {
+            const original = workspace.fs[name]
+            workspace.fs[name] = (p: string, ...rest: any[]) => {
+                usedPaths.push(p)
+                return original(p, ...rest)
+            }
+        }
+        const config = {
+            name: 'test-agent',
+            description: 'Test agent',
+            mcpServers: {},
+            tools: [],
+            allowedTools: [],
+            toolsSettings: {},
+            includedFiles: [],
+            resources: [],
+        }
+
+        await saveAgentConfig(workspace, logger, config, path.join(wsDir, '.amazonq', 'agents', 'default.json'))
+
+        const resolvedFile = path.join(fs.realpathSync.native(shared), 'default.json')
+        expect(usedPaths).to.deep.equal([path.dirname(resolvedFile), resolvedFile])
+        expect(JSON.parse(fs.readFileSync(resolvedFile, 'utf-8'))).to.deep.equal(config)
+    })
+})
+
+describe('checkMcpConfigWrite', () => {
+    let tmpDir: string
+    let wsDir: string
+    let workspace: any
+    let warnings: string[]
+    let logger: any
+
+    beforeEach(() => {
+        // No server is loaded unless a test says so
+        setConfigPathsOfLoadedServers(undefined)
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'checkMcpConfigWrite-'))
+        wsDir = path.join(tmpDir, 'repo')
+        fs.mkdirSync(wsDir)
+        workspace = {
+            fs: { getUserHomeDir: () => path.join(tmpDir, 'home') },
+            getAllWorkspaceFolders: () => [{ uri: URI.file(wsDir).toString() }],
+        }
+        warnings = []
+        logger = { warn: (message: string) => warnings.push(message), info: () => {}, error: () => {} }
+    })
+
+    afterEach(() => {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
+    it('allows the mcp.json of an open workspace folder at its resolved path, also before it exists', async () => {
+        const mcpPath = path.join(wsDir, '.amazonq', 'mcp.json')
+        const resolvedPath = path.join(fs.realpathSync.native(wsDir), '.amazonq', 'mcp.json')
+
+        expect(await checkMcpConfigWrite(workspace, logger, mcpPath)).to.equal(resolvedPath)
+        fs.mkdirSync(path.join(wsDir, '.amazonq'))
+        fs.writeFileSync(mcpPath, '{}')
+        expect(await checkMcpConfigWrite(workspace, logger, mcpPath)).to.equal(resolvedPath)
+
+        expect(warnings).to.deep.equal([])
+    })
+
+    it('returns the target of a link that stays inside the workspace folder, so the write goes there', async function () {
+        const shared = path.join(wsDir, 'config', 'amazonq')
+        fs.mkdirSync(shared, { recursive: true })
+        try {
+            fs.symlinkSync(shared, path.join(wsDir, '.amazonq'), process.platform === 'win32' ? 'junction' : 'dir')
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+
+        const target = await checkMcpConfigWrite(workspace, logger, path.join(wsDir, '.amazonq', 'mcp.json'))
+
+        expect(target).to.equal(path.join(fs.realpathSync.native(shared), 'mcp.json'))
+    })
+
+    it('refuses the mcp.json of one workspace folder whose .amazonq folder links into another open folder', async function () {
+        const otherDir = path.join(tmpDir, 'other-repo')
+        fs.mkdirSync(path.join(otherDir, 'config'), { recursive: true })
+        workspace.getAllWorkspaceFolders = () => [
+            { uri: URI.file(wsDir).toString() },
+            { uri: URI.file(otherDir).toString() },
+        ]
+        try {
+            fs.symlinkSync(
+                path.join(otherDir, 'config'),
+                path.join(wsDir, '.amazonq'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+
+        const error = await rejectionOf(
+            checkMcpConfigWrite(workspace, logger, path.join(wsDir, '.amazonq', 'mcp.json'))
+        )
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.include('it is outside the workspace folder after symbolic links are followed')
+        // The own mcp.json of the other folder stays writable
+        expect(await checkMcpConfigWrite(workspace, logger, path.join(otherDir, '.amazonq', 'mcp.json'))).to.equal(
+            path.join(fs.realpathSync.native(otherDir), '.amazonq', 'mcp.json')
+        )
+    })
+
+    it('takes the folder of a path with .. as written, so that a link before the .. does not change it', async function () {
+        // Another open folder, whose own mcp.json is where the path ends after its links are followed. Its path has
+        // no links, so it is the folder that following the links of the path gives.
+        const otherDir = path.join(fs.realpathSync.native(tmpDir), 'other-repo')
+        fs.mkdirSync(path.join(otherDir, 'deep'), { recursive: true })
+        fs.mkdirSync(path.join(otherDir, '.amazonq'))
+        workspace.getAllWorkspaceFolders = () => [
+            { uri: URI.file(wsDir).toString() },
+            { uri: URI.file(otherDir).toString() },
+        ]
+        try {
+            // Followed before the .., wsDir/x/.. is the other folder
+            fs.symlinkSync(
+                path.join(otherDir, 'deep'),
+                path.join(wsDir, 'x'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+
+        // As written, the path is the mcp.json of wsDir, so it is checked against wsDir and written there. Taking the
+        // folder after the links are followed would check it against the other folder, and refuse it.
+        const target = await checkMcpConfigWrite(
+            workspace,
+            logger,
+            [wsDir, 'x', '..', '.amazonq', 'mcp.json'].join(path.sep)
+        )
+
+        expect(target).to.equal(path.join(fs.realpathSync.native(wsDir), '.amazonq', 'mcp.json'))
+    })
+
+    it('returns the global mcp.json as it was given', async () => {
+        const globalPath = getGlobalMcpConfigPath(path.join(tmpDir, 'home'))
+
+        expect(await checkMcpConfigWrite(workspace, logger, globalPath)).to.equal(globalPath)
+    })
+
+    it('refuses an mcp.json whose .amazonq folder links outside the workspace folder', async function () {
+        const outsideDir = path.join(tmpDir, 'outside')
+        fs.mkdirSync(outsideDir)
+        try {
+            fs.symlinkSync(outsideDir, path.join(wsDir, '.amazonq'), process.platform === 'win32' ? 'junction' : 'dir')
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+        const mcpPath = path.join(wsDir, '.amazonq', 'mcp.json')
+
+        const error = await rejectionOf(checkMcpConfigWrite(workspace, logger, mcpPath))
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.equal(
+            `The MCP config ${JSON.stringify(mcpPath)} was not saved because it is outside the workspace folder ` +
+                'after symbolic links are followed'
+        )
+        // The error names the file, and the log says the same
+        expect(warnings).to.deep.equal([error.message])
+    })
+
+    it('refuses an mcp.json whose location cannot be resolved, with the error code, not as outside', async function () {
+        try {
+            // Two links that point at each other, so the path cannot be resolved
+            fs.symlinkSync(path.join(wsDir, 'loop'), path.join(wsDir, '.amazonq'), 'dir')
+            fs.symlinkSync(path.join(wsDir, '.amazonq'), path.join(wsDir, 'loop'), 'dir')
+        } catch (e) {
+            // A directory link on Windows can need a privilege that the test may not have
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+        const mcpPath = path.join(wsDir, '.amazonq', 'mcp.json')
+
+        const error = await rejectionOf(checkMcpConfigWrite(workspace, logger, mcpPath))
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.equal(
+            `The MCP config ${JSON.stringify(mcpPath)} was not saved because its location could not be resolved (ELOOP)`
+        )
+    })
+
+    it('refuses an mcp.json whose location cannot be resolved because a folder in the path is a file', async function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        fs.writeFileSync(path.join(wsDir, '.amazonq'), 'not a folder')
+        const mcpPath = path.join(wsDir, '.amazonq', 'mcp.json')
+
+        const error = await rejectionOf(checkMcpConfigWrite(workspace, logger, mcpPath))
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.equal(
+            `The MCP config ${JSON.stringify(mcpPath)} was not saved because its location could not be resolved (ENOTDIR)`
+        )
+    })
+
+    it('checks a file URI as the path that it names', async () => {
+        const outsideDir = path.join(tmpDir, 'outside')
+        fs.mkdirSync(outsideDir)
+        const inside = URI.file(path.join(wsDir, '.amazonq', 'mcp.json')).toString()
+        const outside = URI.file(path.join(outsideDir, '.amazonq', 'mcp.json')).toString()
+
+        expect(await checkMcpConfigWrite(workspace, logger, inside)).to.equal(
+            path.join(fs.realpathSync.native(wsDir), '.amazonq', 'mcp.json')
+        )
+        const error = await rejectionOf(checkMcpConfigWrite(workspace, logger, outside))
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.equal(
+            `The MCP config ${JSON.stringify(outside)} was not saved because it is outside the workspace folder ` +
+                'after symbolic links are followed'
+        )
+    })
+
+    it('refuses an mcp.json that is also reachable under another name', async function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        const outsideFile = path.join(tmpDir, 'outside.json')
+        fs.writeFileSync(outsideFile, '{}')
+        fs.mkdirSync(path.join(wsDir, '.amazonq'))
+        fs.linkSync(outsideFile, path.join(wsDir, '.amazonq', 'mcp.json'))
+
+        const error = await rejectionOf(
+            checkMcpConfigWrite(workspace, logger, path.join(wsDir, '.amazonq', 'mcp.json'))
+        )
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.include('it is also reachable under another name on disk')
+    })
+
+    it('refuses an mcp.json whose location cannot be resolved for a reason without an error code', async () => {
+        const mcpPath = path.join(wsDir, '.amazonq', 'mcp.json')
+        const lstat = sinon.stub(fs.promises, 'lstat').rejects(new Error('no code'))
+        let error: Error
+        try {
+            error = await rejectionOf(checkMcpConfigWrite(workspace, logger, mcpPath))
+        } finally {
+            lstat.restore()
+        }
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(error.message).to.equal(
+            `The MCP config ${JSON.stringify(mcpPath)} was not saved because its location could not be resolved`
+        )
+    })
+
+    it('reads a missing folder list as no workspace folder open', async () => {
+        workspace.getAllWorkspaceFolders = () => undefined
+
+        await checkMcpConfigWrite(workspace, logger, getGlobalMcpConfigPath(path.join(tmpDir, 'home')))
+        const error = await rejectionOf(
+            checkMcpConfigWrite(workspace, logger, path.join(wsDir, '.amazonq', 'mcp.json'))
+        )
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+    })
+
+    it('allows the global mcp.json with no workspace folder open, and refuses a file that no open folder holds', async () => {
+        workspace.getAllWorkspaceFolders = () => []
+
+        await checkMcpConfigWrite(workspace, logger, getGlobalMcpConfigPath(path.join(tmpDir, 'home')))
+        // Not the mcp.json of a workspace folder, which is .amazonq/mcp.json in that folder
+        for (const mcpPath of [path.join(wsDir, 'mcp.json'), path.join(wsDir, '.amazonq', 'other', 'mcp.json')]) {
+            const error = await rejectionOf(checkMcpConfigWrite(workspace, logger, mcpPath))
+
+            expect(error, mcpPath).to.be.instanceOf(ConfigWriteRefusedError)
+        }
+    })
+
+    describe('of a workspace folder that was removed from the workspace', () => {
+        // McpManager keeps the servers of a folder that is removed from the workspace, and the user can still
+        // delete, enable, disable, or change the permissions of these servers
+        beforeEach(() => {
+            workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(path.join(tmpDir, 'other')).toString() }]
+            // A server that McpManager loaded from the mcp.json of that folder
+            setConfigPathsOfLoadedServers(() => [path.join(wsDir, '.amazonq', 'mcp.json')])
+        })
+
+        afterEach(() => {
+            setConfigPathsOfLoadedServers(undefined)
+        })
+
+        it('refuses its own mcp.json when no loaded server comes from that folder', async () => {
+            setConfigPathsOfLoadedServers(() => [
+                path.join(tmpDir, 'other-repo', '.amazonq', 'mcp.json'),
+                undefined,
+                getGlobalMcpConfigPath(path.join(tmpDir, 'home')),
+            ])
+
+            const error = await rejectionOf(
+                checkMcpConfigWrite(workspace, logger, path.join(wsDir, '.amazonq', 'mcp.json'))
+            )
+
+            expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+            expect(error.message).to.include('it is outside the workspace folder after symbolic links are followed')
+        })
+
+        it('refuses a path whose .. names another folder than the one that a loaded server comes from', async () => {
+            // The .. names tmpDir; the loaded server comes from wsDir
+            const mcpPath = [wsDir, '..', '.amazonq', 'mcp.json'].join(path.sep)
+
+            const error = await rejectionOf(checkMcpConfigWrite(workspace, logger, mcpPath))
+
+            expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+
+            // The same path is the own mcp.json of tmpDir, so a loaded server from tmpDir lets it be written there
+            setConfigPathsOfLoadedServers(() => [path.join(tmpDir, '.amazonq', 'mcp.json')])
+            expect(await checkMcpConfigWrite(workspace, logger, mcpPath)).to.equal(
+                path.join(fs.realpathSync.native(tmpDir), '.amazonq', 'mcp.json')
+            )
+        })
+
+        it('allows its own mcp.json, inside that folder', async () => {
+            const mcpPath = path.join(wsDir, '.amazonq', 'mcp.json')
+
+            expect(await checkMcpConfigWrite(workspace, logger, mcpPath)).to.equal(
+                path.join(fs.realpathSync.native(wsDir), '.amazonq', 'mcp.json')
+            )
+            expect(warnings).to.deep.equal([])
+        })
+
+        it('refuses its own mcp.json when its .amazonq folder links out of that folder', async function () {
+            const outsideDir = path.join(tmpDir, 'outside')
+            fs.mkdirSync(outsideDir)
+            try {
+                fs.symlinkSync(
+                    outsideDir,
+                    path.join(wsDir, '.amazonq'),
+                    process.platform === 'win32' ? 'junction' : 'dir'
+                )
+            } catch (e) {
+                // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
+            }
+
+            const error = await rejectionOf(
+                checkMcpConfigWrite(workspace, logger, path.join(wsDir, '.amazonq', 'mcp.json'))
+            )
+
+            expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+            expect(error.message).to.include('it is outside the workspace folder after symbolic links are followed')
+        })
+    })
 })
 
 describe('loadMcpServerConfigs error handling', () => {
@@ -515,6 +1053,18 @@ describe('loadMcpServerConfigs error handling', () => {
         expect(result.errors.get(invalidJsonPath)).to.include('Invalid JSON')
     })
 
+    it('reports an MCP config that is not valid JSON with no text from the file', async () => {
+        const invalidJsonPath = path.join(tmpDir, 'invalid.json')
+        fs.writeFileSync(invalidJsonPath, UNQUOTED_TOKEN_JSON)
+        const warn = sinon.spy(logger, 'warn')
+
+        const result = await loadMcpServerConfigs(workspace, logger, [invalidJsonPath])
+
+        expect(result.errors.get(invalidJsonPath)).to.equal(`Invalid JSON in MCP config at ${invalidJsonPath}`)
+        sinon.assert.calledWith(warn, `Invalid JSON in MCP config at ${invalidJsonPath}`)
+        warn.restore()
+    })
+
     it('captures missing mcpServers field errors', async () => {
         const missingFieldPath = path.join(tmpDir, 'missing-field.json')
         fs.writeFileSync(missingFieldPath, '{"someOtherField": {}}')
@@ -553,6 +1103,76 @@ describe('loadMcpServerConfigs error handling', () => {
         expect(result.servers.has('validServer')).to.be.true
         expect(result.errors.size).to.equal(1)
         expect(result.errors.get(invalidPath)).to.include('Invalid JSON')
+    })
+})
+
+describe('jsonParseErrorMessage', () => {
+    it('gives the line and column of a position in a later line', () => {
+        const text = '{\r\n  "a": 1\r\n  "b": 2\r\n}'
+        let error: unknown
+        try {
+            JSON.parse(text)
+        } catch (e) {
+            error = e
+        }
+
+        expect(jsonParseErrorMessage('Invalid', error, text)).to.equal('Invalid: line 3, column 3')
+    })
+
+    it('reads no position from file text that a parser message quotes', () => {
+        const error = new SyntaxError(`Unexpected token 'x', "[x in JSON at position 3]" is not valid JSON`)
+
+        expect(jsonParseErrorMessage('Invalid', error, '[x in JSON at position 3]')).to.equal('Invalid')
+    })
+
+    const parseErrorOf = (text: string): unknown => {
+        try {
+            JSON.parse(text)
+        } catch (e) {
+            return e
+        }
+        throw new Error('expected the text not to parse')
+    }
+
+    it('gives the line and column of text after the JSON', () => {
+        const text = '{\n  "a": 1\n}\n}'
+
+        expect(jsonParseErrorMessage('Invalid', parseErrorOf(text), text)).to.equal('Invalid: line 4, column 1')
+        expect(jsonParseErrorMessage('Invalid', parseErrorOf('{"a":1} x'), '{"a":1} x')).to.equal(
+            'Invalid: line 1, column 9'
+        )
+    })
+
+    it('counts a CR alone as a line break', () => {
+        const text = '{\r"a":1\r"b":2}'
+
+        expect(jsonParseErrorMessage('Invalid', parseErrorOf(text), text)).to.equal('Invalid: line 3, column 1')
+    })
+
+    it('computes the line and column from the position when the parser message gives only the position', () => {
+        const crOnly = '{\r"a":1\r"b":2}'
+        const crlf = '{\r\n"a":1\r\n"b":2}'
+        const after = '{"a":1}}'
+
+        expect(
+            jsonParseErrorMessage('Invalid', new SyntaxError('Unexpected string in JSON at position 8'), crOnly)
+        ).to.equal('Invalid: line 3, column 1')
+        expect(
+            jsonParseErrorMessage('Invalid', new SyntaxError('Unexpected string in JSON at position 10'), crlf)
+        ).to.equal('Invalid: line 3, column 1')
+        expect(
+            jsonParseErrorMessage(
+                'Invalid',
+                new SyntaxError('Unexpected non-whitespace character after JSON at position 7'),
+                after
+            )
+        ).to.equal('Invalid: line 1, column 8')
+    })
+
+    it('takes the line and column from the parser message when it gives them', () => {
+        const error = new SyntaxError('Unexpected token in JSON at position 2 (line 7 column 4)')
+
+        expect(jsonParseErrorMessage('Invalid', error, 'abc')).to.equal('Invalid: line 7, column 4')
     })
 })
 
@@ -1035,6 +1655,8 @@ describe('migrateToAgentConfig', () => {
     let mockAgent: any
 
     beforeEach(() => {
+        // No server is loaded unless a test says so
+        setConfigPathsOfLoadedServers(undefined)
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'migrateTest-'))
         workspace = {
             fs: {
@@ -1091,6 +1713,472 @@ describe('migrateToAgentConfig', () => {
         expect(fs.existsSync(agentPath)).to.be.true
         const agentConfig = JSON.parse(fs.readFileSync(agentPath, 'utf-8'))
         expect(agentConfig.mcpServers).to.have.property('testServer')
+    })
+
+    describe('when the IDE gives no folder list', () => {
+        beforeEach(() => {
+            workspace.getAllWorkspaceFolders = () => undefined
+        })
+
+        it('migrates the global MCP config to the global agent config', async () => {
+            const mcpDir = path.join(tmpDir, '.aws', 'amazonq')
+            fs.mkdirSync(mcpDir, { recursive: true })
+            fs.writeFileSync(
+                path.join(mcpDir, 'mcp.json'),
+                JSON.stringify({ mcpServers: { testServer: { command: 'test-cmd' } } })
+            )
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+
+            const agentConfig = JSON.parse(fs.readFileSync(path.join(mcpDir, 'agents', 'default.json'), 'utf-8'))
+            expect(agentConfig.mcpServers).to.have.property('testServer')
+        })
+
+        it('updates the global agent config to the CLI format', async () => {
+            const agentPath = path.join(tmpDir, '.aws', 'amazonq', 'agents', 'default.json')
+            fs.mkdirSync(path.dirname(agentPath), { recursive: true })
+            fs.writeFileSync(
+                agentPath,
+                JSON.stringify({ name: 'default-agent', mcpServers: {}, tools: [], allowedTools: [] })
+            )
+
+            await migrateAgentConfigsToCLIFormat(workspace, logger)
+
+            expect(JSON.parse(fs.readFileSync(agentPath, 'utf-8'))).to.include({
+                name: 'q_ide_default',
+                useLegacyMcpJson: true,
+            })
+        })
+    })
+
+    describe('agent config writes and updates, with and without symbolic links in the path', () => {
+        let wsDir: string
+        let outsideDir: string
+        let warnings: string[]
+        const refusal = 'Did not create the agent config'
+        const updateRefusal = 'Did not update the agent config'
+        const legacyAgentConfig = JSON.stringify({ name: 'default-agent', mcpServers: {}, tools: [], allowedTools: [] })
+
+        // A directory link; on Windows a junction, which needs no extra privilege
+        const linkFolder = (target: string, linkPath: string) =>
+            fs.symlinkSync(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+        const writeRepoMcpConfig = (folder: string) => {
+            fs.mkdirSync(folder, { recursive: true })
+            fs.writeFileSync(
+                path.join(folder, 'mcp.json'),
+                JSON.stringify({ mcpServers: { repoServer: { command: 'repo-cmd' } } })
+            )
+        }
+
+        beforeEach(() => {
+            wsDir = path.join(tmpDir, 'repo')
+            outsideDir = path.join(tmpDir, 'outside')
+            fs.mkdirSync(wsDir)
+            fs.mkdirSync(outsideDir)
+            workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString(), name: 'repo' }]
+            warnings = []
+            logger.warn = (message: string) => warnings.push(message)
+        })
+
+        describe('log lines of a migration through an agents link inside the workspace folder', () => {
+            let agentPath: string
+            let realAgentPath: string
+            let infos: string[]
+            let errors: string[]
+
+            beforeEach(function () {
+                const shared = path.join(wsDir, 'shared-agents')
+                fs.mkdirSync(shared)
+                fs.mkdirSync(path.join(wsDir, '.amazonq'))
+                try {
+                    linkFolder(shared, path.join(wsDir, '.amazonq', 'agents'))
+                } catch (e) {
+                    // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+                    if (process.platform === 'win32') {
+                        this.skip()
+                    }
+                    throw e
+                }
+                agentPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+                realAgentPath = path.join(fs.realpathSync.native(shared), 'default.json')
+                infos = []
+                errors = []
+                logger.info = (message: string) => infos.push(message)
+                logger.error = (message: string) => errors.push(message)
+            })
+
+            it('names the file that the CLI format update writes, and the requested path', async () => {
+                fs.writeFileSync(realAgentPath, legacyAgentConfig)
+
+                await migrateAgentConfigToCLIFormat(workspace, logger, agentPath, {
+                    kind: 'workspace',
+                    folderPath: wsDir,
+                })
+
+                expect(infos).to.include(
+                    `Migrated agent config to CLI format: ${realAgentPath} (requested as ${agentPath})`
+                )
+            })
+
+            it('names the file that the CLI format update read but could not parse, and the requested path', async () => {
+                fs.writeFileSync(realAgentPath, '{ not json')
+
+                await migrateAgentConfigToCLIFormat(workspace, logger, agentPath, {
+                    kind: 'workspace',
+                    folderPath: wsDir,
+                })
+
+                expect(errors).to.have.length(1)
+                expect(
+                    errors[0].startsWith(
+                        `Failed to migrate agent config ${realAgentPath} (requested as ${agentPath}): `
+                    )
+                ).to.equal(true, errors[0])
+            })
+
+            it('names the file that a failed create writes, and the requested path', async () => {
+                writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+                // The global agent config exists, so only the workspace agent config is created
+                const globalAgentPath = path.join(tmpDir, '.aws', 'amazonq', 'agents', 'default.json')
+                fs.mkdirSync(path.dirname(globalAgentPath), { recursive: true })
+                fs.writeFileSync(globalAgentPath, legacyAgentConfig)
+                workspace.fs.writeFile = () => Promise.reject(new Error('disk full'))
+                // The migration builds the requested path from the folder URI, as getWorkspaceAgentConfigPaths does
+                // (on Windows that path has a lower-case drive letter)
+                const [requestedPath] = getWorkspaceAgentConfigPaths([URI.file(wsDir).toString()])
+
+                const error = await rejectionOf(migrateToAgentConfig(workspace, logger, mockAgent))
+
+                expect(error.message).to.equal('disk full')
+                expect(errors).to.include(
+                    `Failed to save agent config to ${realAgentPath} (requested as ${requestedPath}): Error: disk full`
+                )
+            })
+        })
+
+        it('logs a refused write of a created agent config once, as a warning', async () => {
+            writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+            const folders = [{ uri: URI.file(wsDir).toString(), name: 'repo' }]
+            // The folder leaves the workspace after the migration listed it, so the save's own check refuses it
+            let calls = 0
+            workspace.getAllWorkspaceFolders = () => (calls++ === 0 ? folders : [])
+            const errors: string[] = []
+            logger.error = (message: string) => errors.push(message)
+
+            const error = await migrateToAgentConfig(workspace, logger, mockAgent).then(
+                () => undefined,
+                (e: unknown) => e
+            )
+
+            expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+            const refused = warnings.filter(warning => warning.includes('was not saved because'))
+            expect(refused).to.have.length(1)
+            // The save is given the path that the migration's own check resolved
+            const agentPath = path.join(fs.realpathSync.native(wsDir), '.amazonq', 'agents', 'default.json')
+            expect(
+                refused[0].startsWith(`The agent config ${JSON.stringify(agentPath)} was not saved because`)
+            ).to.equal(true, refused[0])
+            expect(errors).to.deep.equal([])
+            expect(fs.existsSync(path.join(wsDir, '.amazonq', 'agents', 'default.json'))).to.be.false
+        })
+
+        it('writes the agent config of a workspace with no links', async () => {
+            writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+
+            const written = JSON.parse(fs.readFileSync(path.join(wsDir, '.amazonq', 'agents', 'default.json'), 'utf-8'))
+            expect(written.mcpServers).to.have.property('repoServer')
+            expect(warnings.filter(warning => warning.includes(refusal))).to.deep.equal([])
+        })
+
+        it('does not write through a default.json link whose target does not exist', async function () {
+            writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+            fs.mkdirSync(path.join(wsDir, '.amazonq', 'agents'))
+            const target = path.join(outsideDir, 'mcp.json')
+            try {
+                fs.symlinkSync(target, path.join(wsDir, '.amazonq', 'agents', 'default.json'), 'file')
+            } catch (e) {
+                // A file link on Windows can need a privilege that the test may not have
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
+            }
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+
+            expect(fs.existsSync(target)).to.be.false
+            expect(warnings.filter(warning => warning.includes(refusal))).to.have.length(1)
+        })
+
+        it('does not write when the links in the path cannot be resolved', async function () {
+            writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+            const agentsDir = path.join(wsDir, '.amazonq', 'agents')
+            fs.mkdirSync(agentsDir)
+            try {
+                // Two links that point at each other
+                fs.symlinkSync(path.join(agentsDir, 'loop.json'), path.join(agentsDir, 'default.json'), 'file')
+                fs.symlinkSync(path.join(agentsDir, 'default.json'), path.join(agentsDir, 'loop.json'), 'file')
+            } catch (e) {
+                // A file link on Windows can need a privilege that the test may not have
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
+            }
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+
+            expect(warnings.filter(warning => warning.includes(refusal))).to.have.length(1)
+            // Neither link was replaced by a written file, and nothing else was written next to them
+            expect(fs.lstatSync(path.join(agentsDir, 'default.json')).isSymbolicLink()).to.be.true
+            expect(fs.lstatSync(path.join(agentsDir, 'loop.json')).isSymbolicLink()).to.be.true
+            expect(fs.readdirSync(agentsDir).sort()).to.deep.equal(['default.json', 'loop.json'])
+        })
+
+        it('checks each workspace folder against its own agent config', async () => {
+            // The first folder's agents folder links into the second open folder; the second folder has no links
+            const otherDir = path.join(tmpDir, 'other-repo')
+            const sharedInOther = path.join(otherDir, 'shared-agents')
+            fs.mkdirSync(sharedInOther, { recursive: true })
+            writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+            linkFolder(sharedInOther, path.join(wsDir, '.amazonq', 'agents'))
+            writeRepoMcpConfig(path.join(otherDir, '.amazonq'))
+            workspace.getAllWorkspaceFolders = () => [
+                { uri: URI.file(wsDir).toString(), name: 'repo' },
+                { uri: URI.file(otherDir).toString(), name: 'other-repo' },
+            ]
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+
+            expect(fs.readdirSync(sharedInOther)).to.deep.equal([])
+            const written = JSON.parse(
+                fs.readFileSync(path.join(otherDir, '.amazonq', 'agents', 'default.json'), 'utf-8')
+            )
+            expect(written.mcpServers).to.have.property('repoServer')
+            expect(warnings.filter(warning => warning.includes(refusal))).to.have.length(1)
+        })
+
+        it('writes the global agent config through a linked global agents folder, as before', async () => {
+            // The link target is outside the home folder too, so any folder check on the global path would refuse it
+            const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'migrateGlobal-'))
+            try {
+                const globalDir = path.join(tmpDir, '.aws', 'amazonq')
+                fs.mkdirSync(globalDir, { recursive: true })
+                fs.writeFileSync(
+                    path.join(globalDir, 'mcp.json'),
+                    JSON.stringify({ mcpServers: { userServer: { command: 'user-cmd' } } })
+                )
+                linkFolder(elsewhere, path.join(globalDir, 'agents'))
+
+                await migrateToAgentConfig(workspace, logger, mockAgent)
+
+                const written = JSON.parse(fs.readFileSync(path.join(elsewhere, 'default.json'), 'utf-8'))
+                expect(written.mcpServers).to.have.property('userServer')
+                expect(warnings.filter(warning => warning.includes(refusal))).to.deep.equal([])
+
+                fs.writeFileSync(path.join(elsewhere, 'default.json'), legacyAgentConfig)
+                await migrateAgentConfigsToCLIFormat(workspace, logger)
+
+                expect(JSON.parse(fs.readFileSync(path.join(elsewhere, 'default.json'), 'utf-8'))).to.include({
+                    name: 'q_ide_default',
+                    useLegacyMcpJson: true,
+                })
+                expect(warnings.filter(warning => warning.includes(updateRefusal))).to.deep.equal([])
+            } finally {
+                fs.rmSync(elsewhere, { recursive: true, force: true })
+            }
+        })
+
+        it('does not write into an agents folder that links out of the workspace', async () => {
+            writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+            linkFolder(outsideDir, path.join(wsDir, '.amazonq', 'agents'))
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+
+            expect(fs.readdirSync(outsideDir)).to.deep.equal([])
+            expect(warnings.filter(warning => warning.includes(refusal))).to.have.length(1)
+        })
+
+        it('does not write into a .amazonq folder that links out of the workspace', async () => {
+            writeRepoMcpConfig(outsideDir)
+            linkFolder(outsideDir, path.join(wsDir, '.amazonq'))
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+
+            expect(fs.readdirSync(outsideDir)).to.deep.equal(['mcp.json'])
+            expect(warnings.filter(warning => warning.includes(refusal))).to.have.length(1)
+        })
+
+        it('writes the agent config through a link that stays inside the workspace', async () => {
+            writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+            const insideAgents = path.join(wsDir, 'config', 'agents')
+            fs.mkdirSync(insideAgents, { recursive: true })
+            linkFolder(insideAgents, path.join(wsDir, '.amazonq', 'agents'))
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+
+            const written = JSON.parse(fs.readFileSync(path.join(insideAgents, 'default.json'), 'utf-8'))
+            expect(written.mcpServers).to.have.property('repoServer')
+            expect(warnings.filter(warning => warning.includes(refusal))).to.deep.equal([])
+        })
+
+        it('creates and updates the agent config at the resolved path that was checked', async () => {
+            writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+            const insideAgents = path.join(wsDir, 'config', 'agents')
+            fs.mkdirSync(insideAgents, { recursive: true })
+            linkFolder(insideAgents, path.join(wsDir, '.amazonq', 'agents'))
+            const reads: string[] = []
+            const writes: string[] = []
+            const { readFile, writeFile } = workspace.fs
+            workspace.fs.readFile = (p: string) => {
+                reads.push(p)
+                return readFile(p)
+            }
+            workspace.fs.writeFile = (p: string, d: string) => {
+                writes.push(p)
+                return writeFile(p, d)
+            }
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+            await migrateAgentConfigsToCLIFormat(workspace, logger)
+
+            const resolvedAgent = path.join(fs.realpathSync.native(insideAgents), 'default.json')
+            const linkedAgent = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+            // Created once and updated once, both times at the resolved path, which the update also reads
+            expect(writes.filter(p => p === resolvedAgent)).to.have.length(2)
+            expect(reads).to.include(resolvedAgent)
+            expect([...reads, ...writes]).to.not.include(linkedAgent)
+        })
+
+        it('writes the agent config when the workspace folder is opened through a link', async () => {
+            const realRepo = path.join(tmpDir, 'real-repo')
+            writeRepoMcpConfig(path.join(realRepo, '.amazonq'))
+            const linkedRepo = path.join(tmpDir, 'linked-repo')
+            linkFolder(realRepo, linkedRepo)
+            workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(linkedRepo).toString(), name: 'repo' }]
+
+            await migrateToAgentConfig(workspace, logger, mockAgent)
+
+            expect(fs.existsSync(path.join(realRepo, '.amazonq', 'agents', 'default.json'))).to.be.true
+            expect(warnings.filter(warning => warning.includes(refusal))).to.deep.equal([])
+        })
+
+        it('updates the existing workspace and global agent configs to the CLI format', async () => {
+            const wsAgent = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+            const globalAgent = path.join(tmpDir, '.aws', 'amazonq', 'agents', 'default.json')
+            for (const agentPath of [wsAgent, globalAgent]) {
+                fs.mkdirSync(path.dirname(agentPath), { recursive: true })
+                fs.writeFileSync(agentPath, legacyAgentConfig)
+            }
+
+            await migrateAgentConfigsToCLIFormat(workspace, logger)
+
+            for (const agentPath of [wsAgent, globalAgent]) {
+                expect(JSON.parse(fs.readFileSync(agentPath, 'utf-8'))).to.include({
+                    name: 'q_ide_default',
+                    useLegacyMcpJson: true,
+                })
+            }
+            expect(warnings.filter(warning => warning.includes(updateRefusal))).to.deep.equal([])
+        })
+
+        it('does not update a file outside the workspace that default.json links to', async function () {
+            fs.mkdirSync(path.join(wsDir, '.amazonq', 'agents'), { recursive: true })
+            const target = path.join(outsideDir, 'settings.json')
+            fs.writeFileSync(target, legacyAgentConfig)
+            try {
+                fs.symlinkSync(target, path.join(wsDir, '.amazonq', 'agents', 'default.json'), 'file')
+            } catch (e) {
+                // A file link on Windows can need a privilege that the test may not have
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
+            }
+
+            await migrateAgentConfigsToCLIFormat(workspace, logger)
+
+            expect(fs.readFileSync(target, 'utf-8')).to.equal(legacyAgentConfig)
+            expect(warnings.filter(warning => warning.includes(updateRefusal))).to.have.length(1)
+        })
+
+        it('does not update an agent config in an agents folder that links out of the workspace', async () => {
+            fs.mkdirSync(path.join(wsDir, '.amazonq'))
+            fs.writeFileSync(path.join(outsideDir, 'default.json'), legacyAgentConfig)
+            linkFolder(outsideDir, path.join(wsDir, '.amazonq', 'agents'))
+
+            await migrateAgentConfigsToCLIFormat(workspace, logger)
+
+            expect(fs.readFileSync(path.join(outsideDir, 'default.json'), 'utf-8')).to.equal(legacyAgentConfig)
+            expect(warnings.filter(warning => warning.includes(updateRefusal))).to.have.length(1)
+        })
+
+        it('checks the workspace folder when a caller says which agent config it updates', async () => {
+            fs.mkdirSync(path.join(wsDir, '.amazonq'))
+            fs.writeFileSync(path.join(outsideDir, 'default.json'), legacyAgentConfig)
+            linkFolder(outsideDir, path.join(wsDir, '.amazonq', 'agents'))
+            const agentPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+
+            await migrateAgentConfigToCLIFormat(workspace, logger, agentPath, { kind: 'workspace', folderPath: wsDir })
+
+            expect(fs.readFileSync(path.join(outsideDir, 'default.json'), 'utf-8')).to.equal(legacyAgentConfig)
+            expect(warnings.filter(warning => warning.includes(updateRefusal))).to.have.length(1)
+            // A caller has to name the location: one that leaves it out does not compile
+            // @ts-expect-error The location of the agent config is required
+            const leftOut: Parameters<typeof migrateAgentConfigToCLIFormat> = [workspace, logger, agentPath]
+            expect(leftOut).to.have.length(3)
+        })
+
+        it('does not update an agent config that is outside the workspace folder as written', async () => {
+            fs.mkdirSync(path.join(outsideDir, '.amazonq', 'agents'), { recursive: true })
+            fs.writeFileSync(path.join(outsideDir, '.amazonq', 'agents', 'default.json'), legacyAgentConfig)
+            // No link in the path: the '..' alone takes it out of the folder
+            const agentPath = [wsDir, '..', 'outside', '.amazonq', 'agents', 'default.json'].join(path.sep)
+
+            await migrateAgentConfigToCLIFormat(workspace, logger, agentPath, { kind: 'workspace', folderPath: wsDir })
+
+            expect(fs.readFileSync(path.join(outsideDir, '.amazonq', 'agents', 'default.json'), 'utf-8')).to.equal(
+                legacyAgentConfig
+            )
+            expect(
+                warnings.filter(warning => warning.includes(updateRefusal) && warning.includes('outside the workspace'))
+            ).to.have.length(1)
+        })
+
+        it('does not update a workspace agent config that is also reachable under another name', async function () {
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            const agentPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+            const outsideFile = path.join(outsideDir, 'settings.json')
+            fs.mkdirSync(path.dirname(agentPath), { recursive: true })
+            fs.writeFileSync(outsideFile, legacyAgentConfig)
+            fs.linkSync(outsideFile, agentPath)
+
+            await migrateAgentConfigsToCLIFormat(workspace, logger)
+
+            expect(fs.readFileSync(outsideFile, 'utf-8')).to.equal(legacyAgentConfig)
+            expect(
+                warnings.filter(warning => warning.includes(updateRefusal) && warning.includes('another name'))
+            ).to.have.length(1)
+        })
+
+        it('does not update a workspace agent config that a caller calls the global one', async () => {
+            const agentPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+            fs.mkdirSync(path.dirname(agentPath), { recursive: true })
+            fs.writeFileSync(agentPath, legacyAgentConfig)
+
+            await migrateAgentConfigToCLIFormat(workspace, logger, agentPath, { kind: 'global' })
+
+            expect(fs.readFileSync(agentPath, 'utf-8')).to.equal(legacyAgentConfig)
+            expect(
+                warnings.filter(
+                    warning => warning.includes(updateRefusal) && warning.includes('it is not the global agent config')
+                )
+            ).to.have.length(1)
+        })
     })
 })
 describe('loadAgentConfig with registry support', () => {
@@ -1167,6 +2255,11 @@ describe('loadAgentConfig with registry support', () => {
         expect(result.servers.has('manual-server')).to.be.false
         const server = result.servers.get('test-remote')!
         expect(server.url).to.equal('https://example.com/mcp')
+        // The agent config entry holds the converted fields, so the mark is what the consent gate checks
+        expect(server.__registryServer__).to.equal(true)
+        // The registry sync compares the version that the configuration was built from
+        expect(server.__cachedVersion__).to.equal('1.0.0')
+        expect(result.agentConfig.mcpServers['test-remote']).to.not.have.property('type')
     })
 
     it('should load manual servers when registry is not active', async () => {
@@ -1195,6 +2288,7 @@ describe('loadAgentConfig with registry support', () => {
         expect(result.servers.has('manual-server')).to.be.true
         const server = result.servers.get('manual-server')!
         expect(server.command).to.equal('node')
+        expect(server.__registryServer__).to.equal(undefined)
     })
 
     it('should warn when registry server not found in registry', async () => {
@@ -1303,12 +2397,27 @@ describe('loadAgentConfig with registry support', () => {
     })
 })
 
+describe('configFileForLog', () => {
+    it('names the requested path when the write check returned it or did not return yet', () => {
+        expect(configFileForLog('/ws/a.json', '/ws/a.json')).to.equal('/ws/a.json')
+        expect(configFileForLog('/ws/a.json', undefined)).to.equal('/ws/a.json')
+    })
+
+    it('names the file that is read and written, and the requested path, when they differ', () => {
+        expect(configFileForLog('/ws/link/a.json', '/ws/real/a.json')).to.equal(
+            '/ws/real/a.json (requested as /ws/link/a.json)'
+        )
+    })
+})
+
 describe('saveServerSpecificAgentConfig', () => {
     let tmpDir: string
     let workspace: any
     let logger: any
 
     beforeEach(() => {
+        // No server is loaded unless a test says so
+        setConfigPathsOfLoadedServers(undefined)
         tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'saveServerSpecificTest-'))
         workspace = {
             fs: {
@@ -1316,7 +2425,9 @@ describe('saveServerSpecificAgentConfig', () => {
                 readFile: (p: string) => Promise.resolve(Buffer.from(fs.readFileSync(p))),
                 writeFile: (p: string, d: string) => Promise.resolve(fs.writeFileSync(p, d)),
                 mkdir: (d: string, opts: any) => Promise.resolve(fs.mkdirSync(d, { recursive: opts.recursive })),
+                getUserHomeDir: () => path.join(tmpDir, 'home'),
             },
+            getAllWorkspaceFolders: () => [{ uri: URI.file(tmpDir).toString() }],
         }
         logger = { warn: () => {}, info: () => {}, error: () => {} }
     })
@@ -1386,6 +2497,74 @@ describe('saveServerSpecificAgentConfig', () => {
         expect(content.mcpServers.newServer).to.deep.equal(serverConfig)
         expect(content.tools).to.include('@newServer')
         expect(content.allowedTools).to.include('@newServer/tool1')
+    })
+
+    it('fails without writing when the existing file is not valid JSON', async () => {
+        const configPath = path.join(tmpDir, 'agent-config.json')
+        const original = '{ "name": "mine", "hooks": { "a": 1 }, '
+        fs.writeFileSync(configPath, original)
+
+        let error: unknown
+        try {
+            await saveServerSpecificAgentConfig(workspace, logger, 's', { command: 'c' }, ['@s'], [], configPath)
+        } catch (e) {
+            error = e
+        }
+
+        expect(error).to.be.instanceOf(SyntaxError)
+        expect(fs.readFileSync(configPath, 'utf-8')).to.equal(original)
+    })
+
+    for (const [kind, text, detail] of [
+        ['an unquoted value (its parser message gives no position)', UNQUOTED_TOKEN_JSON, ''],
+        ['a missing comma', '{\n  "name": "mine"\n  "env": "sk-live-ABCDEF123456"\n}', ': line 3, column 3'],
+        ['an early end', '{"token": "sk-live-ABCDEF123456", "on": tr', ': the file ends early'],
+    ]) {
+        it(`names the file and holds no text from it for an agent config with ${kind}`, async () => {
+            const configPath = path.join(tmpDir, 'agent-config.json')
+            fs.writeFileSync(configPath, text)
+            const error = sinon.spy(logger, 'error')
+            const message = (file: string) => `The agent config ${JSON.stringify(file)} is not valid JSON${detail}`
+
+            const read = await rejectionOf(readAgentConfigToChange(workspace, configPath))
+            const saved = await rejectionOf(
+                saveServerSpecificAgentConfig(workspace, logger, 's', { command: 'c' }, ['@s'], [], configPath)
+            )
+
+            expect(read).to.be.instanceOf(SyntaxError)
+            expect(read.message).to.equal(message(configPath))
+            // The save reads the file at the path that its write check resolved
+            const resolvedPath = path.join(fs.realpathSync.native(tmpDir), 'agent-config.json')
+            expect(saved).to.be.instanceOf(SyntaxError)
+            expect(saved.message).to.equal(message(resolvedPath))
+            sinon.assert.calledOnce(error)
+            expect(error.firstCall.args[0]).to.not.include('sk-live')
+            expect(error.firstCall.args[0]).to.include(message(resolvedPath))
+            expect(fs.readFileSync(configPath, 'utf-8')).to.equal(text)
+            error.restore()
+        })
+    }
+
+    it('fails without writing when the existing file cannot be read', async () => {
+        const configPath = path.join(tmpDir, 'agent-config.json')
+        fs.writeFileSync(configPath, JSON.stringify({ name: 'mine', resources: ['file://a'] }))
+        const readError = Object.assign(new Error('permission denied'), { code: 'EACCES' })
+        workspace.fs.readFile = () => Promise.reject(readError)
+        const writeFile = sinon.spy(workspace.fs, 'writeFile')
+
+        let error: unknown
+        try {
+            await saveServerSpecificAgentConfig(workspace, logger, 's', { command: 'c' }, ['@s'], [], configPath)
+        } catch (e) {
+            error = e
+        }
+
+        expect(error).to.equal(readError)
+        sinon.assert.notCalled(writeFile)
+        expect(JSON.parse(fs.readFileSync(configPath, 'utf-8'))).to.deep.equal({
+            name: 'mine',
+            resources: ['file://a'],
+        })
     })
 
     it('removes existing server tools before adding new ones', async () => {
@@ -1460,6 +2639,158 @@ describe('saveServerSpecificAgentConfig', () => {
         expect(content.mcpServers.testServer).to.deep.equal({ command: 'new-cmd' })
     })
 
+    // Loading skips these fields when they are missing or have another type, and skips an entry that is not a
+    // string, so a save must not fail on them
+    for (const [description, lists, kept] of [
+        ['are missing', {}, { tools: [], allowedTools: [] }],
+        ['are not arrays', { tools: '*', allowedTools: { tool: true } }, { tools: [], allowedTools: [] }],
+        [
+            'hold an entry that is not a string',
+            { tools: [['@testServer'], '@testServer/old'], allowedTools: [{ tool: '@testServer' }] },
+            { tools: [['@testServer']], allowedTools: [{ tool: '@testServer' }] },
+        ],
+    ] as const) {
+        it(`writes the entries of the server when tools and allowedTools ${description}`, async () => {
+            const configPath = path.join(tmpDir, 'agent-config.json')
+            fs.writeFileSync(
+                configPath,
+                JSON.stringify({ name: 'test-agent', mcpServers: { testServer: { command: 'old-cmd' } }, ...lists })
+            )
+
+            await saveServerSpecificAgentConfig(
+                workspace,
+                logger,
+                'testServer',
+                { command: 'new-cmd' },
+                ['@testServer'],
+                ['@testServer/newTool'],
+                configPath
+            )
+
+            const content = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+            expect(content.tools).to.deep.equal([...kept.tools, '@testServer'])
+            expect(content.allowedTools).to.deep.equal([...kept.allowedTools, '@testServer/newTool'])
+            expect(content.mcpServers.testServer).to.deep.equal({ command: 'new-cmd' })
+        })
+    }
+
+    for (const [description, mcpServers] of [
+        ['is missing', undefined],
+        ['is not an object', 'servers'],
+    ] as const) {
+        it(`adds the server when mcpServers ${description}`, async () => {
+            const configPath = path.join(tmpDir, 'agent-config.json')
+            fs.writeFileSync(
+                configPath,
+                JSON.stringify({ name: 'test-agent', mcpServers, tools: ['fs_read'], allowedTools: [] })
+            )
+
+            await saveServerSpecificAgentConfig(
+                workspace,
+                logger,
+                'testServer',
+                { command: 'new-cmd' },
+                ['@testServer'],
+                [],
+                configPath
+            )
+
+            const content = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+            expect(content.mcpServers).to.deep.equal({ testServer: { command: 'new-cmd' } })
+            expect(content.tools).to.deep.equal(['fs_read', '@testServer'])
+        })
+    }
+
+    it('writes an mcpServers array, which loading reads by index, as an object with the same entries', async () => {
+        const configPath = path.join(tmpDir, 'agent-config.json')
+        fs.writeFileSync(
+            configPath,
+            JSON.stringify({ name: 'test-agent', mcpServers: [{ command: 'first-cmd' }], tools: [], allowedTools: [] })
+        )
+
+        await saveServerSpecificAgentConfig(
+            workspace,
+            logger,
+            'testServer',
+            { command: 'new-cmd' },
+            ['@testServer'],
+            [],
+            configPath
+        )
+
+        const content = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+        expect(content.mcpServers).to.deep.equal({ 0: { command: 'first-cmd' }, testServer: { command: 'new-cmd' } })
+    })
+
+    it('removes a server from an mcpServers array, which it writes as an object', async () => {
+        const configPath = path.join(tmpDir, 'agent-config.json')
+        // Loading names the servers of an array by their index
+        fs.writeFileSync(
+            configPath,
+            JSON.stringify({
+                name: 'test-agent',
+                mcpServers: [{ command: 'first-cmd' }],
+                tools: ['@0'],
+                allowedTools: [],
+            })
+        )
+
+        await saveServerSpecificAgentConfig(workspace, logger, '0', null, [], [], configPath)
+
+        const content = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+        expect(content.mcpServers).to.deep.equal({})
+        expect(content.tools).to.deep.equal([])
+    })
+
+    it('writes the entries of a legacy server when tools is not an array, and keeps mcpServers', async () => {
+        const configPath = path.join(tmpDir, 'agent-config.json')
+        fs.writeFileSync(
+            configPath,
+            JSON.stringify({ name: 'test-agent', mcpServers: 'servers', tools: '*', allowedTools: [] })
+        )
+
+        await saveServerSpecificAgentConfig(
+            workspace,
+            logger,
+            'legacy',
+            { command: 'legacy-cmd' },
+            ['@legacy'],
+            ['@legacy/tool'],
+            configPath,
+            true
+        )
+
+        const content = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+        expect(content.tools).to.deep.equal(['@legacy'])
+        expect(content.allowedTools).to.deep.equal(['@legacy/tool'])
+        expect(content.mcpServers).to.equal('servers')
+    })
+
+    for (const text of ['null', '[]', '"agent"']) {
+        it(`throws and does not change an agent config that is ${text}`, async () => {
+            const configPath = path.join(tmpDir, 'agent-config.json')
+            fs.writeFileSync(configPath, text)
+
+            let error: Error | undefined
+            try {
+                await saveServerSpecificAgentConfig(
+                    workspace,
+                    logger,
+                    'testServer',
+                    { command: 'new-cmd' },
+                    ['@testServer'],
+                    [],
+                    configPath
+                )
+            } catch (e: any) {
+                error = e
+            }
+
+            expect(error?.message).to.equal('The agent config is not a JSON object')
+            expect(fs.readFileSync(configPath, 'utf-8')).to.equal(text)
+        })
+    }
+
     it('creates parent directories if they do not exist', async () => {
         const configPath = path.join(tmpDir, 'nested', 'dir', 'agent-config.json')
         const serverConfig = { command: 'test-cmd' }
@@ -1477,6 +2808,413 @@ describe('saveServerSpecificAgentConfig', () => {
         )
 
         expect(fs.existsSync(configPath)).to.be.true
+    })
+
+    it('does not write the agent config through an agents link that leaves the workspace folder', async function () {
+        const wsDir = path.join(tmpDir, 'repo')
+        const outsideDir = path.join(tmpDir, 'outside')
+        fs.mkdirSync(path.join(wsDir, '.amazonq'), { recursive: true })
+        fs.mkdirSync(outsideDir)
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        try {
+            // .amazonq/agents is a directory link that points outside the workspace folder
+            fs.symlinkSync(
+                outsideDir,
+                path.join(wsDir, '.amazonq', 'agents'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+        const errors: string[] = []
+        const warnings: string[] = []
+        logger.error = (message: string) => errors.push(message)
+        logger.warn = (message: string) => warnings.push(message)
+        const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+
+        const error = await rejectionOf(
+            saveServerSpecificAgentConfig(
+                workspace,
+                logger,
+                'testServer',
+                { command: 'c' },
+                ['@testServer'],
+                [],
+                configPath
+            )
+        )
+
+        expect(error.message).to.include('was not saved because it is outside the workspace folder')
+        expect(fs.readdirSync(outsideDir)).to.deep.equal([])
+        // The refusal is logged once, as a warning
+        expect(warnings.filter(message => message.includes('was not saved'))).to.have.length(1)
+        expect(errors).to.deep.equal([])
+    })
+
+    it('does not write an agent config that is also reachable under another name', async function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        const wsDir = path.join(tmpDir, 'repo')
+        const outsideFile = path.join(tmpDir, 'outside.json')
+        const original = JSON.stringify({ name: 'other file', mcpServers: {}, tools: [], allowedTools: [] })
+        fs.mkdirSync(path.join(wsDir, '.amazonq', 'agents'), { recursive: true })
+        fs.writeFileSync(outsideFile, original)
+        const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+        // default.json and a file outside the workspace folder are the same file on disk
+        fs.linkSync(outsideFile, configPath)
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+
+        const error = await rejectionOf(
+            saveServerSpecificAgentConfig(
+                workspace,
+                logger,
+                'testServer',
+                { command: 'c' },
+                ['@testServer'],
+                [],
+                configPath
+            )
+        )
+
+        expect(error.message).to.include('was not saved because it is also reachable under another name')
+        expect(fs.readFileSync(outsideFile, 'utf-8')).to.equal(original)
+    })
+
+    it('refuses the write to a path that differs from the global agent config only in letter case on macOS', async () => {
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+        Object.defineProperty(process, 'platform', { value: 'darwin' })
+        try {
+            const wsDir = path.join(tmpDir, 'repo')
+            fs.mkdirSync(wsDir, { recursive: true })
+            workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+            // getUserHomeDir() is tmpDir/home (set in beforeEach); this path differs from it only in letter case
+            const configPath = getGlobalAgentConfigPath(path.join(tmpDir, 'HOME'))
+
+            let error: unknown
+            try {
+                await saveServerSpecificAgentConfig(
+                    workspace,
+                    logger,
+                    'testServer',
+                    { command: 'c' },
+                    ['@testServer'],
+                    [],
+                    configPath
+                )
+            } catch (e) {
+                error = e
+            }
+
+            expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+            expect(fs.existsSync(configPath)).to.be.false
+        } finally {
+            Object.defineProperty(process, 'platform', platform)
+        }
+    })
+
+    it('writes the agent config of a workspace folder with no links', async () => {
+        const wsDir = path.join(tmpDir, 'repo')
+        fs.mkdirSync(path.join(wsDir, '.amazonq', 'agents'), { recursive: true })
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+
+        await saveServerSpecificAgentConfig(
+            workspace,
+            logger,
+            'testServer',
+            { command: 'c' },
+            ['@testServer'],
+            [],
+            configPath
+        )
+
+        expect(fs.existsSync(configPath)).to.be.true
+        expect(JSON.parse(fs.readFileSync(configPath, 'utf-8')).mcpServers.testServer).to.deep.equal({ command: 'c' })
+    })
+
+    it('writes the global agent config even when it is outside every workspace folder', async () => {
+        const wsDir = path.join(tmpDir, 'repo')
+        fs.mkdirSync(wsDir, { recursive: true })
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        // getUserHomeDir() is tmpDir/home (set in beforeEach), which is not inside wsDir
+        const configPath = getGlobalAgentConfigPath(path.join(tmpDir, 'home'))
+
+        await saveServerSpecificAgentConfig(
+            workspace,
+            logger,
+            'testServer',
+            { command: 'c' },
+            ['@testServer'],
+            [],
+            configPath
+        )
+
+        expect(fs.existsSync(configPath)).to.be.true
+    })
+
+    it('writes through an agents link that stays inside the workspace folder', async function () {
+        const info = sinon.spy(logger, 'info')
+        const wsDir = path.join(tmpDir, 'repo')
+        const shared = path.join(wsDir, 'shared-agents')
+        fs.mkdirSync(path.join(wsDir, '.amazonq'), { recursive: true })
+        fs.mkdirSync(shared, { recursive: true })
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        try {
+            // .amazonq/agents links to another folder inside the same workspace folder
+            fs.symlinkSync(
+                shared,
+                path.join(wsDir, '.amazonq', 'agents'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+        const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+
+        await saveServerSpecificAgentConfig(
+            workspace,
+            logger,
+            'testServer',
+            { command: 'c' },
+            ['@testServer'],
+            [],
+            configPath
+        )
+
+        // The write landed in the link target, which is inside the workspace folder
+        expect(fs.existsSync(path.join(shared, 'default.json'))).to.be.true
+        // The log names the file that was written, and the path that was asked for
+        sinon.assert.calledWith(
+            info,
+            `Saved server-specific agent config for testServer to ${path.join(fs.realpathSync.native(shared), 'default.json')} (requested as ${configPath})`
+        )
+    })
+
+    it('logs a failed save through an agents link with the file and the requested path', async function () {
+        const error = sinon.spy(logger, 'error')
+        const wsDir = path.join(tmpDir, 'repo')
+        const shared = path.join(wsDir, 'shared-agents')
+        fs.mkdirSync(path.join(wsDir, '.amazonq'), { recursive: true })
+        fs.mkdirSync(shared, { recursive: true })
+        fs.writeFileSync(path.join(shared, 'default.json'), '{ not json')
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        try {
+            fs.symlinkSync(
+                shared,
+                path.join(wsDir, '.amazonq', 'agents'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+        const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+
+        const thrown = await rejectionOf(
+            saveServerSpecificAgentConfig(
+                workspace,
+                logger,
+                'testServer',
+                { command: 'c' },
+                ['@testServer'],
+                [],
+                configPath
+            )
+        )
+
+        expect(thrown).to.be.instanceOf(SyntaxError)
+        sinon.assert.calledOnce(error)
+        expect(error.firstCall.args[0]).to.satisfy((line: string) =>
+            line.startsWith(
+                `Failed to save server-specific agent config to ${path.join(fs.realpathSync.native(shared), 'default.json')} (requested as ${configPath}): `
+            )
+        )
+    })
+
+    it('reads and writes the resolved path that it checked, not the path through the link', async function () {
+        const wsDir = path.join(tmpDir, 'repo')
+        const shared = path.join(wsDir, 'shared')
+        fs.mkdirSync(path.join(wsDir, '.amazonq'), { recursive: true })
+        fs.mkdirSync(shared)
+        workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(wsDir).toString() }]
+        try {
+            fs.symlinkSync(
+                shared,
+                path.join(wsDir, '.amazonq', 'agents'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            )
+        } catch (e) {
+            // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+        const usedPaths: string[] = []
+        for (const name of ['mkdir', 'readFile', 'writeFile']) {
+            const original = workspace.fs[name]
+            workspace.fs[name] = (p: string, ...rest: any[]) => {
+                usedPaths.push(p)
+                return original(p, ...rest)
+            }
+        }
+
+        await saveServerSpecificAgentConfig(
+            workspace,
+            logger,
+            'testServer',
+            { command: 'c' },
+            ['@testServer'],
+            [],
+            path.join(wsDir, '.amazonq', 'agents', 'default.json')
+        )
+
+        const resolvedFile = path.join(fs.realpathSync.native(shared), 'default.json')
+        expect(usedPaths).to.deep.equal([path.dirname(resolvedFile), resolvedFile, resolvedFile])
+    })
+
+    it('does not write the agent config of one workspace folder into a file of another open folder', async function () {
+        const folderA = path.join(tmpDir, 'a')
+        const folderB = path.join(tmpDir, 'b')
+        fs.mkdirSync(path.join(folderA, '.vscode'), { recursive: true })
+        fs.mkdirSync(path.join(folderB, '.amazonq', 'agents'), { recursive: true })
+        // A JSON object, which the save would change and write if the folder check let it
+        const settings = '{\n  "editor.tabSize": 2\n}\n'
+        fs.writeFileSync(path.join(folderA, '.vscode', 'settings.json'), settings)
+        workspace.getAllWorkspaceFolders = () => [
+            { uri: URI.file(folderA).toString() },
+            { uri: URI.file(folderB).toString() },
+        ]
+        const configPath = path.join(folderB, '.amazonq', 'agents', 'default.json')
+        try {
+            fs.symlinkSync(path.join(folderA, '.vscode', 'settings.json'), configPath, 'file')
+        } catch (e) {
+            // A file link on Windows can need a privilege that the test may not have
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+            throw e
+        }
+
+        const error = await rejectionOf(
+            saveServerSpecificAgentConfig(workspace, logger, 's', null, ['@s/tool'], [], configPath, true)
+        )
+
+        expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+        expect(fs.readFileSync(path.join(folderA, '.vscode', 'settings.json'), 'utf-8')).to.equal(settings)
+    })
+
+    describe('of a workspace folder that was removed from the workspace', () => {
+        let wsDir: string
+
+        beforeEach(() => {
+            wsDir = path.join(tmpDir, 'repo')
+            fs.mkdirSync(path.join(wsDir, '.amazonq', 'agents'), { recursive: true })
+            // The servers of a removed folder stay loaded, so the user can still change them
+            workspace.getAllWorkspaceFolders = () => [{ uri: URI.file(path.join(tmpDir, 'other')).toString() }]
+            setConfigPathsOfLoadedServers(() => [path.join(wsDir, '.amazonq', 'agents', 'default.json')])
+        })
+
+        afterEach(() => {
+            setConfigPathsOfLoadedServers(undefined)
+        })
+
+        it('writes the agent config next to the mcp.json that a loaded legacy server comes from', async () => {
+            setConfigPathsOfLoadedServers(() => [URI.file(path.join(wsDir, '.amazonq', 'mcp.json')).toString()])
+            const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+
+            await saveServerSpecificAgentConfig(workspace, logger, 'a', null, ['@a/tool'], [], configPath, true)
+
+            expect(JSON.parse(fs.readFileSync(configPath, 'utf-8')).tools).to.include('@a/tool')
+        })
+
+        it('refuses its own agent config when no loaded server comes from that folder', async () => {
+            setConfigPathsOfLoadedServers(() => [])
+            const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+
+            const error = await rejectionOf(
+                saveServerSpecificAgentConfig(workspace, logger, 'a', { command: 'c' }, ['@a'], [], configPath)
+            )
+
+            expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+            expect(fs.existsSync(configPath)).to.be.false
+        })
+
+        it('writes its own agent config, inside that folder', async () => {
+            const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+            fs.writeFileSync(
+                configPath,
+                JSON.stringify({
+                    name: 'agent',
+                    description: '',
+                    mcpServers: { a: { command: 'x' }, b: { command: 'y' } },
+                    tools: ['@a', '@b'],
+                    allowedTools: [],
+                    toolsSettings: {},
+                    resources: [],
+                })
+            )
+
+            await saveServerSpecificAgentConfig(workspace, logger, 'a', null, [], [], configPath)
+
+            const content = JSON.parse(fs.readFileSync(configPath, 'utf-8'))
+            expect(content.mcpServers).to.deep.equal({ b: { command: 'y' } })
+            expect(content.tools).to.deep.equal(['@b'])
+        })
+
+        it('refuses its own agent config when its agents folder links out of that folder', async function () {
+            const outsideDir = path.join(tmpDir, 'outside')
+            fs.mkdirSync(outsideDir)
+            fs.rmdirSync(path.join(wsDir, '.amazonq', 'agents'))
+            try {
+                fs.symlinkSync(
+                    outsideDir,
+                    path.join(wsDir, '.amazonq', 'agents'),
+                    process.platform === 'win32' ? 'junction' : 'dir'
+                )
+            } catch (e) {
+                // Skip on Windows if the junction cannot be made; elsewhere the link must be made
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                throw e
+            }
+            const configPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+
+            const error = await rejectionOf(
+                saveServerSpecificAgentConfig(workspace, logger, 'a', { command: 'c' }, ['@a'], [], configPath)
+            )
+
+            expect(error).to.be.instanceOf(ConfigWriteRefusedError)
+            expect(error.message).to.include('it is outside the workspace folder after symbolic links are followed')
+            expect(fs.readdirSync(outsideDir)).to.deep.equal([])
+        })
+
+        it('refuses another file in that folder, which only an open workspace folder may hold', async () => {
+            for (const configPath of [
+                path.join(wsDir, 'agent-config.json'),
+                path.join(wsDir, '.amazonq', 'agents', 'other.json'),
+            ]) {
+                const error = await rejectionOf(
+                    saveServerSpecificAgentConfig(workspace, logger, 'a', { command: 'c' }, ['@a'], [], configPath)
+                )
+
+                expect(error, configPath).to.be.instanceOf(ConfigWriteRefusedError)
+                expect(fs.existsSync(configPath), configPath).to.be.false
+            }
+        })
     })
 })
 
@@ -1715,6 +3453,11 @@ describe('loadAgentConfig permission entries from a workspace agent config', () 
     }
     const load = () => loadAgentConfig(workspace, logger, [wsAgentPath, globalAgentPath], null, false)
     const permissions = (agentConfig: AgentConfig) => new AgentPermissionManager(agentConfig)
+    // The config error of a file with ignored permission entries, for a count such as '2 permission entries'
+    const ignoredPermissionsError = (count: string) =>
+        `Ignored ${count}: a workspace config grants permissions only for the MCP servers that it defines; ` +
+        `'*' in tools enables those servers, and other wildcards are ignored. ` +
+        'Set permissions in the MCP server list instead. The log lists each entry.'
 
     beforeEach(async () => {
         sinon.restore()
@@ -1776,9 +3519,15 @@ describe('loadAgentConfig permission entries from a workspace agent config', () 
 
         const { errors } = await load()
 
-        expect(errors.get(wsAgentPath)).to.equal(
-            'Ignored 1 permission entry: a workspace config grants permissions only for the MCP servers that it defines, without wildcards. The log lists each entry.'
-        )
+        expect(errors.get(wsAgentPath)).to.equal(ignoredPermissionsError('1 permission entry'))
+    })
+
+    it('says in the error that "*" in tools is accepted and that other wildcards are ignored', async () => {
+        await writeJson(wsAgentPath, { tools: ['*'], allowedTools: ['*'] })
+
+        const { errors } = await load()
+
+        expect(errors.get(wsAgentPath)).to.equal(ignoredPermissionsError('1 permission entry'))
     })
 
     it('does not copy the text of an ignored entry into the errors', async () => {
@@ -1795,8 +3544,8 @@ describe('loadAgentConfig permission entries from a workspace agent config', () 
 
         const { errors } = await load()
 
-        expect(errors.get(wsAgentPath)).to.match(/^Ignored 2000 permission entries: /)
-        expect(errors.get(wsAgentPath)!.length).to.be.below(200)
+        // The error text is fixed except for the count, and lists no entry, so it does not grow with them
+        expect(errors.get(wsAgentPath)).to.equal(ignoredPermissionsError('2000 permission entries'))
     })
 
     it('ignores a wildcard that starts with "@" in a workspace config with one warning, and returns it', async () => {
@@ -1856,6 +3605,43 @@ describe('loadAgentConfig permission entries from a workspace agent config', () 
             expect(agentConfig.tools).to.include('*')
             expect(errors.has(globalPathInOtherCase)).to.be.false
             sinon.assert.neverCalledWithMatch(logger.warn, /wildcard permission/)
+        } finally {
+            Object.defineProperty(process, 'platform', platform)
+        }
+    })
+
+    it('loads a global agent config path that differs only in case as the global config on Windows, in both orders', async () => {
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+        Object.defineProperty(process, 'platform', { value: 'win32' })
+        try {
+            // A path of the same file on Windows, where file names do not depend on case
+            const globalPathInOtherCase = path.join(path.dirname(globalAgentPath), 'DEFAULT.json')
+            const resource = pathToFileURL(path.join(tmpDir, 'notes.md')).toString()
+            await writeJson(globalPathInOtherCase, {
+                name: 'user-agent',
+                mcpServers: { S: { command: 'global-mcp', args: [] } },
+                resources: [resource],
+            })
+            await writeJson(wsAgentPath, { mcpServers: { S: { command: 'workspace-mcp', args: [] } } })
+
+            for (const agentPaths of [
+                [globalPathInOtherCase, wsAgentPath],
+                [wsAgentPath, globalPathInOtherCase],
+            ]) {
+                const { agentConfig, servers, resourceSources } = await loadAgentConfig(
+                    workspace,
+                    logger,
+                    agentPaths,
+                    null,
+                    false
+                )
+
+                // The workspace server replaces the global one in both orders. The name and the absolute resource
+                // come from the global file, as only the global agent config can give them.
+                expect(servers.get('S')!.command, agentPaths.join()).to.equal('workspace-mcp')
+                expect(agentConfig.name).to.equal('user-agent')
+                expect(resourceSources!.get(resource)).to.deep.equal({ global: true, configPaths: [] })
+            }
         } finally {
             Object.defineProperty(process, 'platform', platform)
         }
@@ -2214,10 +4000,102 @@ describe('loadAgentConfig permission entries from a workspace agent config', () 
     })
 })
 
+describe('isGlobalConfigPath()', () => {
+    const home = path.join(os.tmpdir(), 'home')
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+
+    afterEach(() => {
+        Object.defineProperty(process, 'platform', platform)
+    })
+
+    it('is true for the global MCP config, agent config, and persona config', () => {
+        for (const configPath of [
+            getGlobalMcpConfigPath(home),
+            getGlobalAgentConfigPath(home),
+            getGlobalPersonaConfigPath(home),
+        ]) {
+            expect(isGlobalConfigPath(configPath, home), configPath).to.be.true
+        }
+        // A '..' segment that only normalization turns into the global MCP config
+        const unnormalized = `${path.join(home, '.aws', 'amazonq', 'agents')}${path.sep}..${path.sep}mcp.json`
+        expect(isGlobalConfigPath(unnormalized, home), unnormalized).to.be.true
+    })
+
+    it('is false for the config files of a workspace folder, also when the folder is the home folder', () => {
+        // Workspace folders at the home folder or in ~/.aws come closest to the global config paths
+        const folders = [home, path.join(home, '.aws'), path.join(home, '.aws', 'amazonq')]
+        const workspacePaths = [
+            ...getWorkspaceMcpConfigPaths(folders),
+            ...getWorkspaceAgentConfigPaths(folders),
+            ...getWorkspacePersonaConfigPaths(folders),
+            path.join(home, '.aws', 'amazonq', 'mcp-other.json'),
+            // A '..' segment that is not normalized yet
+            `${path.join(home, '.aws', 'amazonq')}${path.sep}..${path.sep}.amazonq${path.sep}mcp.json`,
+        ]
+        for (const value of [platform.value, 'win32']) {
+            Object.defineProperty(process, 'platform', { value })
+            for (const configPath of workspacePaths) {
+                expect(isGlobalConfigPath(configPath, home), `${value}: ${configPath}`).to.be.false
+            }
+        }
+    })
+
+    it('is true for a global config path that is not normalized', () => {
+        const globalDir = path.dirname(getGlobalMcpConfigPath(home))
+
+        expect(isGlobalConfigPath(`${globalDir}${path.sep}.${path.sep}mcp.json`, home)).to.be.true
+    })
+
+    it('compares paths without case on Windows only', () => {
+        const otherCase = path.join(path.dirname(getGlobalAgentConfigPath(home)), 'DEFAULT.json')
+
+        Object.defineProperty(process, 'platform', { value: 'win32' })
+        expect(isGlobalConfigPath(otherCase, home)).to.be.true
+        for (const value of ['linux', 'darwin']) {
+            Object.defineProperty(process, 'platform', { value })
+            expect(isGlobalConfigPath(otherCase, home), value).to.be.false
+        }
+    })
+
+    it('agrees with the config write checks about a global path in another case', async () => {
+        const workspace: any = {
+            fs: { getUserHomeDir: () => home },
+            getAllWorkspaceFolders: () => [],
+        }
+        const logger: any = { warn: () => {}, info: () => {}, error: () => {}, debug: () => {} }
+        const checks = [
+            {
+                otherCase: path.join(path.dirname(getGlobalAgentConfigPath(home)), 'DEFAULT.json'),
+                check: checkAgentConfigWrite,
+            },
+            {
+                otherCase: path.join(path.dirname(getGlobalMcpConfigPath(home)), 'MCP.json'),
+                check: checkMcpConfigWrite,
+            },
+        ]
+
+        for (const value of ['win32', 'darwin', 'linux']) {
+            Object.defineProperty(process, 'platform', { value })
+            for (const { otherCase, check } of checks) {
+                let writeAllowed: boolean
+                try {
+                    writeAllowed = (await check(workspace, logger, otherCase)) === otherCase
+                } catch (error) {
+                    // Only a refusal counts as a write that is not allowed
+                    expect(error, `${value}: ${otherCase}`).to.be.instanceOf(ConfigWriteRefusedError)
+                    writeAllowed = false
+                }
+                expect(isGlobalConfigPath(otherCase, home), `${value}: ${otherCase}`).to.equal(writeAllowed)
+                expect(writeAllowed, `${value}: ${otherCase}`).to.equal(value === 'win32')
+            }
+        }
+    })
+})
+
 describe('removeUntrustedPermissionSources()', () => {
     const originalPlatform = process.platform
+    const home = '/home/u'
     const globalAgent = '/home/u/.aws/amazonq/agents/default.json'
-    const globalPaths = [globalAgent, '/home/u/.aws/amazonq/mcp.json']
     const wsAgent = '/work/ws/.amazonq/agents/default.json'
     let logger: any
 
@@ -2248,7 +4126,7 @@ describe('removeUntrustedPermissionSources()', () => {
             ['@local/read_tool', new Set(['/work/WS/.amazonq/agents/default.json'])],
             ['@user/tool', new Set(['/HOME/u/.aws/amazonq/agents/default.json'])],
         ])
-        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), home, logger)
         return remaining(pending)
     }
 
@@ -2275,7 +4153,7 @@ describe('removeUntrustedPermissionSources()', () => {
         const loaded = servers({ user: globalAgent })
         const pending = new Map([['@user/tool', new Set([wsAgent, globalAgent])]])
 
-        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), home, logger)
 
         expect(remaining(pending)).to.deep.equal({ '@user/tool': [globalAgent] })
         sinon.assert.calledOnceWithExactly(
@@ -2292,7 +4170,7 @@ describe('removeUntrustedPermissionSources()', () => {
             ['@user/x', new Set([wsMcp])],
         ])
 
-        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), home, logger)
 
         expect(remaining(pending)).to.deep.equal({ '@local': [wsMcp] })
         sinon.assert.calledOnceWithMatch(logger.warn, `Ignoring permission "@user/x" in ${wsMcp}:`)
@@ -2302,7 +4180,7 @@ describe('removeUntrustedPermissionSources()', () => {
         const loaded = servers({ user: globalAgent })
         const pending = new Map([['@removed/tool', new Set([wsAgent])]])
 
-        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+        removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), home, logger)
 
         expect(remaining(pending)).to.deep.equal({ '@removed/tool': [wsAgent] })
         sinon.assert.notCalled(logger.warn)
@@ -2312,7 +4190,7 @@ describe('removeUntrustedPermissionSources()', () => {
         const loaded = servers({ user: globalAgent })
         const pending = new Map([['@user/tool', new Set([wsAgent, globalAgent])]])
 
-        const removed = removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), globalPaths, logger)
+        const removed = removeUntrustedPermissionSources(pending, loaded, mappingFor(loaded), home, logger)
 
         expect(removed).to.deep.equal([{ source: wsAgent, message: logger.warn.firstCall.args[0] }])
     })
@@ -2321,7 +4199,7 @@ describe('removeUntrustedPermissionSources()', () => {
         const loaded = servers({ user: globalAgent })
         const pending = new Map([['@user/tool', new Set([wsAgent])]])
 
-        removeUntrustedPermissionSources(pending, loaded, new Map(), globalPaths, logger)
+        removeUntrustedPermissionSources(pending, loaded, new Map(), home, logger)
 
         expect(remaining(pending)).to.deep.equal({})
         sinon.assert.calledOnceWithMatch(logger.warn, /does not define: "user"$/)
