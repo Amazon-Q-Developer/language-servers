@@ -17,6 +17,7 @@ import {
     recordApproval,
     removeApproval,
     showHiddenCharacters,
+    showMarkdownValue,
 } from './mcpConsentStore'
 import type { MCPServerConfig } from './mcpTypes'
 
@@ -332,6 +333,20 @@ describe('mcpConsentStore', () => {
             const text = 'npx -y @scope/pkg --url https://example.com/?a=1&b=<2> Größe データ ✓'
 
             expect(showHiddenCharacters(text)).to.equal(text)
+        })
+    })
+
+    describe('showMarkdownValue', () => {
+        it('writes <, > and & as HTML entities, and hidden characters and the ( of ]( as escapes', () => {
+            const text = showMarkdownValue('a\u202e[b](https://example.com/c)<i>&amp;</i>\nd')
+
+            expect(text).to.equal('a\\u202e[b]\\u0028https://example.com/c)&lt;i&gt;&amp;amp;&lt;/i&gt;\\u000ad')
+        })
+
+        it('keeps other text as it is', () => {
+            const text = 'Server name "my server" already exists at C:\\Users\\me (a=1, b=2) Größe ✓'
+
+            expect(showMarkdownValue(text)).to.equal(text)
         })
     })
 

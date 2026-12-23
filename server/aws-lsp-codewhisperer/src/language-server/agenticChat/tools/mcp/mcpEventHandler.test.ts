@@ -682,16 +682,24 @@ describe('McpEventHandler error handling', () => {
                 expect(result.header.status.title).to.equal('disk busy')
             })
 
-            describe('link syntax in the reason that a form shows', () => {
-                // A folder path that a workspace can choose, with a right-to-left override and link syntax
-                const folder = '/fake/\u202e[Open](https://example.com/x)'
+            describe('link syntax and HTML in the error that a form shows', () => {
+                // A folder path that a workspace can choose, with a right-to-left override, link syntax and HTML
+                const folder = '/fake/\u202e[Open](https://example.com/x)<b>R&D</b>'
                 const refusal =
                     `The agent config "${folder}/.amazonq/agents/default.json" was not saved because it is ` +
                     'outside the workspace folder after symbolic links are followed'
-                const shownRefusal = refusal.replace('\u202e', '\\u202e').replace('](', ']\\u0028')
-                // The link syntax of the markdown renderer of Mynah UI (src/helper/marked.ts in aws/mynah-ui), which
-                // the chat client uses for the status title of a form: text that it shows as a link with that label
+                const shownRefusal = refusal
+                    .replace('\u202e', '\\u202e')
+                    .replace('](', ']\\u0028')
+                    .replace('<b>R&D</b>', '&lt;b&gt;R&amp;D&lt;/b&gt;')
+                // Mynah UI's link renderer (src/helper/marked.ts in aws/mynah-ui), which renders the status title of a
+                // form, shows a link only when the raw text of the link matches this pattern
                 const mynahLink = /\[(?:\[([^\]]+)\]|([^\]]+))\]\(([^)]+)\)/
+                function expectShownAsText(title: string) {
+                    expect(title).to.not.match(mynahLink)
+                    // No '<' is left to start an HTML tag
+                    expect(title).to.not.include('<')
+                }
 
                 it('shows the reason on the add form as text', async () => {
                     await setupServers(new Map(), {})
@@ -718,7 +726,35 @@ describe('McpEventHandler error handling', () => {
                         icon: 'cancel-circle',
                         status: 'error',
                     })
-                    expect(result.header.status.title).to.not.match(mynahLink)
+                    expectShownAsText(result.header.status.title)
+                })
+
+                it('shows a validation error on the add form as text', async () => {
+                    const name = '[Open](https://example.com/x)<b>'
+                    await setupServers(new Map([[name, { command: 'npx', disabled: false }]]), {
+                        [name]: McpServerStatus.ENABLED,
+                    })
+                    const addServer = sinon.stub(McpManager.instance, 'addServer').resolves()
+
+                    const result: any = await eventHandler.onMcpServerClick({
+                        id: 'save-mcp',
+                        optionsValues: {
+                            name,
+                            transport: 'stdio',
+                            command: 'npx',
+                            args: [],
+                            env_variables: [],
+                            timeout: '60',
+                            scope: 'workspace',
+                        },
+                    } as any)
+
+                    sinon.assert.notCalled(addServer)
+                    expect(result.id).to.equal('add-new-mcp')
+                    expect(result.header.status.title).to.equal(
+                        'Server name "[Open]\\u0028https://example.com/x)&lt;b&gt;" already exists'
+                    )
+                    expectShownAsText(result.header.status.title)
                 })
 
                 it('shows the reason on the edit form as text', async () => {
@@ -747,7 +783,7 @@ describe('McpEventHandler error handling', () => {
                     sinon.assert.notCalled(addServer)
                     expect(result.id).to.equal('edit-mcp')
                     expect(result.header.status.title).to.equal(shownRefusal)
-                    expect(result.header.status.title).to.not.match(mynahLink)
+                    expectShownAsText(result.header.status.title)
                 })
 
                 it('shows the reason on the registry edit form as text', async () => {
@@ -775,7 +811,7 @@ describe('McpEventHandler error handling', () => {
                     expect(result.id).to.equal('edit-mcp')
                     expect(result.isMcpRegistry).to.equal(true)
                     expect(result.header.status.title).to.equal(shownRefusal)
-                    expect(result.header.status.title).to.not.match(mynahLink)
+                    expectShownAsText(result.header.status.title)
                 })
             })
         })

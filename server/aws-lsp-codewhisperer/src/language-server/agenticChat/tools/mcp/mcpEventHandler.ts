@@ -40,6 +40,7 @@ import {
     formatServerConfigForReview,
     showConsentValue,
     showHiddenCharacters,
+    showMarkdownValue,
 } from './mcpConsentStore'
 import { codeSpan } from '../../textFormatting'
 import { TelemetryService } from '../../../../shared/telemetry/telemetryService'
@@ -1964,8 +1965,8 @@ export class McpEventHandler {
 
     /**
      * Tells the user why a delete, enable, disable, permission save or install did not change the server, with the
-     * text that Save shows on its form for any error. The notification shows that text as showConsentValue does, as
-     * the form does (see #formErrorStatus), so no text in it can form a VS Code notification link.
+     * text that Save shows on its form for any error. The notification shows that text as showConsentValue does, so no
+     * text in it can form a VS Code notification link.
      */
     async #showChangeError(error: unknown): Promise<void> {
         try {
@@ -2253,14 +2254,12 @@ export class McpEventHandler {
     }
 
     /**
-     * The status of an add or edit form that shows an error, such as why a Save did not go through. The chat client
-     * shows the status title as markdown, where '[label](target)' with an http or https target is a link that shows
-     * only the label, and the text can hold a folder path from the workspace, such as the path of a refused config
-     * write. The title shows the text as showConsentValue does, as the notification of #showChangeError does, so that
-     * no text in it can form a link.
+     * The status of an add or edit form that shows an error, such as why a Save did not go through. The text can hold a
+     * folder path from the workspace, such as the path of a refused config write, and the chat client renders the
+     * status title as markdown, so the title shows the text as showMarkdownValue does.
      */
     #formErrorStatus(error: string): { title: string; icon: string; status: Status } {
-        return { title: showConsentValue(error), icon: 'cancel-circle', status: 'error' }
+        return { title: showMarkdownValue(error), icon: 'cancel-circle', status: 'error' }
     }
 
     /**

@@ -124,11 +124,22 @@ export function showHiddenCharacters(text: string): string {
 /**
  * `text` as showHiddenCharacters shows it, with the '(' of each '](' also written as \u0028. VS Code shows
  * '[label](target)' in a notification message as a link that shows only the label, for an http, https, command or
- * file target. The chat client shows it in the status title of an MCP form as such a link too, for an http or https
- * target.
+ * file target.
  */
 export function showConsentValue(text: string): string {
     return showHiddenCharacters(text).replace(/\]\(/g, ']\\u0028')
+}
+
+/** The HTML entities that showMarkdownValue writes for <, > and & */
+const HTML_ENTITIES: Record<string, string> = { '<': '&lt;', '>': '&gt;', '&': '&amp;' }
+
+/**
+ * `text` as showConsentValue shows it, with <, > and & also written as &lt;, &gt; and &amp;. It is for text that the
+ * chat client renders as markdown, such as the status title of an MCP form. That renderer shows a bare URL as text, so
+ * with no '](' and no '<' left, no text in the result forms a link, and HTML in it shows as text.
+ */
+export function showMarkdownValue(text: string): string {
+    return showConsentValue(text).replace(/[<>&]/g, character => HTML_ENTITIES[character])
 }
 
 /**
