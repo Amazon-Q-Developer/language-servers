@@ -4,7 +4,6 @@ import {
     CommandValidation,
     ExplanatoryParams,
     InvokeOutput,
-    isPathApproved,
     isPathExactlyApproved,
     isSamePath,
     multiplyLinkedFileWarning,
@@ -18,11 +17,11 @@ import { CancellationError, processUtils, workspaceUtils } from '@aws/lsp-core'
 import { CancellationToken } from 'vscode-languageserver'
 import { ChildProcess, ChildProcessOptions } from '@aws/lsp-core/out/util/processUtils'
 // eslint-disable-next-line import/no-nodejs-modules
-import { isAbsolute, resolve, extname, join, parse } from 'path' // Safe to import on web since this is part of path-browserify
+import { isAbsolute, resolve, extname, join, parse, dirname, basename, win32 as win32Path } from 'path' // Safe to import on web since this is part of path-browserify
 import { Features } from '../../types'
 import { getWorkspaceFolderPaths } from '@aws/lsp-core/out/util/workspaceUtils'
 // eslint-disable-next-line import/no-nodejs-modules
-import { existsSync, statSync, lstatSync } from 'fs'
+import { existsSync, statSync, lstatSync, accessSync, realpathSync, constants as fsConstants } from 'fs'
 // eslint-disable-next-line import/no-nodejs-modules
 import { homedir } from 'os'
 import { parseBaseCommands } from '../utils/commandParser'
@@ -198,13 +197,250 @@ export function hasProgramInCwd(
     if (!isWindows || !cwd) {
         return false
     }
-    const extensions = new Set(
-        `${DEFAULT_PATHEXT};${pathExt ?? ''}`
-            .split(';')
-            .filter(ext => ext.length > 0)
-            .map(ext => ext.toLowerCase())
+    return windowsProgramExtensions(pathExt).some(ext => existsSync(join(cwd, name + ext)))
+}
+
+/** The extensions cmd.exe tries for a command name, in lower case */
+function windowsProgramExtensions(pathExt: string | undefined): string[] {
+    return [
+        ...new Set(
+            `${DEFAULT_PATHEXT};${pathExt ?? ''}`
+                .split(';')
+                .filter(ext => ext.length > 0)
+                .map(ext => ext.toLowerCase())
+        ),
+    ]
+}
+
+// The PATH bash uses when none is set
+const DEFAULT_BASH_PATH = '/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:.'
+
+// Read-only names that the shell runs itself, without looking at PATH
+const POSIX_SHELL_COMMANDS = new Set(['pwd', 'type'])
+const WINDOWS_SHELL_COMMANDS = new Set(['dir', 'type'])
+
+export interface ProgramOnPath {
+    /** The file the shell starts */
+    file: string
+    /** True when the PATH entry that holds it is relative or empty, so it is read against the cwd */
+    fromRelativeEntry: boolean
+}
+
+/**
+ * The program the shell starts for a command name, found the way the shell walks PATH: the first
+ * entry that holds an executable file of that name (bash), or a file of that name with a PATHEXT
+ * extension (cmd.exe, which looks in the cwd first; {@link hasProgramInCwd} checks that). A relative
+ * or empty entry is read against the cwd. Undefined when no entry holds one.
+ */
+export function findProgramOnPath(
+    name: string,
+    cwd: string | undefined,
+    isWindows: boolean = IS_WINDOWS_PLATFORM,
+    pathValue: string | undefined = process.env.PATH,
+    pathExt: string | undefined = process.env.PATHEXT
+): ProgramOnPath | undefined {
+    const fileNames = isWindows ? windowsProgramExtensions(pathExt).map(ext => name + ext) : [name]
+    for (const rawEntry of (pathValue ?? (isWindows ? '' : DEFAULT_BASH_PATH)).split(isWindows ? ';' : ':')) {
+        // cmd.exe drops quotes around an entry and skips an empty one; bash reads an empty one as the cwd
+        const entry = isWindows ? rawEntry.replace(/"/g, '') : rawEntry
+        if (isWindows && entry.length === 0) {
+            continue
+        }
+        // bash expands "~" at the start of an entry; for "~name" the folder is not known here
+        if (!isWindows && entry.startsWith('~') && entry !== '~' && !entry.startsWith('~/')) {
+            return { file: join(entry, name), fromRelativeEntry: true }
+        }
+        const isAbsoluteEntry = isWindows
+            ? /^(?:[a-zA-Z]:[\\/]|[\\/]{2})/.test(entry)
+            : entry.startsWith('/') || entry.startsWith('~')
+        const folder = isAbsoluteEntry
+            ? entry.startsWith('~')
+                ? join(homedir(), entry.slice(1))
+                : entry
+            : resolve(cwd ?? '.', entry)
+        for (const fileName of fileNames) {
+            const file = join(folder, fileName)
+            if (isProgramFile(file, isWindows)) {
+                return { file, fromRelativeEntry: !isAbsoluteEntry }
+            }
+        }
+    }
+    return undefined
+}
+
+/** True for a file the shell would start: not a folder, and on other systems than Windows, executable */
+function isProgramFile(file: string, isWindows: boolean): boolean {
+    try {
+        if (statSync(file).isDirectory()) {
+            return false
+        }
+        if (!isWindows) {
+            accessSync(file, fsConstants.X_OK)
+        }
+        return true
+    } catch {
+        return false
+    }
+}
+
+/**
+ * True when the shell would start a read-only command name from a relative PATH entry, or from a
+ * program in one of the folders (the workspace folders and the cwd), instead of the system's program.
+ * The folder of the program is checked as written and with its links followed. Names the shell runs
+ * itself are not looked up.
+ */
+export async function runsProgramFromFolders(
+    name: string,
+    cwd: string | undefined,
+    folders: string[],
+    isWindows: boolean = IS_WINDOWS_PLATFORM,
+    pathValue: string | undefined = process.env.PATH,
+    pathExt: string | undefined = process.env.PATHEXT
+): Promise<boolean> {
+    if ((isWindows ? WINDOWS_SHELL_COMMANDS : POSIX_SHELL_COMMANDS).has(name)) {
+        return false
+    }
+    const program = findProgramOnPath(name, cwd, isWindows, pathValue, pathExt)
+    if (!program) {
+        return false
+    }
+    if (program.fromRelativeEntry) {
+        return true
+    }
+    const places = [
+        program.file,
+        join(await resolveSymlinkAwarePath(dirname(program.file)), basename(program.file)),
+        await resolveSymlinkAwarePath(program.file),
+    ]
+    return places.some(place => workspaceUtils.isInWorkspace(folders, place))
+}
+
+/**
+ * True when an approval of the cwd covers a path argument: the cwd of this command was itself
+ * approved, and the argument is that folder or an entry directly in it. It does not cover folders
+ * below the cwd, or the same paths named from another cwd.
+ */
+export function isCoveredByApprovedCwd(
+    fullPath: string,
+    canonicalCwd: string | undefined,
+    approvedPaths: Map<string, Set<string>>
+): boolean {
+    return (
+        canonicalCwd !== undefined &&
+        isPathExactlyApproved(canonicalCwd, 'executeBash', approvedPaths) &&
+        (isSamePath(fullPath, canonicalCwd) || isSamePath(dirname(fullPath), canonicalCwd))
     )
-    return [...extensions].some(ext => existsSync(join(cwd, name + ext)))
+}
+
+/**
+ * True for a path argument in a folder or file that needs its own approval (needsExactApproval:
+ * .ssh, .aws, .kube, .netrc, ...) when that path was not itself approved, also inside the workspace
+ */
+export function needsOwnApproval(
+    candidate: string,
+    fullPath: string,
+    approvedPaths?: Map<string, Set<string>>
+): boolean {
+    return (
+        (needsExactApproval(candidate) || needsExactApproval(fullPath)) &&
+        !isPathExactlyApproved(fullPath, 'executeBash', approvedPaths)
+    )
+}
+
+/**
+ * True on Windows for a path with a short (8.3) name segment such as "SSH~1". Windows opens it as
+ * the long name (".ssh"), which the name checks would not see.
+ */
+export function hasShortNameSegment(
+    filePath: string,
+    isWindows: boolean = IS_WINDOWS_PLATFORM,
+    folders: string[] = []
+): boolean {
+    if (!isWindows) {
+        return false
+    }
+    // Segments of a folder that holds the path (a workspace folder) are as the IDE gave them
+    const comparable = (p: string) => p.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+    const target = comparable(filePath)
+    const holder = folders
+        .map(comparable)
+        .filter(folder => folder.length > 0 && (target === folder || target.startsWith(folder + '\\')))
+        .sort((a, b) => b.length - a.length)[0]
+    return filePath
+        .slice(holder?.length ?? 0)
+        .split(/[\\/]/)
+        .some(segment => /~\d/.test(segment))
+}
+
+/** The path with Windows short (8.3) names expanded, when it exists; otherwise the path */
+function withLongNames(filePath: string): string {
+    if (!IS_WINDOWS_PLATFORM) {
+        return filePath
+    }
+    try {
+        return realpathSync.native(filePath)
+    } catch {
+        return filePath
+    }
+}
+
+/**
+ * True when `folder` is, on disk, the same folder as `other` or a folder above it. Device and inode
+ * are compared, so another spelling of the same folder that is not a link (such as the macOS path
+ * /System/Volumes/Data/Users/<name> for /Users/<name>) still matches.
+ */
+export function isSameOrAboveOnDisk(folder: string, other: string): boolean {
+    const folderId = diskId(folder)
+    if (folderId === undefined) {
+        return false
+    }
+    for (let current = other; ; current = dirname(current)) {
+        if (diskId(current) === folderId) {
+            return true
+        }
+        if (dirname(current) === current) {
+            return false
+        }
+    }
+}
+
+function diskId(filePath: string): string | undefined {
+    try {
+        const stats = statSync(filePath, { bigint: true })
+        return stats.ino === BigInt(0) ? undefined : `${stats.dev}:${stats.ino}`
+    } catch {
+        return undefined
+    }
+}
+
+/**
+ * The full paths of the Windows programs validate starts: where.exe and cmd.exe in System32, so a
+ * where.bat or cmd.exe.bat in the server's folder or on PATH is not run. ComSpec is used only when it
+ * names a cmd.exe under SystemRoot.
+ */
+export function windowsSystemPrograms(env: NodeJS.ProcessEnv = process.env): {
+    system32: string
+    where: string
+    cmd: string
+} {
+    const systemRoot =
+        env.SystemRoot && /^[a-zA-Z]:[\\/]/.test(env.SystemRoot)
+            ? win32Path.normalize(env.SystemRoot).replace(/\\+$/, '')
+            : 'C:\\Windows'
+    const system32 = win32Path.join(systemRoot, 'System32')
+    const comSpec = env.ComSpec ? win32Path.normalize(env.ComSpec) : undefined
+    const cmd =
+        comSpec &&
+        win32Path.basename(comSpec).toLowerCase() === 'cmd.exe' &&
+        comSpec.toLowerCase().startsWith(systemRoot.toLowerCase() + '\\')
+            ? comSpec
+            : win32Path.join(system32, 'cmd.exe')
+    return { system32, where: win32Path.join(system32, 'where.exe'), cmd }
+}
+
+/** True for a command name made only of letters, digits, "_", "-" and ".", as cmd.exe built-in names are */
+export function isPlainCommandName(name: string): boolean {
+    return /^[A-Za-z0-9_.-]+$/.test(name)
 }
 
 /**
@@ -331,15 +567,21 @@ export class ExecuteBash {
             // Canonicalize the workspace folders once so every boundary check below
             // is symlink-aware: a workspace reached through a symlinked directory
             // (e.g. macOS /tmp -> /private/tmp) still compares correctly.
-            const canonicalWorkspaceFolders = await canonicalizeWorkspaceFolders(
-                getWorkspaceFolderPaths(this.workspace)
-            )
+            const workspaceFolderPaths = getWorkspaceFolderPaths(this.workspace)
+            const canonicalWorkspaceFolders = await canonicalizeWorkspaceFolders(workspaceFolderPaths)
+            // Short (8.3) names in the workspace folder paths themselves are as the IDE gave them
+            const knownFolders = [...workspaceFolderPaths, ...canonicalWorkspaceFolders]
             // The cwd, when running in it needs approval. An approval of an out-of-workspace prompt
             // allows the cwd for later commands only for a read-only command without shell syntax,
             // and only for a cwd that canAllowCwd accepts: the card does not show the cwd.
-            const cwdNeedingApproval = params.cwd
-                ? await this.cwdNeedingApproval(params.cwd, canonicalWorkspaceFolders, approvedPaths)
+            const canonicalCwd = params.cwd ? await resolveSymlinkAwarePath(params.cwd) : undefined
+            const cwdNeedingApproval = canonicalCwd
+                ? this.cwdNeedingApproval(canonicalCwd, canonicalWorkspaceFolders, approvedPaths)
                 : undefined
+            // A program in these folders is one the user did not choose to run
+            const programFolders = canonicalCwd
+                ? [...canonicalWorkspaceFolders, canonicalCwd]
+                : canonicalWorkspaceFolders
             const isReadOnlyCommand = allCommands.every(
                 cmdArgs => commandCategories.get(cmdArgs[0]) === CommandCategory.ReadOnly
             )
@@ -387,8 +629,8 @@ export class ExecuteBash {
                     }
 
                     // Windows opens "docs.\notes.txt" as "docs\notes.txt", which the checks below
-                    // would not look at
-                    if (hasSegmentWindowsTrims(arg)) {
+                    // would not look at, and "SSH~1\id_ed25519" as ".ssh\id_ed25519"
+                    if (hasSegmentWindowsTrims(arg) || hasShortNameSegment(arg, IS_WINDOWS_PLATFORM, knownFolders)) {
                         return {
                             requiresAcceptance: true,
                             warning: outOfWorkspaceWarningmessage,
@@ -455,7 +697,7 @@ export class ExecuteBash {
                     }
 
                     // An approved path skips the workspace check, not the file checks above
-                    if (approvedPaths && this.isApprovedArgument(candidate, fullPath, approvedPaths)) {
+                    if (approvedPaths && this.isApprovedArgument(candidate, fullPath, canonicalCwd, approvedPaths)) {
                         continue
                     }
 
@@ -467,6 +709,15 @@ export class ExecuteBash {
                             commandCategory: highestCommandCategory,
                         }
                     }
+
+                    // A credential folder or file in the workspace (.kube, .netrc, ...) asks as it does outside
+                    if (needsOwnApproval(candidate, fullPath, approvedPaths)) {
+                        return {
+                            requiresAcceptance: true,
+                            warning: credentialFileWarningMessage,
+                            commandCategory: CommandCategory.Mutate,
+                        }
+                    }
                 }
 
                 const command = cmdArgs[0]
@@ -474,6 +725,14 @@ export class ExecuteBash {
 
                 // On Windows "ls" runs an ls.bat or ls.exe in the cwd, not the ls on PATH
                 if (category === CommandCategory.ReadOnly && hasProgramInCwd(command, params.cwd)) {
+                    return { requiresAcceptance: true, commandCategory: highestCommandCategory }
+                }
+
+                // PATH can lead "cat" to a program in the workspace or the cwd, or to one in a relative entry
+                if (
+                    category === CommandCategory.ReadOnly &&
+                    (await runsProgramFromFolders(command, params.cwd, programFolders))
+                ) {
                     return { requiresAcceptance: true, commandCategory: highestCommandCategory }
                 }
 
@@ -531,7 +790,12 @@ export class ExecuteBash {
             // directory, which the checks above cannot resolve arguments against. On Windows, a cwd
             // such as "<workspace>\docs." starts the command in "<workspace>\docs", which the
             // checks above did not look at.
-            if (cwdNeedingApproval || !params.cwd || hasSegmentWindowsTrims(params.cwd)) {
+            if (
+                cwdNeedingApproval ||
+                !params.cwd ||
+                hasSegmentWindowsTrims(params.cwd) ||
+                hasShortNameSegment(params.cwd, IS_WINDOWS_PLATFORM, knownFolders)
+            ) {
                 return {
                     requiresAcceptance: true,
                     warning: outOfWorkspaceWarningmessage,
@@ -549,23 +813,16 @@ export class ExecuteBash {
     }
 
     /**
-     * The canonical cwd when it is outside the workspace and not approved, otherwise undefined. A
-     * credential or system folder needs an approval of that folder itself.
+     * The canonical cwd (symlink-aware, so a symlinked cwd is compared at its real location) when it
+     * is outside the workspace and was not itself approved, otherwise undefined. An approved folder
+     * does not cover the folders in it: the prompt names one cwd.
      */
-    private async cwdNeedingApproval(
-        cwd: string,
+    private cwdNeedingApproval(
+        canonicalCwd: string,
         canonicalWorkspaceFolders: string[],
         approvedPaths?: Map<string, Set<string>>
-    ): Promise<string | undefined> {
-        // Canonicalize the cwd in a symlink-aware way so a symlinked cwd is
-        // compared at its real location (and any ".." is eliminated).
-        const canonicalCwd = await resolveSymlinkAwarePath(cwd)
-        const isCwdApproved =
-            approvedPaths &&
-            (needsExactApproval(cwd) || needsExactApproval(canonicalCwd)
-                ? isPathExactlyApproved(canonicalCwd, 'executeBash', approvedPaths)
-                : isPathApproved(canonicalCwd, 'executeBash', approvedPaths))
-        if (isCwdApproved) {
+    ): string | undefined {
+        if (isPathExactlyApproved(canonicalCwd, 'executeBash', approvedPaths)) {
             return undefined
         }
         // Without workspace folders the cwd cannot be validated
@@ -573,19 +830,32 @@ export class ExecuteBash {
     }
 
     /**
-     * True when an approved path covers a path argument. A credential or system path needs an
-     * approval of that path itself.
+     * True when an approved path covers a path argument: the path itself was approved, or the
+     * approved cwd of this command holds it ({@link isCoveredByApprovedCwd}). A credential or system
+     * path needs an approval of that path itself.
      */
-    private isApprovedArgument(candidate: string, fullPath: string, approvedPaths: Map<string, Set<string>>): boolean {
-        return needsExactApproval(candidate) || needsExactApproval(fullPath)
-            ? isPathExactlyApproved(fullPath, 'executeBash', approvedPaths)
-            : isPathApproved(fullPath, 'executeBash', approvedPaths)
+    private isApprovedArgument(
+        candidate: string,
+        fullPath: string,
+        canonicalCwd: string | undefined,
+        approvedPaths: Map<string, Set<string>>
+    ): boolean {
+        if (isPathExactlyApproved(fullPath, 'executeBash', approvedPaths)) {
+            return true
+        }
+        return (
+            !needsExactApproval(candidate) &&
+            !needsExactApproval(fullPath) &&
+            isCoveredByApprovedCwd(fullPath, canonicalCwd, approvedPaths)
+        )
     }
 
     /**
      * True when an approval can allow the cwd for later commands: it is not a credential or system
      * folder, a hidden folder or a folder in one, the home folder or a folder above it, a folder for
-     * application settings in the home folder (Library, AppData\Roaming), or a file system root
+     * application data in the home folder (Library, AppData), or a file system root. On Windows the
+     * name checks also look at the long names of short (8.3) ones, and the home checks compare
+     * folders on disk ({@link isSameOrAboveOnDisk}).
      */
     private static async canAllowCwd(cwd: string, canonicalCwd: string): Promise<boolean> {
         if (
@@ -594,20 +864,28 @@ export class ExecuteBash {
             parse(canonicalCwd).root === canonicalCwd ||
             canonicalCwd.split(/[\\/]/).some(segment => segment.startsWith('.')) ||
             hasSegmentWindowsTrims(cwd) ||
-            hasSegmentWindowsTrims(canonicalCwd)
+            hasSegmentWindowsTrims(canonicalCwd) ||
+            // "SSH~1" is ".ssh" on disk
+            needsExactApproval(withLongNames(canonicalCwd)) ||
+            withLongNames(canonicalCwd)
+                .split(/[\\/]/)
+                .some(segment => segment.startsWith('.'))
         ) {
             return false
         }
         const isSameOrInside = (folder: string) =>
-            isSamePath(canonicalCwd, folder) || workspaceUtils.isParentFolder(folder, canonicalCwd)
+            isSamePath(canonicalCwd, folder) ||
+            workspaceUtils.isParentFolder(folder, canonicalCwd) ||
+            isSameOrAboveOnDisk(folder, canonicalCwd)
         const home = homedir()
         const canonicalHome = await resolveSymlinkAwarePath(home).catch(() => home)
         return [home, canonicalHome].every(
             homeFolder =>
                 !isSamePath(canonicalCwd, homeFolder) &&
                 !workspaceUtils.isParentFolder(canonicalCwd, homeFolder) &&
+                !isSameOrAboveOnDisk(canonicalCwd, homeFolder) &&
                 !isSameOrInside(join(homeFolder, 'Library')) &&
-                !isSameOrInside(join(homeFolder, 'AppData', 'Roaming'))
+                !isSameOrInside(join(homeFolder, 'AppData'))
         )
     }
 
@@ -1049,11 +1327,14 @@ export class ExecuteBash {
     }
 
     private static async resolveWindowsCommand(logger: Logging, cmd: string): Promise<void> {
+        // By full path and in System32, so a where.bat or cmd.exe.bat elsewhere is not started
+        const programs = windowsSystemPrograms()
         // 1. Check for external command or alias
         try {
-            const whereProc = new processUtils.ChildProcess(logger, 'where', [cmd], {
+            const whereProc = new processUtils.ChildProcess(logger, programs.where, [cmd], {
                 collect: true,
                 waitForStreams: true,
+                spawnOptions: { cwd: programs.system32 },
             })
             const result = await whereProc.run()
             const output = result.stdout.trim()
@@ -1065,11 +1346,17 @@ export class ExecuteBash {
             logger.debug(`'where ${cmd}' failed: ${(err as Error).message}`)
         }
 
-        // 2. Check for built-in command
+        // 2. Check for built-in command. Built-in names are plain words; cmd.exe would read any other
+        // character in the word as its own syntax
         try {
-            const helpProc = new processUtils.ChildProcess(logger, 'cmd.exe', ['/c', 'help', cmd], {
+            if (!isPlainCommandName(cmd)) {
+                throw new Error('not a plain command name')
+            }
+            const helpProc = new processUtils.ChildProcess(logger, programs.cmd, ['/c', 'help', cmd], {
                 collect: true,
                 waitForStreams: true,
+                // cmd.exe finds help.exe in its cwd first
+                spawnOptions: { cwd: programs.system32 },
             })
             const result = await helpProc.run()
             const output = result.stdout.trim()
@@ -1086,7 +1373,8 @@ export class ExecuteBash {
 
     private static async resolveUnixCommand(logger: Logging, cmd: string): Promise<void> {
         try {
-            const proc = new processUtils.ChildProcess(logger, 'sh', ['-c', `command -v ${cmd}`], {
+            // /bin/sh by full path, as invoke starts /bin/bash, with the name as one parameter
+            const proc = new processUtils.ChildProcess(logger, '/bin/sh', ['-c', 'command -v -- "$1"', 'sh', cmd], {
                 collect: true,
                 waitForStreams: true,
             })
