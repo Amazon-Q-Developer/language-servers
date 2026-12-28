@@ -1487,6 +1487,17 @@ describe('account, shell and hook setup files inside the workspace (real filesys
         '.zlogin',
         '.ssh/authorized_keys',
         '.ssh/rc',
+        '.gitconfig.local',
+        '.gitconfig-work',
+        '.bash_logout',
+        '.zlogout',
+        '.config/fish/config.fish',
+        '.config/fish/conf.d/path.fish',
+        '.config/powershell/Microsoft.PowerShell_profile.ps1',
+        'Documents/PowerShell/Microsoft.PowerShell_profile.ps1',
+        'Documents/PowerShell/profile.ps1',
+        'Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1',
+        'OneDrive/Documents/PowerShell/Microsoft.VSCode_profile.ps1',
         '.husky/pre-commit',
         '.husky/_/h',
         'packages/web/.husky/pre-push',
@@ -1498,6 +1509,12 @@ describe('account, shell and hook setup files inside the workspace (real filesys
             assert.ok(result.acceptanceReason !== undefined, 'the prompt describes a file inside the workspace')
         })
     }
+
+    it('describes a shell startup file as shell configuration', async () => {
+        const result = await checkWrite(inWs('.bashrc'))
+
+        assert.strictEqual(result.warning, 'This file is part of the Amazon Q, editor, Git, or shell configuration.')
+    })
 
     it('modifies such a file with no prompt once that exact file is approved', async () => {
         const filePath = inWs('.bashrc')
@@ -1551,6 +1568,62 @@ describe('account, shell and hook setup files inside the workspace (real filesys
             } finally {
                 homeStub.restore()
             }
+        })
+
+        describe("the user's own Git config files", () => {
+            let homeStub: sinon.SinonStub
+            beforeEach(() => {
+                // The workspace folder is the home folder
+                homeStub = sinon.stub(os, 'homedir').returns(ws)
+            })
+            afterEach(() => homeStub.restore())
+
+            for (const configFile of ['.gitconfig', '.config/git/config']) {
+                it(`asks to modify a hook in the folder that ${configFile} names`, async () => {
+                    make(configFile, '[core]\n\thooksPath = ~/.hooks\n')
+
+                    const result = await checkWrite(inWs('.hooks/pre-commit'))
+
+                    assert.strictEqual(result.requiresAcceptance, true)
+                    assert.strictEqual(result.acceptanceReason, 'configFile')
+                })
+            }
+
+            it('takes the value of .gitconfig over the one in .config/git/config', async () => {
+                make('.config/git/config', '[core]\n\thooksPath = ~/old-hooks\n')
+                make('.gitconfig', '[core]\n\thooksPath = ~/.hooks\n')
+
+                assert.strictEqual((await checkWrite(inWs('.hooks/pre-commit'))).requiresAcceptance, true)
+                assert.strictEqual((await checkWrite(inWs('old-hooks/pre-commit'))).requiresAcceptance, false)
+            })
+
+            it('asks for that folder next to a repository with its own hooks folder', async () => {
+                make('.gitconfig', '[core]\n\thooksPath = ~/.hooks\n')
+                gitConfig('[core]\n\thooksPath = tools/hooks\n')
+
+                assert.strictEqual((await checkWrite(inWs('.hooks/pre-commit'))).requiresAcceptance, true)
+                assert.strictEqual((await checkWrite(inWs('tools/hooks/pre-commit'))).requiresAcceptance, true)
+            })
+
+            it('reads them only when they are inside the workspace', async () => {
+                const home = path.join(root, 'outside-home')
+                homeStub.returns(home)
+                fs.mkdirSync(home)
+                fs.writeFileSync(path.join(home, '.gitconfig'), `[core]\n\thooksPath = ${inWs('hooks')}\n`)
+
+                assert.strictEqual((await checkWrite(inWs('hooks/pre-commit'))).requiresAcceptance, false)
+            })
+        })
+
+        it('reads no Git config file larger than 1 MiB', async () => {
+            const padding = `# ${'x'.repeat(1022)}\n`.repeat(1024)
+            gitConfig(`[core]\n\thooksPath = tools/hooks\n${padding}`)
+            assert.ok(fs.statSync(inWs('.git/config')).size > 1024 * 1024)
+
+            assert.strictEqual((await checkWrite(inWs('tools/hooks/pre-commit'))).requiresAcceptance, false)
+
+            gitConfig(`[core]\n\thooksPath = tools/hooks\n${padding.slice(0, 1024 * 1024 - 64)}`)
+            assert.strictEqual((await checkWrite(inWs('tools/hooks/pre-commit'))).requiresAcceptance, true)
         })
 
         it('asks to modify a hook when the workspace is a worktree whose .git file names its Git folder', async () => {
@@ -1644,6 +1717,10 @@ describe('account, shell and hook setup files inside the workspace (real filesys
         'tools/hooks/pre-commit',
         'husky/notes.md',
         '.envrc.md',
+        'docs/gitconfig.md',
+        'config/fish/notes.md',
+        'scripts/powershell/profile.ps1',
+        'Documents/PowerShell/build.ps1',
     ]) {
         it(`reads and modifies ${relativePath} with no prompt`, async () => {
             const filePath = make(relativePath)

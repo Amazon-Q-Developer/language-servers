@@ -262,7 +262,8 @@ const configFolderNameKeys = new Set(allConfigFolderNames.map(name => name.toLow
 // Lowercase names and extensions of editor configuration files in any folder of a workspace: dev
 // container, Visual Studio, .NET launch and Eclipse project configuration, VS Code workspace files,
 // JetBrains project files and run configurations, and Eclipse launch configurations. Also the user's
-// Git configuration and shell startup files, which apply when the workspace is the home folder.
+// shell startup files, which apply when the workspace is the home folder (.gitconfig files are matched
+// by configFilePrefixes).
 const configFileNames = new Set([
     '.devcontainer.json',
     'tasks.vs.json',
@@ -271,17 +272,21 @@ const configFileNames = new Set([
     '.project',
     '.cproject',
     '.factorypath',
-    '.gitconfig',
     '.bashrc',
     '.bash_profile',
     '.bash_login',
+    '.bash_logout',
     '.profile',
     '.zshrc',
     '.zshenv',
     '.zprofile',
     '.zlogin',
+    '.zlogout',
 ])
 const configFileExtensions = ['.code-workspace', '.run.xml', '.ipr', '.iws', '.launch']
+// Lowercase starts of configuration file names: Git config files that a .gitconfig includes, such as
+// .gitconfig.local or .gitconfig-work
+const configFilePrefixes = ['.gitconfig']
 
 // Folders of a Git directory that are not searched for links: they can be large and hold no
 // configuration
@@ -332,13 +337,17 @@ function windowsFileName(name: string): string {
 }
 
 /**
- * True when `name` is the name of an editor configuration file (see configFileNames and
- * configFileExtensions), compared in any case and, on Windows, as the file system opens it (see
+ * True when `name` is the name of an editor configuration file (see configFileNames,
+ * configFileExtensions and configFilePrefixes), compared in any case and, on Windows, as the file system opens it (see
  * windowsFileName)
  */
 function isConfigFileName(name: string): boolean {
     const key = windowsFileName(name).toLowerCase()
-    return configFileNames.has(key) || configFileExtensions.some(extension => key.endsWith(extension))
+    return (
+        configFileNames.has(key) ||
+        configFileExtensions.some(extension => key.endsWith(extension)) ||
+        configFilePrefixes.some(prefix => key.startsWith(prefix))
+    )
 }
 
 /** The path relative to `folder` when `filePath` is inside it, otherwise undefined */
@@ -462,10 +471,26 @@ async function isGitDirectory(dir: string): Promise<boolean> {
     return !!head?.isFile() && !!objects?.isDirectory() && !!refs?.isDirectory()
 }
 
-/** True when path segments include .config/git, the folder of the user's own Git configuration */
-function isInUserGitConfigFolder(segments: string[]): boolean {
+// Folders in .config that hold the user's Git configuration and the fish and PowerShell startup files
+const userSetupConfigFolders = new Set(['git', 'fish', 'powershell'])
+// Folders in Documents that hold the Windows PowerShell profiles
+const powerShellProfileFolders = new Set(['powershell', 'windowspowershell'])
+
+/**
+ * True when path segments name the user's own Git configuration or shell startup files: a file in
+ * .config/git, .config/fish or .config/powershell, or a PowerShell profile (a name ending with
+ * profile.ps1) in Documents/PowerShell or Documents/WindowsPowerShell
+ */
+function isInUserSetupFolder(segments: string[]): boolean {
     const keys = segments.map(segment => windowsFileName(segment).toLowerCase())
-    return keys.some((key, index) => key === '.config' && keys[index + 1] === 'git')
+    const last = keys.length - 1
+    return (
+        keys.some((key, index) => key === '.config' && userSetupConfigFolders.has(keys[index + 1])) ||
+        (last >= 2 &&
+            keys[last].endsWith('profile.ps1') &&
+            powerShellProfileFolders.has(keys[last - 1]) &&
+            keys[last - 2] === 'documents')
+    )
 }
 
 // The largest Git config or commondir file read to find core.hooksPath
@@ -564,48 +589,95 @@ function gitConfigValue(text: string, section: string, name: string): string | u
     return found
 }
 
+/** The core.hooksPath value in the Git config file at `configFile`, read as text */
+async function hooksPathIn(configFile: string): Promise<string | undefined> {
+    const config = await readGitFile(configFile)
+    return (config === undefined ? undefined : gitConfigValue(config, 'core', 'hookspath')) || undefined
+}
+
 /**
- * Where the folder that core.hooksPath names in the Git configuration of the repository at the top of
- * `workspaceFolder` resolves to, read from the text of its config file without running Git. A relative
- * folder is taken from the top of the workspace folder, as Git takes it from the top of the working tree.
- *
- * shortcut: reads only the repository's own config file (the shared one for a worktree), not files it
- * includes, the user's global configuration or a config.worktree file, and only for the repository at
- * the top of each workspace folder. Read those too if a hooks folder set there should ask.
+ * The core.hooksPath value in the user's own Git config files (~/.config/git/config, then ~/.gitconfig;
+ * the last one set wins, as in Git), read only from those files that are inside the workspace
  */
-async function hooksPathFolder(workspaceFolder: string, logging?: Features['logging']): Promise<string | undefined> {
+async function userHooksPath(
+    canonicalWorkspaceFolders: string[],
+    logging?: Features['logging']
+): Promise<string | undefined> {
+    let found: string | undefined
+    for (const configFile of [
+        path.join(getUserHomeDir(), '.config', 'git', 'config'),
+        path.join(getUserHomeDir(), '.gitconfig'),
+    ]) {
+        const location = await resolveConfigLinkTarget(configFile, logging)
+        if (location !== undefined && workspaceUtils.isInWorkspace(canonicalWorkspaceFolders, location)) {
+            found = (await hooksPathIn(location)) ?? found
+        }
+    }
+    return found
+}
+
+/**
+ * The core.hooksPath value in the Git configuration of the repository at the top of `workspaceFolder`,
+ * read from the text of its config file (the shared one for a worktree) without running Git
+ */
+async function repositoryHooksPath(
+    workspaceFolder: string,
+    logging?: Features['logging']
+): Promise<string | undefined> {
     const dotGit = path.join(workspaceFolder, '.git')
     const gitDir = (await resolveConfigLink(dotGit, logging)) ?? dotGit
     const commonDir = (await readGitFile(path.join(gitDir, 'commondir')))?.split(/\r?\n/, 1)[0].trim()
-    const config = await readGitFile(path.join(commonDir ? path.resolve(gitDir, commonDir) : gitDir, 'config'))
-    const hooksPath = config === undefined ? undefined : gitConfigValue(config, 'core', 'hookspath')
-    if (!hooksPath) {
-        return undefined
-    }
+    return hooksPathIn(path.join(commonDir ? path.resolve(gitDir, commonDir) : gitDir, 'config'))
+}
+
+/**
+ * Where a core.hooksPath value resolves to for the repository at the top of `workspaceFolder`. A relative
+ * folder is taken from the top of the workspace folder, as Git takes it from the top of the working tree.
+ */
+function resolveHooksPath(
+    hooksPath: string,
+    workspaceFolder: string,
+    logging?: Features['logging']
+): Promise<string | undefined> {
     const folder = /^~(?=[\\/]|$)/.test(hooksPath) ? path.join(getUserHomeDir(), hooksPath.slice(1)) : hooksPath
     return resolveConfigLinkTarget(path.resolve(workspaceFolder, folder), logging)
 }
 
 /**
- * Where the hooks folder that core.hooksPath names for each workspace folder (see hooksPathFolder)
- * resolves to, when that is inside the workspace, and where the links inside it resolve to. A hooks
- * folder outside the workspace is left out: writes there ask anyway.
+ * Where the hooks folders that core.hooksPath names for each workspace folder resolve to, when they are
+ * inside the workspace, and where the links inside them resolve to. The value comes from the config file
+ * of the repository at the top of the workspace folder, and from the user's own Git config files when
+ * those are inside the workspace (see userHooksPath), since the user's value applies to the other
+ * repositories there too. A hooks folder outside the workspace is left out: writes there ask anyway.
+ *
+ * shortcut: does not read files that a Git config file includes, a config.worktree file, or the user's
+ * config files when they are outside the workspace, and reads a repository's own value only for the
+ * repository at the top of each workspace folder. Read those too if a hooks folder set there should ask.
  */
 async function hooksPathLocations(
     canonicalWorkspaceFolders: string[],
     logging?: Features['logging']
 ): Promise<string[]> {
+    const userValue = await userHooksPath(canonicalWorkspaceFolders, logging)
     const locations = await Promise.all(
         canonicalWorkspaceFolders.map(async workspaceFolder => {
-            const folder = await hooksPathFolder(workspaceFolder, logging)
-            if (folder === undefined || !workspaceUtils.isInWorkspace(canonicalWorkspaceFolders, folder)) {
-                return []
-            }
-            const isFolder = (await fs.promises.stat(folder).catch(() => undefined))?.isDirectory()
-            return [folder, ...(isFolder ? await linkedLocationsInside(folder, false, logging) : [])]
+            const values = [await repositoryHooksPath(workspaceFolder, logging), userValue]
+            const folders = await Promise.all(
+                values.map(value => (value ? resolveHooksPath(value, workspaceFolder, logging) : undefined))
+            )
+            const inside = folders.filter(
+                (folder): folder is string =>
+                    folder !== undefined && workspaceUtils.isInWorkspace(canonicalWorkspaceFolders, folder)
+            )
+            return Promise.all(
+                inside.map(async folder => {
+                    const isFolder = (await fs.promises.stat(folder).catch(() => undefined))?.isDirectory()
+                    return [folder, ...(isFolder ? await linkedLocationsInside(folder, false, logging) : [])]
+                })
+            )
         })
     )
-    return locations.flat()
+    return [...new Set(locations.flat(2))]
 }
 
 /**
@@ -750,7 +822,8 @@ async function configFileLinkTargets(
  *   isConfigFileName), or the file that a link with such a name resolves to, when the link is at the
  *   top of a workspace folder or in a folder above the path
  * - in a Git directory, such as a bare repository or the Git directory of a nested repository
- * - in the .config/git folder of the user's Git configuration
+ * - the user's own Git configuration or shell startup files in .config or Documents (see
+ *   isInUserSetupFolder)
  * - in the hooks folder that core.hooksPath of the repository at the top of a workspace folder names,
  *   or where a link inside it resolves to (see hooksPathLocations)
  * - the AmazonQ.md rules file at the root of a workspace folder, or the file it links to
@@ -780,7 +853,7 @@ async function isInConfigFolder(
             segments !== undefined &&
             (segments.some(segment => configFolderNameKeys.has(windowsFileName(segment).toLowerCase())) ||
                 isConfigFileName(segments[segments.length - 1]) ||
-                isInUserGitConfigFolder(segments))
+                isInUserSetupFolder(segments))
         )
     }
     const inputFullPath = path.resolve(sanitize(inputPath))
