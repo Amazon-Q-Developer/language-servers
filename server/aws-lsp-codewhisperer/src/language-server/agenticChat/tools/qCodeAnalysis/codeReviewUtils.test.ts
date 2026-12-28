@@ -170,10 +170,13 @@ describe('CodeReviewUtils', () => {
             )
             expect(result).to.equal('command output')
 
-            // The binary is the literal 'git', the argv is passed verbatim, the
+            // git is started by its full path, the argv is passed verbatim, the
             // working directory is set via cwd, and no shell option is present.
-            const [file, args, options] = execFileStub.firstCall.args as unknown as [string, string[], any]
-            expect(file).to.equal('git')
+            // The first call reads the filter settings; the second is the command.
+            expect(execFileStub.callCount).to.equal(2)
+            const [file, args, options] = execFileStub.secondCall.args as unknown as [string, string[], any]
+            expect(path.isAbsolute(file)).to.equal(true)
+            expect(path.basename(file)).to.match(/^git(\.exe|\.com)?$/i)
             expect(args).to.deep.equal([
                 '-c',
                 'safe.bareRepository=explicit',
@@ -186,6 +189,45 @@ describe('CodeReviewUtils', () => {
             expect(options.cwd).to.equal('/repo')
             expect(options.shell).to.be.undefined
             expect(options.timeout).to.equal(CodeReviewUtils.GIT_TIMEOUT_MS)
+        })
+
+        it('does not run the command when the filter settings cannot be read', async () => {
+            const execFileStub = sandbox
+                .stub(childProcess, 'execFile')
+                .callsFake((file: any, args: any, options: any, callback: any) => {
+                    callback(Object.assign(new Error('bad config'), { code: 128 }), '', 'bad config')
+                    return {} as childProcess.ChildProcess
+                })
+
+            const result = await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)
+
+            expect(result).to.equal('')
+            expect(execFileStub.callCount).to.equal(1)
+            expect(execFileStub.firstCall.args[1]).to.include('config')
+            sinon.assert.calledWith(
+                mockLogging.warn,
+                sinon.match(str => str.includes('filter settings of /repo could not be read'))
+            )
+        })
+
+        it('turns off each filter driver that the config names, before the command', async () => {
+            const execFileStub = sandbox
+                .stub(childProcess, 'execFile')
+                .callsFake((file: any, args: any, options: any, callback: any) => {
+                    const isConfig = args.includes('config')
+                    callback(null, isConfig ? 'filter.lfs.clean\0filter.lfs.process\0filter.a.b.smudge\0' : 'ok', '')
+                    return {} as childProcess.ChildProcess
+                })
+
+            expect(await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)).to.equal('ok')
+
+            const args = execFileStub.secondCall.args[1] as unknown as string[]
+            expect(args).to.deep.equal([
+                ...CodeReviewUtils.GIT_FIXED_OPTIONS,
+                ...['-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false'],
+                ...['-c', 'filter.a.b.clean=', '-c', 'filter.a.b.process=', '-c', 'filter.a.b.required=false'],
+                'diff',
+            ])
         })
 
         it('should handle errors and return empty string', async () => {
@@ -218,14 +260,16 @@ describe('CodeReviewUtils', () => {
                 ['diff', '--no-ext-diff', '--no-textconv', '--', ':(literal)/repo/src/app.ts'],
                 '/repo/src',
                 'unstaged',
-                mockLogging
+                mockLogging,
+                []
             )
             sinon.assert.calledWithExactly(
                 executeGitCommandStub,
                 ['diff', '--staged', '--no-ext-diff', '--no-textconv', '--', ':(literal)/repo/src/app.ts'],
                 '/repo/src',
                 'staged',
-                mockLogging
+                mockLogging,
+                []
             )
         })
 
@@ -237,14 +281,16 @@ describe('CodeReviewUtils', () => {
                 ['diff', '--name-only', '--', ':(literal)/repo/src/app.ts'],
                 '/repo/src',
                 'unstaged name only',
-                mockLogging
+                mockLogging,
+                []
             )
             sinon.assert.calledWithExactly(
                 executeGitCommandStub,
                 ['diff', '--name-only', '--staged', '--', ':(literal)/repo/src/app.ts'],
                 '/repo/src',
                 'staged name only',
-                mockLogging
+                mockLogging,
+                []
             )
         })
 
@@ -415,6 +461,11 @@ describe('CodeReviewUtils', () => {
 
         beforeEach(() => {
             getGitDiffStub = sandbox.stub(CodeReviewUtils, 'getGitDiff').resolves('mock diff')
+        })
+
+        it('passes the workspace folders on to getGitDiff', async () => {
+            await CodeReviewUtils.processArtifactWithDiff({ path: '/ws/file.js' }, true, mockLogging, ['/ws'])
+            sinon.assert.calledWithExactly(getGitDiffStub, '/ws/file.js', mockLogging, ['/ws'])
         })
 
         it('should return empty string if not a code diff scan', async () => {
@@ -934,15 +985,29 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
     // resolves with empty output so the real executeGitCommand completes without
     // spawning anything.
     let calls: Array<{ file: string; args: string[]; cwd: unknown; shell: unknown }>
+    let configCalls: Array<{ file: string; cwd: unknown }>
+
+    // Git is started by its full path from PATH, never by the bare name
+    const expectResolvedGit = (file: string) => {
+        expect(path.isAbsolute(file), `${file} is a full path`).to.equal(true)
+        expect(path.basename(file)).to.match(/^git(\.exe|\.com)?$/i)
+    }
 
     beforeEach(() => {
         sandbox = sinon.createSandbox()
         calls = []
+        configCalls = []
         sandbox.stub(childProcess, 'execFile').callsFake((file: any, args: any, options: any, callback: any) => {
             // Every call starts with the fixed options; record the rest.
             expect(args.slice(0, CodeReviewUtils.GIT_FIXED_OPTIONS.length)).to.deep.equal(
                 CodeReviewUtils.GIT_FIXED_OPTIONS
             )
+            // The filter settings read before each diff is recorded on its own
+            if (args[CodeReviewUtils.GIT_FIXED_OPTIONS.length] === 'config') {
+                configCalls.push({ file, cwd: options?.cwd })
+                callback(null, '', '')
+                return {} as childProcess.ChildProcess
+            }
             calls.push({
                 file,
                 args: args.slice(CodeReviewUtils.GIT_FIXED_OPTIONS.length),
@@ -971,6 +1036,10 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
         await CodeReviewUtils.getGitDiff(artifact, noopLogging)
 
         expect(calls.length).to.equal(2)
+        // The two diffs share one read of the filter settings, in the same folder
+        expect(configCalls.length).to.equal(1)
+        expect(configCalls[0].cwd).to.equal(dir)
+        expectResolvedGit(configCalls[0].file)
         const unstaged = unstagedOf()
         const staged = stagedOf()
         expect(unstaged, 'expected an unstaged diff call').to.not.be.undefined
@@ -978,7 +1047,7 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
         expect(unstaged!.args).to.deep.equal(['diff', '--no-ext-diff', '--no-textconv', '--', lit])
         expect(staged!.args).to.deep.equal(['diff', '--staged', '--no-ext-diff', '--no-textconv', '--', lit])
         for (const c of calls) {
-            expect(c.file).to.equal('git')
+            expectResolvedGit(c.file)
             expect(c.cwd).to.equal(dir)
             expect(c.shell).to.be.undefined
         }
@@ -996,7 +1065,7 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
         expect(unstagedOf()!.args).to.deep.equal(['diff', '--name-only', '--', lit])
         expect(stagedOf()!.args).to.deep.equal(['diff', '--name-only', '--staged', '--', lit])
         for (const c of calls) {
-            expect(c.file).to.equal('git')
+            expectResolvedGit(c.file)
             expect(c.cwd).to.equal(dir)
             expect(c.shell).to.be.undefined
         }
@@ -1038,7 +1107,7 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
                 ['diff', '--name-only', '--staged', '--', lit],
             ])
             for (const call of calls) {
-                expect(call.file).to.equal('git')
+                expectResolvedGit(call.file)
                 expect(call.cwd).to.equal(dir)
                 expect(call.shell).to.be.undefined
             }

@@ -1,0 +1,350 @@
+/*!
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* eslint-disable import/no-nodejs-modules */
+
+import { CodeReviewUtils } from './codeReviewUtils'
+import { execFileSync } from 'child_process'
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
+import * as sinon from 'sinon'
+import { expect } from 'chai'
+
+// Which git code review starts, with a fake PATH and a fake file system, so the
+// Windows rules run on every platform.
+describe('CodeReviewUtils.findGitExecutable', () => {
+    const lookup = (
+        platform: NodeJS.Platform,
+        pathValue: string,
+        files: string[],
+        skipFolders: string[],
+        options: { pathExt?: string; links?: Record<string, string> } = {}
+    ) =>
+        CodeReviewUtils.findGitExecutable({
+            platform,
+            pathValue,
+            pathExt: options.pathExt,
+            skipFolders,
+            isExecutableFile: async file => files.includes(file),
+            realpath: async file => options.links?.[file] ?? file,
+        })
+
+    it('passes over PATH folders inside the project and relative or empty entries', async () => {
+        const found = await lookup(
+            'linux',
+            '/ws/tools/bin:.::bin:/usr/bin',
+            ['/ws/tools/bin/git', 'git', 'bin/git', '/usr/bin/git'],
+            ['/ws/src', '/ws']
+        )
+        expect(found).to.equal('/usr/bin/git')
+    })
+
+    it('passes over the folder git runs in even when it is on PATH', async () => {
+        const found = await lookup('linux', '/ws/src:/usr/bin', ['/ws/src/git', '/usr/bin/git'], ['/ws/src'])
+        expect(found).to.equal('/usr/bin/git')
+    })
+
+    it('passes over a git whose real path is inside the project', async () => {
+        const found = await lookup('linux', '/opt/bin:/usr/bin', ['/opt/bin/git', '/usr/bin/git'], ['/ws'], {
+            links: { '/opt/bin/git': '/ws/vendor/git' },
+        })
+        expect(found).to.equal('/usr/bin/git')
+    })
+
+    it('returns undefined when the only git is inside the project', async () => {
+        expect(await lookup('linux', '/ws/bin', ['/ws/bin/git'], ['/ws'])).to.equal(undefined)
+    })
+
+    it('does not treat a sibling folder that shares a name prefix as inside the project', async () => {
+        expect(await lookup('linux', '/ws-tools', ['/ws-tools/git'], ['/ws'])).to.equal('/ws-tools/git')
+    })
+
+    it('on Windows tries .com and .exe in PATHEXT order and passes over project folders in any case', async () => {
+        const found = await lookup(
+            'win32',
+            'C:\\Proj\\Tools;"C:\\Program Files\\Git\\cmd"',
+            ['C:\\Proj\\Tools\\git.exe', 'C:\\Program Files\\Git\\cmd\\git.exe'],
+            ['c:\\proj'],
+            { pathExt: '.COM;.EXE;.BAT;.CMD' }
+        )
+        expect(found).to.equal('C:\\Program Files\\Git\\cmd\\git.exe')
+    })
+
+    it('on Windows prefers git.com over git.exe in the same folder, as a program lookup does', async () => {
+        const found = await lookup('win32', 'C:\\Git\\cmd', ['C:\\Git\\cmd\\git.com', 'C:\\Git\\cmd\\git.exe'], [], {
+            pathExt: '.COM;.EXE',
+        })
+        expect(found).to.equal('C:\\Git\\cmd\\git.com')
+    })
+
+    it('on Windows never picks a git.bat or git.cmd, and uses .com and .exe when PATHEXT is unset', async () => {
+        expect(await lookup('win32', 'C:\\Tools', ['C:\\Tools\\git.bat', 'C:\\Tools\\git.cmd'], [])).to.equal(undefined)
+        expect(await lookup('win32', 'C:\\Tools', ['C:\\Tools\\git.exe'], [])).to.equal('C:\\Tools\\git.exe')
+        const found = await lookup(
+            'win32',
+            'C:\\Tools;D:\\Git\\cmd',
+            ['C:\\Tools\\git.bat', 'C:\\Tools\\git.cmd', 'D:\\Git\\cmd\\git.exe'],
+            [],
+            { pathExt: '.BAT;.CMD;.COM;.EXE' }
+        )
+        expect(found).to.equal('D:\\Git\\cmd\\git.exe')
+    })
+
+    it('on Windows passes over entries without a drive or share, which depend on the current drive', async () => {
+        const found = await lookup(
+            'win32',
+            '\\tools;tools;.;C:tools;D:\\Git\\cmd',
+            ['\\tools\\git.exe', 'tools\\git.exe', '.\\git.exe', 'C:tools\\git.exe', 'D:\\Git\\cmd\\git.exe'],
+            []
+        )
+        expect(found).to.equal('D:\\Git\\cmd\\git.exe')
+    })
+
+    it('on Windows accepts a git on a network share outside the project', async () => {
+        const found = await lookup('win32', '\\\\server\\tools', ['\\\\server\\tools\\git.exe'], ['C:\\proj'])
+        expect(found).to.equal('\\\\server\\tools\\git.exe')
+    })
+})
+
+// Real git. Each program a test plants only creates a marker file, so the test can
+// tell whether code review started it.
+describe('CodeReviewUtils git diff with programs from the project or from config (real git)', function () {
+    const logging = {
+        log: sinon.stub(),
+        info: sinon.stub(),
+        warn: sinon.stub(),
+        error: sinon.stub(),
+        debug: sinon.stub(),
+    }
+    let root: string
+    let globalConfig: string
+    let realGit: string
+    const saved: Record<string, string | undefined> = {}
+    const envKeys = ['PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']
+
+    const git = (args: string[], cwd: string): string =>
+        execFileSync(realGit, args, {
+            cwd,
+            encoding: 'utf8',
+            env: {
+                ...process.env,
+                GIT_AUTHOR_NAME: 'CR Git Path Test',
+                GIT_AUTHOR_EMAIL: 'cr-git-path@example.invalid',
+                GIT_COMMITTER_NAME: 'CR Git Path Test',
+                GIT_COMMITTER_EMAIL: 'cr-git-path@example.invalid',
+            },
+        })
+
+    // A repository with app.py committed and then changed in the working tree
+    const makeRepo = (dir: string): string => {
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true })
+        git(['init', '-q', '.'], dir)
+        fs.writeFileSync(path.join(dir, 'src', 'app.py'), 'print(1)\n')
+        git(['add', '-A'], dir)
+        git(['commit', '-q', '-m', 'init'], dir)
+        fs.writeFileSync(path.join(dir, 'src', 'app.py'), 'print(2)\n')
+        return path.join(dir, 'src', 'app.py')
+    }
+    const markerProgram = (marker: string): string => `sh -c 'touch "${marker}" && cat'`
+
+    before(function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+        root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cr-git-path-'))
+        globalConfig = path.join(root, 'global.gitconfig')
+        for (const key of envKeys) {
+            saved[key] = process.env[key]
+        }
+        process.env.GIT_CONFIG_GLOBAL = globalConfig
+        process.env.GIT_CONFIG_NOSYSTEM = '1'
+    })
+
+    beforeEach(() => {
+        fs.writeFileSync(globalConfig, '')
+        process.env.PATH = saved.PATH
+        logging.warn.resetHistory()
+    })
+
+    after(() => {
+        for (const key of envKeys) {
+            if (saved[key] === undefined) {
+                delete process.env[key]
+            } else {
+                process.env[key] = saved[key]
+            }
+        }
+        if (root) {
+            fs.rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    it('does not start a git placed in a project folder on PATH or in the folder of the file', async () => {
+        const project = path.join(root, 'project-git')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'project-git-ran')
+        for (const folder of [path.join(project, 'tools'), path.join(project, 'src')]) {
+            fs.mkdirSync(folder, { recursive: true })
+            fs.writeFileSync(path.join(folder, 'git'), `#!/bin/sh\ntouch "${marker}"\nexec "${realGit}" "$@"\n`, {
+                mode: 0o755,
+            })
+        }
+        process.env.PATH = `${path.join(project, 'tools')}${path.delimiter}${saved.PATH ?? ''}`
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'a git from the project ran').to.equal(false)
+        expect(diff).to.include('+print(2)')
+    })
+
+    it('does not start a git from the folder of the file on PATH even with no workspace folders given', async () => {
+        const project = path.join(root, 'no-folders')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'no-folders-git-ran')
+        fs.writeFileSync(path.join(project, 'src', 'git'), `#!/bin/sh\ntouch "${marker}"\nexec "${realGit}" "$@"\n`, {
+            mode: 0o755,
+        })
+        process.env.PATH = `${path.join(project, 'src')}${path.delimiter}${saved.PATH ?? ''}`
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging)
+
+        expect(fs.existsSync(marker), 'a git from the folder of the file ran').to.equal(false)
+        expect(diff).to.include('+print(2)')
+    })
+
+    it('does not run a clean filter named in the repository config', async () => {
+        const project = path.join(root, 'repo-clean')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'repo-clean-ran')
+        git(['config', 'filter.z.clean', markerProgram(marker)], project)
+        fs.writeFileSync(path.join(project, '.gitattributes'), '*.py filter=z\n')
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+        expect(diff).to.include('+print(2)')
+    })
+
+    it('does not start a process filter named in the repository config', async () => {
+        const project = path.join(root, 'repo-process')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'repo-process-ran')
+        git(['config', 'filter.z.process', markerProgram(marker)], project)
+        git(['config', 'filter.z.required', 'true'], project)
+        fs.writeFileSync(path.join(project, '.git', 'info', 'attributes'), '*.py filter=z\n')
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'the process filter ran').to.equal(false)
+        expect(diff).to.include('+print(2)')
+    })
+
+    it('does not run a clean filter from the Git directory that a .git file names', async () => {
+        const project = path.join(root, 'gitfile')
+        const file = makeRepo(path.join(project, 'sub'))
+        fs.renameSync(path.join(project, 'sub', '.git'), path.join(project, 'store'))
+        fs.writeFileSync(path.join(project, 'sub', '.git'), 'gitdir: ../store\n')
+        const marker = path.join(root, 'gitfile-ran')
+        git(['config', '--file', path.join(project, 'store', 'config'), 'filter.z.clean', markerProgram(marker)], root)
+        fs.writeFileSync(path.join(project, 'store', 'info', 'attributes'), '*.py filter=z\n')
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+        expect(diff).to.include('+print(2)')
+    })
+
+    it('does not run a clean filter from the global config and its attributes file', async () => {
+        const project = path.join(root, 'global')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'global-ran')
+        const attributes = path.join(root, 'global.gitattributes')
+        fs.writeFileSync(attributes, '* filter=g\n')
+        git(['config', '--file', globalConfig, 'core.attributesFile', attributes], root)
+        git(['config', '--file', globalConfig, 'filter.g.clean', markerProgram(marker)], root)
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+        const names = await CodeReviewUtils.getGitDiffNames(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+        expect(diff).to.include('+print(2)')
+        expect([...names]).to.deep.equal(['src/app.py'])
+    })
+
+    it('getGitDiffNames does not run a clean filter named in the repository config', async () => {
+        const project = path.join(root, 'names')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'names-ran')
+        git(['config', 'filter.z.clean', markerProgram(marker)], project)
+        fs.writeFileSync(path.join(project, '.gitattributes'), '*.py filter=z\n')
+
+        const names = await CodeReviewUtils.getGitDiffNames(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+        expect([...names]).to.deep.equal(['src/app.py'])
+    })
+
+    it('returns no diff when a filter driver name cannot be passed as an option', async () => {
+        const project = path.join(root, 'odd-name')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'odd-name-ran')
+        git(['config', 'filter.a+b.clean', markerProgram(marker)], project)
+        fs.writeFileSync(path.join(project, '.gitattributes'), '*.py filter=a+b\n')
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+        expect(diff).to.equal(null)
+        sinon.assert.calledWith(
+            logging.warn,
+            sinon.match((s: string) => s.includes('filter settings'))
+        )
+    })
+
+    // What getGitDiff returned before: plain git diff, unstaged then staged, joined
+    const plainDiff = (file: string): string => {
+        const run = (extra: string[]) =>
+            git(
+                [
+                    ...CodeReviewUtils.GIT_FIXED_OPTIONS,
+                    'diff',
+                    ...extra,
+                    '--no-ext-diff',
+                    '--no-textconv',
+                    '--',
+                    `:(literal)${file}`,
+                ],
+                path.dirname(file)
+            ).trim()
+        return [run([]), run(['--staged'])].filter(Boolean).join('\n\n')
+    }
+
+    it('returns the same diff as plain git for a repository without filters', async () => {
+        const project = path.join(root, 'plain')
+        const file = makeRepo(project)
+        fs.writeFileSync(path.join(project, 'src', 'staged.py'), 'x = 1\n')
+        git(['add', 'src/staged.py'], project)
+        fs.appendFileSync(path.join(project, 'src', 'staged.py'), 'y = 2\n')
+
+        for (const name of ['app.py', 'staged.py']) {
+            const target = path.join(project, 'src', name)
+            const expected = plainDiff(target)
+            expect(expected).to.not.equal('')
+            expect(await CodeReviewUtils.getGitDiff(target, logging, [project])).to.equal(expected)
+        }
+        expect(file).to.equal(path.join(project, 'src', 'app.py'))
+    })
+
+    it('returns the same diff as plain git for a file that no configured filter applies to', async () => {
+        const project = path.join(root, 'other-filter')
+        const file = makeRepo(project)
+        git(['config', 'filter.bin.clean', 'cat'], project)
+        fs.writeFileSync(path.join(project, '.gitattributes'), '*.bin filter=bin\n')
+
+        expect(await CodeReviewUtils.getGitDiff(file, logging, [project])).to.equal(plainDiff(file))
+    })
+})

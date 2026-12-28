@@ -134,6 +134,117 @@ export class CodeReviewUtils {
     /** Folder checks still running, by cwd; see {@link executeGitCommand}. */
     private static readonly pendingFolderChecks = new Map<string, Promise<boolean>>()
 
+    /** Git lookups by PATH, PATHEXT and the folders to pass over; see {@link findGitExecutable}. */
+    private static readonly gitLookups = new Map<string, Promise<string | undefined>>()
+
+    /** Filter driver reads still running, by git path and cwd; see {@link readFilterDrivers}. */
+    private static readonly pendingFilterReads = new Map<string, Promise<string[] | undefined>>()
+
+    /** Filter driver names that can be passed safely in a `-c` option */
+    private static readonly SAFE_FILTER_NAME = /^[A-Za-z0-9._-]+$/
+
+    /**
+     * Find git on PATH the way a program lookup would, but only in absolute PATH
+     * folders that are outside `skipFolders`. Relative and empty PATH entries
+     * (such as `.`) are passed over, and so is a git whose real path is inside
+     * `skipFolders`. On Windows only the `.com` and `.exe` extensions of PATHEXT
+     * are tried, in PATHEXT order, since only those can be started without a shell.
+     * Takes its inputs as arguments so the Windows rules can be tested anywhere.
+     *
+     * @returns The real path of the git to start, or undefined when there is none
+     */
+    public static async findGitExecutable(lookup: {
+        platform: NodeJS.Platform
+        pathValue: string | undefined
+        pathExt: string | undefined
+        skipFolders: string[]
+        isExecutableFile: (file: string) => Promise<boolean>
+        realpath: (file: string) => Promise<string>
+    }): Promise<string | undefined> {
+        const windows = lookup.platform === 'win32'
+        const p = windows ? path.win32 : path.posix
+        const ignoreCase = windows || lookup.platform === 'darwin'
+        const key = (value: string) => (ignoreCase ? value.toLowerCase() : value)
+        const isInside = (folder: string, target: string) => {
+            const relative = p.relative(key(p.normalize(folder)), key(p.normalize(target)))
+            return (
+                relative === '' || !(relative === '..' || relative.startsWith('..' + p.sep) || p.isAbsolute(relative))
+            )
+        }
+        const isSkipped = (target: string) => lookup.skipFolders.some(folder => isInside(folder, target))
+        // On Windows a folder without a drive or a UNC prefix depends on the current drive
+        const isAbsoluteEntry = (entry: string) =>
+            windows ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(entry) : p.isAbsolute(entry)
+
+        let names = ['git']
+        if (windows) {
+            const extensions = (lookup.pathExt || '.COM;.EXE')
+                .split(';')
+                .map(extension => extension.trim().toLowerCase())
+                .filter(extension => extension === '.com' || extension === '.exe')
+            names = [...new Set(extensions.length > 0 ? extensions : ['.com', '.exe'])].map(ext => `git${ext}`)
+        }
+
+        for (const rawEntry of (lookup.pathValue ?? '').split(p.delimiter)) {
+            const entry = windows ? rawEntry.trim().replace(/^"(.*)"$/, '$1') : rawEntry
+            if (!isAbsoluteEntry(entry) || isSkipped(entry)) {
+                continue
+            }
+            for (const name of names) {
+                const candidate = p.join(entry, name)
+                if (!(await lookup.isExecutableFile(candidate))) {
+                    continue
+                }
+                const real = await lookup.realpath(candidate).catch(() => undefined)
+                if (real !== undefined && !isSkipped(real)) {
+                    return real
+                }
+            }
+        }
+        return undefined
+    }
+
+    /**
+     * The git to start for a call in `cwd`: {@link findGitExecutable} over this
+     * process's PATH, passing over `cwd` and the workspace folders. Starting git
+     * by its full path keeps the program lookup from using the folder git runs in.
+     * Lookups are kept by their inputs.
+     * shortcut: a lookup is kept for the life of the server, so a git installed
+     * later is found only after a PATH change or a restart. Drop the entry on a
+     * failed start if that is ever needed.
+     */
+    private static resolveGitPath(cwd: string, workspaceFolders: string[]): Promise<string | undefined> {
+        const skipFolders = [cwd, ...workspaceFolders]
+        const pathValue = process.env.PATH
+        const pathExt = process.env.PATHEXT
+        const cacheKey = JSON.stringify([process.platform, pathValue, pathExt, skipFolders])
+        let lookup = CodeReviewUtils.gitLookups.get(cacheKey)
+        if (!lookup) {
+            lookup = CodeReviewUtils.findGitExecutable({
+                platform: process.platform,
+                pathValue,
+                pathExt,
+                skipFolders,
+                isExecutableFile: async file => {
+                    try {
+                        if (!(await fs.promises.stat(file)).isFile()) {
+                            return false
+                        }
+                        if (process.platform !== 'win32') {
+                            await fs.promises.access(file, fs.constants.X_OK)
+                        }
+                        return true
+                    } catch {
+                        return false
+                    }
+                },
+                realpath: file => fs.promises.realpath(file),
+            })
+            CodeReviewUtils.gitLookups.set(cacheKey, lookup)
+        }
+        return lookup
+    }
+
     /**
      * True when Git started in `dir` would use a Git directory whose folder is
      * not named .git. Follows Git's own search order: at each level, from `dir`
@@ -225,20 +336,29 @@ export class CodeReviewUtils {
      * or below it would use that folder's config. So git is not run there at
      * all, and every call also passes {@link GIT_FIXED_OPTIONS}.
      *
-     * Calls for the same cwd that overlap share one folder check, so git
-     * starts in the order the calls were made (getGitDiff: unstaged, then staged).
+     * Git is started by the full path {@link resolveGitPath} finds, never from
+     * `cwd` or a workspace folder. Filter drivers (clean and process programs)
+     * from any config git reads, repository or global, are turned off for the
+     * call (see {@link readFilterDrivers}); diff output is the same for every
+     * file that no filter applies to.
+     *
+     * Calls for the same cwd that overlap share one folder check and one filter
+     * read, so git starts in the order the calls were made (getGitDiff:
+     * unstaged, then staged).
      *
      * @param args Argument vector passed to git (e.g. ['diff', '--', ':(literal)/repo/file.ts'])
      * @param cwd Working directory to run git in
      * @param type Type of command for logging
      * @param logging Logging interface
+     * @param workspaceFolders Workspace folders, never searched for git
      * @returns Promise resolving to command output, or '' on failure
      */
     public static async executeGitCommand(
         args: string[],
         cwd: string,
         type: string,
-        logging: Features['logging']
+        logging: Features['logging'],
+        workspaceFolders: string[] = []
     ): Promise<string> {
         let folderCheck = CodeReviewUtils.pendingFolderChecks.get(cwd)
         if (!folderCheck) {
@@ -251,18 +371,84 @@ export class CodeReviewUtils {
             logging.warn(`Git diff skipped for ${type}: ${cwd} is inside a Git directory not named .git`)
             return ''
         }
-        return new Promise<string>(resolve => {
+        const gitPath = await CodeReviewUtils.resolveGitPath(cwd, workspaceFolders)
+        if (gitPath === undefined) {
+            logging.warn(`Git diff failed for ${type}: git was not found on PATH outside the workspace folders`)
+            return ''
+        }
+        const filterKey = `${gitPath}\0${cwd}`
+        let filterRead = CodeReviewUtils.pendingFilterReads.get(filterKey)
+        if (!filterRead) {
+            filterRead = CodeReviewUtils.readFilterDrivers(gitPath, cwd).finally(() =>
+                CodeReviewUtils.pendingFilterReads.delete(filterKey)
+            )
+            CodeReviewUtils.pendingFilterReads.set(filterKey, filterRead)
+        }
+        const drivers = await filterRead
+        if (drivers === undefined) {
+            logging.warn(`Git diff failed for ${type}: the filter settings of ${cwd} could not be read`)
+            return ''
+        }
+        const filterOptions = drivers.flatMap(driver => [
+            '-c',
+            `filter.${driver}.clean=`,
+            '-c',
+            `filter.${driver}.process=`,
+            '-c',
+            `filter.${driver}.required=false`,
+        ])
+        const { error, stdout, stderr } = await CodeReviewUtils.runGit(gitPath, [...filterOptions, ...args], cwd)
+        if (error) {
+            logging.warn(`Git diff failed for ${type}: ${stderr || error.message}`)
+            return ''
+        }
+        return stdout.trim()
+    }
+
+    /**
+     * The names of the filter drivers that any config git reads in `cwd` defines,
+     * so a call can turn each one off with `-c` options (an empty clean and
+     * process program and required=false), which take precedence over every
+     * config file. Reading config starts no program.
+     *
+     * @returns The driver names, [] when there are none, or undefined when the
+     *   config could not be read or a name can't be passed safely
+     */
+    private static async readFilterDrivers(gitPath: string, cwd: string): Promise<string[] | undefined> {
+        const { error, stdout } = await CodeReviewUtils.runGit(
+            gitPath,
+            ['config', '-z', '--name-only', '--get-regexp', '^filter\\.'],
+            cwd
+        )
+        if (error) {
+            // Exit status 1 means no key matched
+            return error.code === 1 ? [] : undefined
+        }
+        const drivers = new Set<string>()
+        for (const name of stdout.split('\0')) {
+            const lastDot = name.lastIndexOf('.')
+            if (!name.startsWith('filter.') || lastDot <= 'filter.'.length) {
+                continue
+            }
+            drivers.add(name.slice('filter.'.length, lastDot))
+        }
+        const names = [...drivers]
+        return names.every(driver => CodeReviewUtils.SAFE_FILTER_NAME.test(driver)) ? names : undefined
+    }
+
+    /** Run git with {@link GIT_FIXED_OPTIONS} first, no shell, the timeout, and closed stdin */
+    private static runGit(
+        gitPath: string,
+        args: string[],
+        cwd: string
+    ): Promise<{ error: (Error & { code?: unknown }) | null; stdout: string; stderr: string }> {
+        return new Promise(resolve => {
             const child = execFile(
-                'git',
+                gitPath,
                 [...CodeReviewUtils.GIT_FIXED_OPTIONS, ...args],
                 { cwd, timeout: CodeReviewUtils.GIT_TIMEOUT_MS },
                 (error: any, stdout: string, stderr: string) => {
-                    if (error) {
-                        logging.warn(`Git diff failed for ${type}: ${stderr || error.message}`)
-                        resolve('')
-                    } else {
-                        resolve(stdout.trim())
-                    }
+                    resolve({ error, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
                 }
             )
             // git diff reads no input. Closing stdin gives EOF to any program git
@@ -278,9 +464,14 @@ export class CodeReviewUtils {
      * Get git diff for a file or folder
      * @param artifactPath Path to the file or folder
      * @param logging Logging interface
+     * @param workspaceFolders Workspace folders, never searched for git
      * @returns Git diff output as string or null if not in a git repository
      */
-    public static async getGitDiff(artifactPath: string, logging: Features['logging']): Promise<string | null> {
+    public static async getGitDiff(
+        artifactPath: string,
+        logging: Features['logging'],
+        workspaceFolders: string[] = []
+    ): Promise<string | null> {
         logging.info(`Get git diff for path - ${artifactPath}`)
 
         const directoryPath = CodeReviewUtils.getFolderPath(artifactPath)
@@ -294,13 +485,15 @@ export class CodeReviewUtils {
                     ['diff', '--no-ext-diff', '--no-textconv', '--', pathspec],
                     directoryPath,
                     'unstaged',
-                    logging
+                    logging,
+                    workspaceFolders
                 ),
                 CodeReviewUtils.executeGitCommand(
                     ['diff', '--staged', '--no-ext-diff', '--no-textconv', '--', pathspec],
                     directoryPath,
                     'staged',
-                    logging
+                    logging,
+                    workspaceFolders
                 ),
             ])
 
@@ -316,9 +509,14 @@ export class CodeReviewUtils {
      * Get git diff for a file or folder
      * @param artifactPath Path to the file or folder
      * @param logging Logging interface
+     * @param workspaceFolders Workspace folders, never searched for git
      * @returns Git diff output as string or null if not in a git repository
      */
-    public static async getGitDiffNames(artifactPath: string, logging: Features['logging']): Promise<Set<string>> {
+    public static async getGitDiffNames(
+        artifactPath: string,
+        logging: Features['logging'],
+        workspaceFolders: string[] = []
+    ): Promise<Set<string>> {
         logging.info(`Get git diff names for path - ${artifactPath}`)
 
         const directoryPath = CodeReviewUtils.getFolderPath(artifactPath)
@@ -334,7 +532,8 @@ export class CodeReviewUtils {
                     ['diff', '--name-only', '--', pathspec],
                     directoryPath,
                     'unstaged name only',
-                    logging
+                    logging,
+                    workspaceFolders
                 )
             ).split('\n')
             const stagedDiff = (
@@ -342,7 +541,8 @@ export class CodeReviewUtils {
                     ['diff', '--name-only', '--staged', '--', pathspec],
                     directoryPath,
                     'staged name only',
-                    logging
+                    logging,
+                    workspaceFolders
                 )
             ).split('\n')
             unstagedDiff.push(...stagedDiff)
@@ -424,17 +624,19 @@ export class CodeReviewUtils {
      * @param artifact Artifact with path
      * @param isCodeDiffScan Whether to scan for code diff
      * @param logging Logging interface
+     * @param workspaceFolders Workspace folders, never searched for git
      * @returns Promise resolving to diff string
      */
     public static async processArtifactWithDiff(
         artifact: { path: string },
         isCodeDiffScan: boolean,
-        logging: Features['logging']
+        logging: Features['logging'],
+        workspaceFolders: string[] = []
     ): Promise<string> {
         if (!isCodeDiffScan) return ''
 
         try {
-            const diff = await CodeReviewUtils.getGitDiff(artifact.path, logging)
+            const diff = await CodeReviewUtils.getGitDiff(artifact.path, logging, workspaceFolders)
             return diff ? `${diff}\n` : ''
         } catch (diffError) {
             logging.warn(`Failed to get git diff for ${artifact.path}: ${diffError}`)

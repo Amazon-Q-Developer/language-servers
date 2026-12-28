@@ -1022,7 +1022,8 @@ export class CodeReview {
                 const fileDiff = await CodeReviewUtils.processArtifactWithDiff(
                     { path: readPath },
                     isCodeDiffScan,
-                    this.logging
+                    this.logging,
+                    canonicalWorkspaceRoots
                 )
                 if (fileDiff.length > 0) {
                     codeDiffFiles.add(readPath)
@@ -1091,7 +1092,8 @@ export class CodeReview {
                     const fileDiff = await CodeReviewUtils.processArtifactWithDiff(
                         { path: includedFile },
                         isCodeDiffScan,
-                        this.logging
+                        this.logging,
+                        canonicalWorkspaceRoots
                     )
                     if (fileDiff.length > 0) {
                         codeDiffFiles.add(includedFile)
