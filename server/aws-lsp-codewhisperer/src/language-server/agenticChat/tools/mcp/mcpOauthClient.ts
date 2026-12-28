@@ -212,16 +212,18 @@ function failureForLog(e: unknown): string {
 }
 
 /**
- * The error of a check that discovery keeps (OAuthClient.discoverAS): a URL that assertSecureEndpoint or the address
- * checks refuse, a discovery redirect that is not followed, or metadata for another resource or issuer.
+ * The error of a check that refuses a URL or metadata: a URL that assertSecureEndpoint or the address checks refuse, a
+ * discovery redirect that is not followed, or metadata for another resource or issuer. Discovery
+ * (OAuthClient.discoverAS) keeps these errors.
  */
-class OAuthRefusalError extends Error {}
+export class OAuthRefusalError extends Error {}
 
 /**
  * The error of a discovery that found no usable metadata after a refusal (OAuthRefusalError), in place of the static
- * endpoints, which have no registration endpoint. Its message is the message of the first refusal, which is its cause.
+ * endpoints, which have no registration endpoint. It is a refusal too: its message is the message of the first
+ * refusal, which is its cause.
  */
-class DiscoveryRefusedError extends Error {}
+export class DiscoveryRefusedError extends OAuthRefusalError {}
 
 /**
  * The MCP server URL for the OAuth `resource` parameter: a copy without its user name, password and fragment. The

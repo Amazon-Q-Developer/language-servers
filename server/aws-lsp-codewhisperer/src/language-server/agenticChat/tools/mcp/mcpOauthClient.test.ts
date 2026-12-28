@@ -9,7 +9,7 @@ import * as crypto from 'crypto'
 import * as http from 'http'
 import { EventEmitter } from 'events'
 import * as path from 'path'
-import { OAuthClient } from './mcpOauthClient'
+import { OAuthClient, OAuthRefusalError } from './mcpOauthClient'
 
 const fakeLogger = {
     log: () => {},
@@ -2447,6 +2447,9 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
                 const error = await rejectionOf((OAuthClient as any).discoverAS(publicServer))
 
                 expect(error.message).to.equal(message)
+                // A refusal too, with the first refusal as its cause
+                expect(error).to.be.instanceOf(OAuthRefusalError)
+                expect(error.cause).to.be.instanceOf(OAuthRefusalError).and.have.property('message', message)
             })
         }
 
@@ -2494,11 +2497,27 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
                 expect(error.message).to.equal(
                     `OAuth: ${label} is on a private address, which this MCP server cannot send the client to`
                 )
+                expect(error).to.be.instanceOf(OAuthRefusalError)
                 // The registration endpoint never gets the registration request
                 sinon.assert.notCalled(fetchStub)
                 sinon.assert.notCalled(showDocument)
             })
         }
+
+        it('registers no client when the token endpoint is not a valid URL', async () => {
+            sinon.stub(OAuthClient as any, 'discoverAS').resolves({
+                issuer: 'https://auth.example.com',
+                authorization_endpoint: 'https://auth.example.com/authorize',
+                token_endpoint: 'not a url',
+                registration_endpoint: 'https://auth.example.com/register',
+            })
+
+            const error = await rejectionOf(OAuthClient.getValidAccessToken(publicServer, { interactive: true }))
+
+            expect(error.message).to.equal('OAuth: token endpoint is not a valid URL')
+            sinon.assert.notCalled(fetchStub)
+            sinon.assert.notCalled(showDocument)
+        })
 
         it('fails with the first refusal of discovery, not with a missing registration endpoint', async () => {
             fetchStub.callsFake(async (url: string) => {
@@ -2520,6 +2539,8 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             expect(error.message).to.equal(
                 'OAuth: authorization server is on a private address, which this MCP server cannot send the client to'
             )
+            // McpManager shows the text of a refusal (mcpManager.test.ts)
+            expect(error).to.be.instanceOf(OAuthRefusalError)
             sinon.assert.notCalled(showDocument)
         })
     })
@@ -2628,6 +2649,25 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 [pathAwarePrm]: { resource: 'https://other.example.com/mcp' },
                 'https://mcp.example.com/.well-known/oauth-authorization-server': asMeta,
             })
+
+            expect(await (OAuthClient as any).discoverAS(server)).to.deep.equal(asMeta)
+        })
+
+        it('uses the metadata of a WWW-Authenticate link after a refusal in step 1', async () => {
+            const link = 'https://meta.example.com/prm'
+            const asMeta = {
+                issuer: 'https://as.example.com',
+                authorization_endpoint: 'https://as.example.com/authorize',
+                token_endpoint: 'https://as.example.com/token',
+            }
+            serve(
+                {
+                    [pathAwarePrm]: { resource: 'https://other.example.com/mcp' },
+                    [link]: { resource: server.href, authorization_servers: ['https://as.example.com'] },
+                    'https://as.example.com/.well-known/oauth-authorization-server': asMeta,
+                },
+                { 'www-authenticate': `Bearer resource_metadata="${link}"` }
+            )
 
             expect(await (OAuthClient as any).discoverAS(server)).to.deep.equal(asMeta)
         })
