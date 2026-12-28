@@ -81,6 +81,14 @@ function stubPublicDns(): sinon.SinonStub {
     return sinon.stub(OAuthClient as any, 'lookupHost').resolves([{ address: '93.184.216.34', family: 4 }])
 }
 
+/** The error that `promise` rejects with. Fails the test when it resolves. */
+function rejectionOf(promise: Promise<unknown>): Promise<Error> {
+    return promise.then(
+        () => expect.fail('should have thrown'),
+        (e: Error) => e
+    )
+}
+
 describe('OAuthClient helpers', () => {
     it('computeKey() generates deterministic SHA-256 hex', () => {
         const url = new URL('https://example.com/api')
@@ -563,7 +571,7 @@ describe('OAuthClient.discoverAS()', () => {
         expect(result.scopes_supported).to.deep.equal(['custom:scope'])
     })
 
-    it('ignores a plaintext HTTP authorization server from PRM and never fetches it', async () => {
+    it('refuses a plaintext HTTP authorization server from PRM and never fetches it', async () => {
         fetchStub.callsFake(async (url: string) => {
             if (url.includes('.well-known/oauth-protected-resource')) {
                 return {
@@ -577,10 +585,10 @@ describe('OAuthClient.discoverAS()', () => {
             return { ok: false, status: 404, text: async () => '', headers: { get: () => '' } }
         })
 
-        const result = await (OAuthClient as any).discoverAS(new URL('https://mcp.example.com/mcp'))
+        const error = await rejectionOf((OAuthClient as any).discoverAS(new URL('https://mcp.example.com/mcp')))
 
-        // Falls through to synthesized endpoints on the original https server, never the http AS.
-        expect(result.authorization_endpoint).to.equal('https://mcp.example.com/mcp/authorize')
+        // Discovery finds no other metadata, so it fails with the refusal of the http AS in place of static endpoints
+        expect(error.message).to.equal('OAuth: authorization server must use HTTPS unless it is a loopback address')
         const fetchedInsecure = fetchStub
             .getCalls()
             .some((c: sinon.SinonSpyCall) => String(c.args[0]).includes('insecure.example.com'))
@@ -603,7 +611,7 @@ describe('OAuthClient.discoverAS()', () => {
             ['http://10.0.0.5:8080/mcp', 'http://10.0.0.6:8080/custom-prm', false],
         ]
         for (const [server, link, allowed] of cases) {
-            it(`${allowed ? 'uses' : 'ignores'} ${link} from the MCP server ${server}`, async () => {
+            it(`${allowed ? 'uses' : 'refuses'} ${link} from the MCP server ${server}`, async () => {
                 const resource = new URL(server)
                 const metadataUrl = new URL(link, resource).toString()
                 fetchStub.callsFake(async (url: string, init?: any) => {
@@ -630,19 +638,22 @@ describe('OAuthClient.discoverAS()', () => {
                     return { ok: false, status: 404, headers: { get: () => null }, text: async () => '' }
                 })
 
-                const result = await (OAuthClient as any).discoverAS(resource)
+                const result = await (OAuthClient as any).discoverAS(resource).catch((e: Error) => e)
 
                 expect(fetchStub.withArgs(metadataUrl).calledOnce).to.equal(allowed)
                 if (allowed) {
                     expect(result).to.deep.equal(asMeta)
                 } else {
-                    expect(result.authorization_endpoint).to.equal(`${server}/authorize`)
+                    // Discovery finds no other metadata, so it fails with the refusal of the link
+                    expect(result.message).to.equal(
+                        'OAuth: resource metadata must use HTTPS unless it is a loopback address'
+                    )
                 }
             })
         }
     })
 
-    it('ignores a plaintext resource_metadata URL from the WWW-Authenticate header', async () => {
+    it('refuses a plaintext resource_metadata URL from the WWW-Authenticate header', async () => {
         fetchStub.callsFake(async (url: string, init?: any) => {
             if (url.includes('.well-known/oauth-protected-resource')) {
                 return { ok: false, status: 404 } // step 1 (PRM) fails
@@ -662,11 +673,11 @@ describe('OAuthClient.discoverAS()', () => {
             return { ok: false, status: 404, text: async () => '' } // step 3 well-known fails
         })
 
-        const result = await (OAuthClient as any).discoverAS(new URL('https://mcp.example.com/mcp'))
+        const error = await rejectionOf((OAuthClient as any).discoverAS(new URL('https://mcp.example.com/mcp')))
 
         // The http resource_metadata link is rejected (the host is public, so only the https rule refuses it);
-        // discovery falls through to synthesized endpoints, and the link is never fetched.
-        expect(result.authorization_endpoint).to.equal('https://mcp.example.com/mcp/authorize')
+        // discovery finds no other metadata, so it fails with that refusal, and the link is never fetched.
+        expect(error.message).to.equal('OAuth: resource metadata must use HTTPS unless it is a loopback address')
         const fetchedMeta = fetchStub
             .getCalls()
             .some((c: sinon.SinonSpyCall) => String(c.args[0]).includes('meta.example.com'))
@@ -2142,7 +2153,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
         sinon.assert.notCalled(writeFile)
     })
 
-    it('discovery skips an authorization server on a private address for a public MCP server', async () => {
+    it('discovery fails with the refusal of an authorization server on a private address for a public MCP server', async () => {
         const fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat').callsFake(async (url: unknown) => {
             if (String(url).includes('oauth-protected-resource')) {
                 return {
@@ -2154,11 +2165,25 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             return { ok: false, status: 404, headers: { get: () => null }, text: async () => '' }
         })
 
-        const meta = await (OAuthClient as any).discoverAS(publicServer)
+        const error = await rejectionOf((OAuthClient as any).discoverAS(publicServer))
 
         expect(fetchStub.getCalls().some((c: sinon.SinonSpyCall) => String(c.args[0]).includes('10.0.0.5'))).to.be.false
-        // Discovery falls through to the endpoints on the MCP server itself
-        expect(meta.token_endpoint).to.equal('https://mcp.example.com/mcp/access_token')
+        // Discovery finds no other metadata, so it fails with the refusal in place of static endpoints
+        expect(error.message).to.equal(
+            'OAuth: authorization server is on a private address, which this MCP server cannot send the client to'
+        )
+    })
+
+    it('discovery fails with a refusal of the connection lookup when it finds no metadata', async () => {
+        // The host name of the MCP server resolves to a link-local address, so every request of the discovery fails
+        // in the lookup of its connection, which runs in the request that fetchCompat sends
+        const error = await rejectionOf(
+            (OAuthClient as any).discoverAS(new URL('https://mcp.metadata.example.com/mcp'))
+        )
+
+        expect(error.message).to.equal(
+            'OAuth: resource metadata is on a link-local or reserved address, which the client does not connect to'
+        )
     })
 
     it('logs the origin and the error of each refused authorization server metadata URL', async () => {
@@ -2370,6 +2395,110 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
         expect(showDocument.called).to.be.false
         expect(fetchStub.called).to.be.false
     })
+
+    describe('discovery that fails with the refusal of a check', () => {
+        const notFound = { ok: false, status: 404, headers: { get: () => null }, text: async () => '' }
+        const redirectTo = (location: string) => () => ({
+            ok: false,
+            status: 302,
+            headers: { get: (name: string) => (name === 'location' ? location : null) },
+        })
+        const metadataNaming = (authorizationServer: string) => () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ resource: publicServer.href, authorization_servers: [authorizationServer] }),
+        })
+        const cases: [string, () => unknown, string][] = [
+            [
+                'names an authorization server URL that does not parse',
+                metadataNaming('not a url'),
+                'OAuth: authorization server is not a valid URL',
+            ],
+            [
+                'names an authorization server whose host name does not resolve',
+                metadataNaming('https://unknown.example.com'),
+                'OAuth: authorization server has a host name that could not be resolved',
+            ],
+            [
+                'names an authorization server on a link-local address',
+                metadataNaming('https://169.254.169.254'),
+                'OAuth: authorization server is on a link-local or reserved address, which this MCP server cannot send the client to',
+            ],
+            [
+                'redirects to a URL that does not use HTTPS',
+                redirectTo('http://mcp.example.com/prm'),
+                'OAuth: the resource metadata redirected to a URL that does not use HTTPS',
+            ],
+            [
+                'redirects too often',
+                redirectTo('/.well-known/oauth-protected-resource/mcp'),
+                'OAuth: too many redirects for the resource metadata',
+            ],
+        ]
+        for (const [what, answer, message] of cases) {
+            it(`fails with the refusal when the resource metadata ${what}`, async () => {
+                // The protected resource metadata URLs give `answer`, every other URL 404
+                sinon
+                    .stub(OAuthClient as any, 'fetchCompat')
+                    .callsFake(async (url: unknown) =>
+                        String(url).includes('oauth-protected-resource') ? answer() : notFound
+                    )
+
+                const error = await rejectionOf((OAuthClient as any).discoverAS(publicServer))
+
+                expect(error.message).to.equal(message)
+            })
+        }
+
+        it('fails with the refusal of a localhost name with an address that is not loopback', async () => {
+            lookup.callsFake(async () => [{ address: '93.184.216.34', family: 4 }])
+
+            const error = await rejectionOf((OAuthClient as any).discoverAS(new URL('http://mcp.localhost:3000/mcp')))
+
+            expect(error.message).to.equal(
+                'OAuth: resource metadata has a localhost name with an address that is not loopback, which the client does not connect to'
+            )
+        })
+    })
+
+    describe('sign-in in the browser after a discovery that the checks refuse', () => {
+        const redirectUri = 'http://localhost:12345/oauth/callback'
+        let showDocument: sinon.SinonStub
+        let fetchStub: sinon.SinonStub
+
+        beforeEach(() => {
+            showDocument = sinon.stub().rejects(new Error('BROWSER_LAUNCHED'))
+            OAuthClient.initialize(fakeWorkspace, fakeLogger as any, { window: { showDocument } } as any)
+            fetchStub = sinon.stub(OAuthClient as any, 'fetchCompat')
+            // Nothing cached, so the sign-in discovers the endpoints and registers a client
+            sinon.stub(OAuthClient as any, 'read').resolves(undefined)
+            const callback = Object.assign(new EventEmitter(), { close: (done: () => void) => done() })
+            sinon.stub(OAuthClient as any, 'buildCallbackServer').resolves({ server: callback, redirectUri })
+        })
+
+        it('fails with the first refusal of discovery, not with a missing registration endpoint', async () => {
+            fetchStub.callsFake(async (url: string) => {
+                if (url.includes('oauth-protected-resource')) {
+                    return {
+                        ok: true,
+                        status: 200,
+                        json: async () => ({
+                            resource: publicServer.href,
+                            authorization_servers: ['https://10.0.0.5'],
+                        }),
+                    }
+                }
+                return { ok: false, status: 404, headers: { get: () => null }, text: async () => '' }
+            })
+
+            const error = await rejectionOf(OAuthClient.getValidAccessToken(publicServer, { interactive: true }))
+
+            expect(error.message).to.equal(
+                'OAuth: authorization server is on a private address, which this MCP server cannot send the client to'
+            )
+            sinon.assert.notCalled(showDocument)
+        })
+    })
 })
 
 describe('OAuthClient check of the resource and the issuer in discovered metadata', () => {
@@ -2457,10 +2586,26 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 },
             })
 
-            const meta = await (OAuthClient as any).discoverAS(server)
+            const error = await rejectionOf((OAuthClient as any).discoverAS(server))
 
             expect(fetchStub.getCalls().some(c => String(c.args[0]).includes('as.example.com'))).to.be.false
-            expect(meta.token_endpoint).to.equal('https://mcp.example.com/mcp/access_token')
+            expect(error.message).to.equal(
+                'OAuth: the resource of the path-aware resource metadata at https://mcp.example.com is not the MCP server URL'
+            )
+        })
+
+        it('uses metadata that a later step finds after a refusal', async () => {
+            const asMeta = {
+                issuer: 'https://mcp.example.com',
+                authorization_endpoint: 'https://mcp.example.com/authorize',
+                token_endpoint: 'https://mcp.example.com/token',
+            }
+            serve({
+                [pathAwarePrm]: { resource: 'https://other.example.com/mcp' },
+                'https://mcp.example.com/.well-known/oauth-authorization-server': asMeta,
+            })
+
+            expect(await (OAuthClient as any).discoverAS(server)).to.deep.equal(asMeta)
         })
 
         it('checks the resource of metadata from the WWW-Authenticate header against the MCP server URL', async () => {
@@ -2483,11 +2628,16 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                     { 'www-authenticate': `Bearer resource_metadata="${link}"` }
                 )
 
-                const meta = await (OAuthClient as any).discoverAS(server)
+                const result = await (OAuthClient as any).discoverAS(server).catch((e: Error) => e)
 
-                expect(meta.token_endpoint).to.equal(
-                    used ? 'https://as.example.com/token' : 'https://mcp.example.com/mcp/access_token'
-                )
+                if (used) {
+                    expect(result.token_endpoint).to.equal('https://as.example.com/token')
+                } else {
+                    // Discovery finds no other metadata, so it fails with the refusal of the linked metadata
+                    expect(result.message).to.equal(
+                        'the resource of the resource metadata at https://meta.example.com is not the MCP server URL'
+                    )
+                }
                 expect(
                     info.calledWith(
                         'OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at https://meta.example.com is not the MCP server URL'
@@ -2530,12 +2680,17 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 { 'www-authenticate': 'Bearer resource_metadata="/prm"' }
             )
 
-            await (OAuthClient as any).discoverAS(serverWithCredentials)
+            const error = await rejectionOf((OAuthClient as any).discoverAS(serverWithCredentials))
 
+            // The error of the sign-in is the first refusal, without them too
+            expect(error.message).to.equal(
+                'OAuth: the resource of the path-aware resource metadata at https://mcp.example.com is not the MCP server URL'
+            )
             expect(logLines()).to.include.members([
                 pathAwareIgnored,
                 'OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at https://mcp.example.com is not the MCP server URL',
                 'OAuth: ignoring the authorization server metadata at https://mcp.example.com: its issuer is not the authorization server it was requested for',
+                'OAuth: discovery found no usable metadata after a refusal — OAuth: the resource of the path-aware resource metadata at https://mcp.example.com is not the MCP server URL',
             ])
         })
 
@@ -2545,8 +2700,26 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             await (OAuthClient as any).discoverAS(serverWithCredentials)
 
             expect(logLines()).to.include(
-                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com (resource metadata) — '
+                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com (resource metadata)'
             )
+        })
+
+        it('logs a failed request for a resource metadata link without the text of the response', async () => {
+            const linkHeaders: Record<string, string> = { 'www-authenticate': 'Bearer resource_metadata="/prm"' }
+            fetchStub.callsFake(async () => ({
+                ok: false,
+                status: 404,
+                headers: { get: (name: string) => linkHeaders[name] ?? null },
+                text: async () => 'text of the response',
+            }))
+
+            await (OAuthClient as any).discoverAS(serverWithCredentials)
+
+            const lines = logLines()
+            expect(lines).to.include(
+                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com (resource metadata)'
+            )
+            expect(lines.join('\n')).to.not.include('text of the response')
         })
 
         it('logs resource metadata without an authorization server without them', async () => {
@@ -2606,10 +2779,17 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
             return lines
         }
 
+        /** The error of a discovery that fails with a refusal, checked for the path of the MCP server URL */
+        async function discoveryError(rs: URL = serverWithPath): Promise<Error> {
+            const error = await rejectionOf((OAuthClient as any).discoverAS(rs))
+            expect(error.message).to.not.include('SECRET')
+            return error
+        }
+
         it('logs ignored path-aware resource metadata with the origin only', async () => {
             serve({ [pathAwareOfPath]: { resource: 'https://other.example.com/mcp' } })
 
-            await (OAuthClient as any).discoverAS(serverWithPath)
+            await discoveryError()
 
             expect(logLines()).to.include(pathAwareIgnored)
         })
@@ -2617,7 +2797,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
         it('logs ignored root resource metadata with the origin only', async () => {
             serve({ [rootPrm]: { resource: 'https://other.example.com/mcp' } })
 
-            await (OAuthClient as any).discoverAS(serverWithPath)
+            await discoveryError()
 
             expect(logLines()).to.include(
                 'OAuth: ignoring the root resource metadata at https://mcp.example.com: its resource is not the MCP server URL'
@@ -2627,7 +2807,7 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
         it('labels the only resource metadata URL of an MCP server URL without a path as root', async () => {
             serve({ [rootPrm]: { resource: 'https://other.example.com/mcp' } })
 
-            await (OAuthClient as any).discoverAS(new URL('https://mcp.example.com'))
+            await discoveryError(new URL('https://mcp.example.com'))
 
             const ignored = logLines().filter(line => /^OAuth: ignoring the \S+ resource metadata at /.test(line))
             expect(ignored).to.deep.equal([
@@ -2654,14 +2834,14 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
 
             expect(fetchStub.getCalls().some(c => c.args[0] === link)).to.be.true
             expect(logLines()).to.include(
-                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com (resource metadata) — '
+                'OAuth: WWW-Authenticate discovery failed — HTTP 404@https://mcp.example.com (resource metadata)'
             )
         })
 
         it('logs resource metadata of a link for another resource with the origin only', async () => {
             serve({ [link]: { resource: 'https://other.example.com/mcp' } }, linkHeader)
 
-            await (OAuthClient as any).discoverAS(serverWithPath)
+            await discoveryError()
 
             expect(logLines()).to.include(
                 'OAuth: WWW-Authenticate discovery failed — the resource of the resource metadata at https://mcp.example.com is not the MCP server URL'
@@ -2691,12 +2871,21 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 linkHeader
             )
 
-            await (OAuthClient as any).discoverAS(serverWithPath)
+            const error = await discoveryError()
 
-            expect(logLines()).to.include.members([
+            // The authorization server of the link has no metadata of its issuer, so discovery ends with that refusal
+            // and does not fall back to static endpoints
+            const issuerRefusal =
+                'OAuth: the issuer of the authorization server metadata at https://mcp.example.com is not the authorization server it was requested for'
+            expect(error.message).to.equal(issuerRefusal)
+            const lines = logLines()
+            expect(lines).to.include.members([
                 'OAuth: ignoring the authorization server metadata at https://mcp.example.com: its issuer is not the authorization server it was requested for',
-                'OAuth: no well-known on https://mcp.example.com, falling back to static endpoints',
+                `OAuth: discovery found no usable metadata after a refusal — ${issuerRefusal}`,
             ])
+            expect(lines).to.not.include(
+                'OAuth: no well-known on https://mcp.example.com, falling back to static endpoints'
+            )
         })
 
         it('names the origin and the label, not the path, in the error of a failed JSON request', async () => {
@@ -2771,9 +2960,11 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                 },
             })
 
-            const meta = await (OAuthClient as any).discoverAS(server)
+            const error = await rejectionOf((OAuthClient as any).discoverAS(server))
 
-            expect(meta.token_endpoint).to.equal('https://mcp.example.com/mcp/access_token')
+            expect(error.message).to.equal(
+                'OAuth: the issuer of the authorization server metadata at https://mcp.example.com is not the authorization server it was requested for'
+            )
         })
 
         it('finds the metadata of an authorization server with a path from the WWW-Authenticate header', async () => {
@@ -2802,22 +2993,68 @@ describe('OAuthClient check of the resource and the issuer in discovered metadat
                     'https://auth.example.com/.well-known/oauth-authorization-server': { issuer, ...endpoints },
                 })
 
-                const meta = await (OAuthClient as any).fetchASFromResourceMeta(
-                    { resource: server.href, authorization_server: 'https://auth.example.com' },
-                    'https://mcp.example.com/prm',
-                    server
-                )
+                const result = await (OAuthClient as any)
+                    .fetchASFromResourceMeta(
+                        { resource: server.href, authorization_server: 'https://auth.example.com' },
+                        'https://mcp.example.com/prm',
+                        server
+                    )
+                    .catch((e: Error) => e)
 
-                // Without metadata of the right issuer, the endpoints are built from the authorization server URL
-                expect(meta).to.deep.equal(
-                    used
-                        ? { issuer, ...endpoints }
-                        : {
-                              authorization_endpoint: 'https://auth.example.com/authorize',
-                              token_endpoint: 'https://auth.example.com/access_token',
-                          }
-                )
+                // Without metadata of the right issuer, it fails with the issuer refusal in place of static endpoints
+                if (used) {
+                    expect(result).to.deep.equal({ issuer, ...endpoints })
+                } else {
+                    expect(result.message).to.equal(
+                        'OAuth: the issuer of the authorization server metadata at https://auth.example.com is not the authorization server it was requested for'
+                    )
+                }
             }
+        })
+
+        it('falls back to static endpoints of an authorization server from the WWW-Authenticate header without metadata', async () => {
+            serve({})
+
+            const meta = await (OAuthClient as any).fetchASFromResourceMeta(
+                { resource: server.href, authorization_server: 'https://auth.example.com' },
+                'https://mcp.example.com/prm',
+                server
+            )
+
+            // Only requests that fail, and no refusal, so the endpoints are built from the authorization server URL
+            expect(meta).to.deep.equal({
+                authorization_endpoint: 'https://auth.example.com/authorize',
+                token_endpoint: 'https://auth.example.com/access_token',
+            })
+        })
+
+        it('ends discovery with the refusal of the WWW-Authenticate path without trying the next step', async () => {
+            serve(
+                {
+                    'https://meta.example.com/prm': {
+                        resource: server.href,
+                        authorization_servers: ['https://auth.example.com'],
+                    },
+                    'https://auth.example.com/.well-known/oauth-authorization-server': {
+                        issuer: 'https://other.example.com',
+                        ...endpoints,
+                    },
+                    // Metadata on the MCP server origin, which step 3 would find
+                    'https://mcp.example.com/.well-known/oauth-authorization-server': {
+                        issuer: 'https://mcp.example.com',
+                        ...endpoints,
+                    },
+                },
+                { 'www-authenticate': 'Bearer resource_metadata="https://meta.example.com/prm"' }
+            )
+
+            const error = await rejectionOf((OAuthClient as any).discoverAS(server))
+
+            expect(error.message).to.equal(
+                'OAuth: the issuer of the authorization server metadata at https://auth.example.com is not the authorization server it was requested for'
+            )
+            const step3 = 'https://mcp.example.com/.well-known/oauth-authorization-server'
+            expect(fetchStub.getCalls().some(c => c.args[0] === step3)).to.be.false
         })
     })
 })

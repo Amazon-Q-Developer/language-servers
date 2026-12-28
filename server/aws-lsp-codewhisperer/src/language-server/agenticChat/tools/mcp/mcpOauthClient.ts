@@ -212,6 +212,18 @@ function failureForLog(e: unknown): string {
 }
 
 /**
+ * The error of a check that discovery keeps (OAuthClient.discoverAS): a URL that assertSecureEndpoint or the address
+ * checks refuse, a discovery redirect that is not followed, or metadata for another resource or issuer.
+ */
+class OAuthRefusalError extends Error {}
+
+/**
+ * The error of a discovery that found no usable metadata after a refusal (OAuthRefusalError), in place of the static
+ * endpoints, which have no registration endpoint. Its message is the message of the first refusal, which is its cause.
+ */
+class DiscoveryRefusedError extends Error {}
+
+/**
  * The MCP server URL for the OAuth `resource` parameter: a copy without its user name, password and fragment. The
  * path and query are kept, as in resourceUrlFromServerUrl of the MCP SDK (RFC 8707 section 2 allows a query), so the
  * authorization server receives the query of the MCP server URL.
@@ -512,16 +524,19 @@ export class OAuthClient {
      * 2. WWW-Authenticate header resource_metadata link
      * 3. RFC 8414 / OIDC well-known endpoints on the resource server
      * 4. Fallback to synthesized static endpoints
+     * Where it would return static endpoints, at the end of step 2 or at step 4, a discovery that met a refusal
+     * (OAuthRefusalError) throws a DiscoveryRefusedError with the message of the first one instead (staticEndpoints).
      */
     private static async discoverAS(rs: URL): Promise<Meta> {
+        const refusals: OAuthRefusalError[] = []
         // Step 1: RFC 9728 Protected Resource Metadata
         try {
-            const prm = await this.discoverProtectedResourceMetadata(rs)
+            const prm = await this.discoverProtectedResourceMetadata(rs, refusals)
             if (prm) {
                 const asUrl = prm.authorization_servers?.[0]
                 if (asUrl) {
                     this.assertSecureEndpoint(String(asUrl), 'authorization server')
-                    const asMeta = await this.discoverAuthorizationServerMetadata(new URL(asUrl), rs)
+                    const asMeta = await this.discoverAuthorizationServerMetadata(new URL(asUrl), rs, refusals)
                     if (asMeta) {
                         if (!asMeta.scopes_supported && prm.scopes_supported) {
                             asMeta.scopes_supported = prm.scopes_supported
@@ -532,6 +547,7 @@ export class OAuthClient {
             }
         } catch (e) {
             this.logger.info(`OAuth: RFC 9728 discovery failed — ${e instanceof Error ? e.message : String(e)}`)
+            this.noteRefusal(refusals, e)
         }
 
         // Step 2: HEAD → WWW-Authenticate → resource_metadata link
@@ -548,27 +564,54 @@ export class OAuthClient {
                 }
                 const raw = await this.json<any>(metaUrl.toString(), rs, 'resource metadata')
                 if (!this.resourceMatches(raw?.resource, rs)) {
-                    throw new Error(
+                    throw new OAuthRefusalError(
                         `the resource of the resource metadata at ${urlForLog(metaUrl)} is not the MCP server URL`
                     )
                 }
-                return await this.fetchASFromResourceMeta(raw, metaUrl.toString(), rs)
+                return await this.fetchASFromResourceMeta(raw, metaUrl.toString(), rs, refusals)
             }
         } catch (e) {
-            this.logger.info(`OAuth: WWW-Authenticate discovery failed — ${e instanceof Error ? e.message : String(e)}`)
+            // staticEndpoints ended the discovery with a refusal, so the next step is not tried
+            if (e instanceof DiscoveryRefusedError) {
+                throw e
+            }
+            this.logger.info(`OAuth: WWW-Authenticate discovery failed — ${failureForLog(e)}`)
+            this.noteRefusal(refusals, e)
         }
 
         // Step 3: Well-known endpoints on the resource server
-        const asMeta = await this.discoverAuthorizationServerMetadata(new URL('/', rs), rs)
+        const asMeta = await this.discoverAuthorizationServerMetadata(new URL('/', rs), rs, refusals)
         if (asMeta) {
             return asMeta
         }
 
         // Step 4: Fallback to static endpoints
         const base = (rs.origin + rs.pathname).replace(/\/+$/, '')
+        const endpoints = this.staticEndpoints(base, refusals)
         this.logger.warn(
             `OAuth: all discovery failed, synthesizing endpoints from the path of the MCP server at ${rs.origin}`
         )
+        return endpoints
+    }
+
+    /** Adds `e` to `refusals` if it is an OAuthRefusalError */
+    private static noteRefusal(refusals: OAuthRefusalError[], e: unknown): void {
+        if (e instanceof OAuthRefusalError) {
+            refusals.push(e)
+        }
+    }
+
+    /**
+     * The static endpoints under `base`, which discovery falls back to and which have no registration endpoint. When
+     * `refusals`, the refusals that the discovery met, is not empty, logs and throws a DiscoveryRefusedError with the
+     * message of the first one instead, so that the sign-in fails with that reason.
+     */
+    private static staticEndpoints(base: string, refusals: readonly OAuthRefusalError[]): Meta {
+        const [first] = refusals
+        if (first) {
+            this.logger.warn(`OAuth: discovery found no usable metadata after a refusal — ${failureForLog(first)}`)
+            throw new DiscoveryRefusedError(first.message, { cause: first })
+        }
         return {
             authorization_endpoint: `${base}/authorize`,
             token_endpoint: `${base}/access_token`,
@@ -577,9 +620,12 @@ export class OAuthClient {
 
     /**
      * RFC 9728: Discover OAuth Protected Resource Metadata.
-     * Tries path-aware URL first, then root fallback.
+     * Tries path-aware URL first, then root fallback. Adds the refusals of checks to `refusals`.
      */
-    private static async discoverProtectedResourceMetadata(rs: URL): Promise<any | undefined> {
+    private static async discoverProtectedResourceMetadata(
+        rs: URL,
+        refusals: OAuthRefusalError[] = []
+    ): Promise<any | undefined> {
         const pathname = rs.pathname.endsWith('/') ? rs.pathname.slice(0, -1) : rs.pathname
         const hasPath = pathname !== '' && pathname !== '/'
         // The kind of each URL names it in the log lines, which leave out the path
@@ -611,6 +657,7 @@ export class OAuthClient {
                 this.logger.info(
                     `OAuth: ignoring the ${kind} resource metadata at ${urlForLog(url)} — ${failureForLog(e)}`
                 )
+                this.noteRefusal(refusals, e)
                 continue // Try next URL
             }
             if (this.resourceMatches(prm?.resource, rs)) {
@@ -618,6 +665,11 @@ export class OAuthClient {
             }
             this.logger.info(
                 `OAuth: ignoring the ${kind} resource metadata at ${urlForLog(url)}: its resource is not the MCP server URL`
+            )
+            refusals.push(
+                new OAuthRefusalError(
+                    `OAuth: the resource of the ${kind} resource metadata at ${urlForLog(url)} is not the MCP server URL`
+                )
             )
         }
         return undefined
@@ -660,9 +712,13 @@ export class OAuthClient {
 
     /**
      * Discover Authorization Server Metadata via RFC 8414 and OIDC Discovery.
-     * Matches the MCP SDK's buildDiscoveryUrls pattern.
+     * Matches the MCP SDK's buildDiscoveryUrls pattern. Adds the refusals of checks to `refusals`.
      */
-    private static async discoverAuthorizationServerMetadata(asUrl: URL, rs: URL): Promise<Meta | undefined> {
+    private static async discoverAuthorizationServerMetadata(
+        asUrl: URL,
+        rs: URL,
+        refusals: OAuthRefusalError[] = []
+    ): Promise<Meta | undefined> {
         const pathname = asUrl.pathname.endsWith('/') ? asUrl.pathname.slice(0, -1) : asUrl.pathname
         const hasPath = pathname !== '' && pathname !== '/'
 
@@ -677,7 +733,7 @@ export class OAuthClient {
         }
 
         for (const url of urlsToTry) {
-            const meta = await this.authorizationServerMetadata(url, asUrl, rs)
+            const meta = await this.authorizationServerMetadata(url, asUrl, rs, refusals)
             if (meta) {
                 return meta
             }
@@ -687,12 +743,13 @@ export class OAuthClient {
 
     /**
      * The authorization server metadata at `url`, or undefined when the request fails or the metadata does not name
-     * `issuer`, the issuer that the URL was built from.
+     * `issuer`, the issuer that the URL was built from. Adds a refusal of a check, or of the issuer, to `refusals`.
      */
     private static async authorizationServerMetadata(
         url: string,
         issuer: string | URL,
-        rs: URL
+        rs: URL,
+        refusals: OAuthRefusalError[] = []
     ): Promise<Meta | undefined> {
         let meta: Meta
         try {
@@ -701,6 +758,7 @@ export class OAuthClient {
             this.logger.info(
                 `OAuth: ignoring the authorization server metadata at ${urlForLog(url)} — ${failureForLog(e)}`
             )
+            this.noteRefusal(refusals, e)
             return undefined
         }
         if (this.issuerMatches(meta?.issuer, issuer)) {
@@ -709,11 +767,25 @@ export class OAuthClient {
         this.logger.info(
             `OAuth: ignoring the authorization server metadata at ${urlForLog(url)}: its issuer is not the authorization server it was requested for`
         )
+        refusals.push(
+            new OAuthRefusalError(
+                `OAuth: the issuer of the authorization server metadata at ${urlForLog(url)} is not the authorization server it was requested for`
+            )
+        )
         return undefined
     }
 
-    /** Follow authorization_server(s) in resource_metadata JSON */
-    private static async fetchASFromResourceMeta(raw: any, metaUrl: string, rs: URL): Promise<Meta> {
+    /**
+     * Follow authorization_server(s) in resource_metadata JSON. Without usable metadata of that authorization server,
+     * returns static endpoints built from its URL, or, when `refusals` is not empty, throws a DiscoveryRefusedError
+     * instead (staticEndpoints).
+     */
+    private static async fetchASFromResourceMeta(
+        raw: any,
+        metaUrl: string,
+        rs: URL,
+        refusals: OAuthRefusalError[] = []
+    ): Promise<Meta> {
         let asBase = raw.authorization_server
         if (!asBase && Array.isArray(raw.authorization_servers)) {
             asBase = raw.authorization_servers[0]
@@ -723,15 +795,13 @@ export class OAuthClient {
         }
         const asUrl = this.assertSecureEndpoint(String(asBase), 'authorization server')
 
-        const meta = await this.discoverAuthorizationServerMetadata(asUrl, rs)
+        const meta = await this.discoverAuthorizationServerMetadata(asUrl, rs, refusals)
         if (meta) {
             return meta
         }
+        const endpoints = this.staticEndpoints(String(asBase), refusals)
         this.logger.warn(`OAuth: no well-known on ${urlForLog(asUrl)}, falling back to static endpoints`)
-        return {
-            authorization_endpoint: `${asBase}/authorize`,
-            token_endpoint: `${asBase}/access_token`,
-        }
+        return endpoints
     }
 
     /**
@@ -1065,7 +1135,7 @@ export class OAuthClient {
         try {
             url = new URL(endpoint)
         } catch {
-            throw new Error(`OAuth: ${label} is not a valid URL`)
+            throw new OAuthRefusalError(`OAuth: ${label} is not a valid URL`)
         }
 
         if (url.protocol === 'https:') {
@@ -1080,7 +1150,7 @@ export class OAuthClient {
             return url
         }
 
-        throw new Error(`OAuth: ${label} must use HTTPS unless it is a loopback address`)
+        throw new OAuthRefusalError(`OAuth: ${label} must use HTTPS unless it is a loopback address`)
     }
 
     /**
@@ -1120,7 +1190,7 @@ export class OAuthClient {
             return
         }
         if (targetScope === undefined) {
-            throw new Error(`OAuth: ${label} has a host name that could not be resolved`)
+            throw new OAuthRefusalError(`OAuth: ${label} has a host name that could not be resolved`)
         }
         if (targetScope !== 'blocked') {
             const serverRank = SCOPE_RANK[await this.serverScope(rs)]
@@ -1129,7 +1199,9 @@ export class OAuthClient {
             }
         }
         const where = targetScope === 'blocked' ? 'a link-local or reserved' : `a ${targetScope}`
-        throw new Error(`OAuth: ${label} is on ${where} address, which this MCP server cannot send the client to`)
+        throw new OAuthRefusalError(
+            `OAuth: ${label} is on ${where} address, which this MCP server cannot send the client to`
+        )
     }
 
     /**
@@ -1246,7 +1318,7 @@ export class OAuthClient {
                 if (hostname !== rs.hostname) {
                     await this.assertAllowedScopes(scopesOf(addresses), rs, label)
                 } else if (closestScope(scopesOf(addresses)) === 'blocked') {
-                    throw new Error(
+                    throw new OAuthRefusalError(
                         `OAuth: ${label} is on a link-local or reserved address, which the client does not connect to`
                     )
                 } else if (
@@ -1254,7 +1326,7 @@ export class OAuthClient {
                     addresses.some(a => addressScope(a.address) !== 'loopback')
                 ) {
                     // The scope of a localhost name comes from the name, so its addresses must be loopback
-                    throw new Error(
+                    throw new OAuthRefusalError(
                         `OAuth: ${label} has a localhost name with an address that is not loopback, which the client does not connect to`
                     )
                 }
@@ -1312,14 +1384,14 @@ export class OAuthClient {
                 // The body is not needed
             }
             if (redirects >= MAX_DISCOVERY_REDIRECTS) {
-                throw new Error(`OAuth: too many redirects for the ${label}`)
+                throw new OAuthRefusalError(`OAuth: too many redirects for the ${label}`)
             }
             const next = new URL(location, current)
             if (
                 (next.protocol !== 'https:' && next.protocol !== 'http:') ||
                 (current.protocol === 'https:' && next.protocol !== 'https:')
             ) {
-                throw new Error(`OAuth: the ${label} redirected to a URL that does not use HTTPS`)
+                throw new OAuthRefusalError(`OAuth: the ${label} redirected to a URL that does not use HTTPS`)
             }
             if (next.protocol === 'http:' && next.host !== current.host) {
                 this.assertSecureEndpoint(next.toString(), label)
