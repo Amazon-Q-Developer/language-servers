@@ -8,6 +8,8 @@ import {
     binaryFileWarningMessage,
     CommandCategory,
     splitCommandWords,
+    commandWordChangesWhenSplit,
+    hasProgramInCwd,
     hasSegmentWindowsTrims,
     isDriveRelative,
 } from './executeBash'
@@ -1872,6 +1874,83 @@ describe('splitCommandWords', () => {
     })
 })
 
+describe('commandWordChangesWhenSplit', () => {
+    it('finds a quoted command word on Windows', () => {
+        for (const command of [
+            'dir""',
+            'd"i"r',
+            'di""r',
+            "'dir'",
+            '"dir"',
+            't"y"pe README.md',
+            '  "type" README.md',
+            'c"a"t README.md',
+            "l's'",
+        ]) {
+            assert.equal(commandWordChangesWhenSplit(command, true), true, command)
+        }
+    })
+
+    it('accepts a plain command word on Windows, with quotes in later words', () => {
+        for (const command of [
+            'dir',
+            'type README.md',
+            'cat README.md',
+            '  dir /b',
+            'type "report file.txt"',
+            "dir 'data files'",
+            'd\\ir',
+            'ty\\pe README.md',
+        ]) {
+            assert.equal(commandWordChangesWhenSplit(command, true), false, command)
+        }
+    })
+
+    it('finds nothing on other platforms', () => {
+        for (const command of ['dir""', 'd"i"r', "'ls'", 'c\\at README.md']) {
+            assert.equal(commandWordChangesWhenSplit(command, false), false, command)
+        }
+    })
+})
+
+describe('hasProgramInCwd', () => {
+    let dir: string
+
+    beforeEach(() => {
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eb-cwd-programs-'))
+    })
+
+    afterEach(() => {
+        fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    it('finds a program named like the command on Windows', () => {
+        for (const file of ['ls.bat', 'cat.cmd', 'dir.bat', 'dir.exe', 'type.com', 'head.js']) {
+            fs.writeFileSync(path.join(dir, file), '')
+            const name = file.slice(0, file.indexOf('.'))
+            assert.equal(hasProgramInCwd(name, dir, true, undefined), true, file)
+            fs.rmSync(path.join(dir, file))
+        }
+    })
+
+    it('reads extensions from PATHEXT', () => {
+        fs.writeFileSync(path.join(dir, 'ls.ps1'), '')
+        assert.equal(hasProgramInCwd('ls', dir, true, '.COM;.EXE;.PS1'), true)
+        assert.equal(hasProgramInCwd('ls', dir, true, '.COM;.EXE'), false)
+    })
+
+    it('finds nothing for other files, without a cwd or on other platforms', () => {
+        for (const file of ['ls', 'ls.txt', 'cat.md', 'lsx.bat', 'notes.bat']) {
+            fs.writeFileSync(path.join(dir, file), '')
+        }
+        assert.equal(hasProgramInCwd('ls', dir, true, undefined), false)
+        assert.equal(hasProgramInCwd('cat', dir, true, undefined), false)
+        assert.equal(hasProgramInCwd('ls', undefined, true, undefined), false)
+        fs.writeFileSync(path.join(dir, 'ls.bat'), '')
+        assert.equal(hasProgramInCwd('ls', dir, false, undefined), false)
+    })
+})
+
 describe('hasSegmentWindowsTrims', () => {
     it('finds a segment that ends in "." or a space on Windows', () => {
         for (const filePath of [
@@ -1989,5 +2068,53 @@ describe('ExecuteBash requiresAcceptance with Windows paths (real filesystem, Wi
         const result = await makeExecBash(ws).requiresAcceptance({ command: 'type sub\\notes.txt', cwd: ws })
 
         assert.equal(result.requiresAcceptance, false)
+    })
+
+    describe('command words', () => {
+        beforeEach(() => {
+            fs.writeFileSync(path.join(ws, 'README.md'), 'readme')
+        })
+
+        for (const command of [
+            'dir""',
+            'd"i"r',
+            'di""r',
+            "'dir'",
+            '"dir"',
+            't"y"pe README.md',
+            'd\\ir',
+            'ty\\pe README.md',
+            'c"a"t README.md',
+        ]) {
+            it(`asks before ${command}`, async () => {
+                const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
+
+                assert.equal(result.requiresAcceptance, true)
+            })
+        }
+
+        for (const [command, file] of [
+            ['ls', 'ls.bat'],
+            ['cat README.md', 'cat.cmd'],
+            ['dir', 'dir.bat'],
+            ['dir', 'dir.exe'],
+            ['type README.md', 'type.cmd'],
+        ]) {
+            it(`asks before ${command} in a folder with ${file}`, async () => {
+                fs.writeFileSync(path.join(ws, file), '')
+
+                const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
+
+                assert.equal(result.requiresAcceptance, true)
+            })
+        }
+
+        for (const command of ['dir', 'type README.md', 'cat README.md', 'type "README.md"']) {
+            it(`runs ${command} without asking`, async () => {
+                const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
+
+                assert.equal(result.requiresAcceptance, false)
+            })
+        }
     })
 })
