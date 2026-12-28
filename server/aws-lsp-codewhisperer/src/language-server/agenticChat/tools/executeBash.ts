@@ -240,9 +240,9 @@ export function findProgramOnPath(
     pathExt: string | undefined = process.env.PATHEXT
 ): ProgramOnPath | undefined {
     const fileNames = isWindows ? windowsProgramExtensions(pathExt).map(ext => name + ext) : [name]
-    for (const rawEntry of (pathValue ?? (isWindows ? '' : DEFAULT_BASH_PATH)).split(isWindows ? ';' : ':')) {
-        // cmd.exe drops quotes around an entry and skips an empty one; bash reads an empty one as the cwd
-        const entry = isWindows ? rawEntry.replace(/"/g, '') : rawEntry
+    const entries = isWindows ? splitWindowsPath(pathValue ?? '') : (pathValue ?? DEFAULT_BASH_PATH).split(':')
+    for (const entry of entries) {
+        // cmd.exe skips an empty entry; bash reads an empty one as the cwd
         if (isWindows && entry.length === 0) {
             continue
         }
@@ -266,6 +266,28 @@ export function findProgramOnPath(
         }
     }
     return undefined
+}
+
+/**
+ * The entries of a Windows PATH value as cmd.exe reads them: split at each ";" outside double quotes,
+ * with the quotes dropped, so "C:\a;b" is one entry
+ */
+export function splitWindowsPath(pathValue: string): string[] {
+    const entries: string[] = []
+    let entry = ''
+    let quoted = false
+    for (const char of pathValue) {
+        if (char === '"') {
+            quoted = !quoted
+        } else if (char === ';' && !quoted) {
+            entries.push(entry)
+            entry = ''
+        } else {
+            entry += char
+        }
+    }
+    entries.push(entry)
+    return entries
 }
 
 /** True for a file the shell would start: not a folder, and on other systems than Windows, executable */
@@ -295,7 +317,8 @@ export async function runsProgramFromFolders(
     folders: string[],
     isWindows: boolean = IS_WINDOWS_PLATFORM,
     pathValue: string | undefined = process.env.PATH,
-    pathExt: string | undefined = process.env.PATHEXT
+    pathExt: string | undefined = process.env.PATHEXT,
+    longName: (filePath: string) => string = withLongNames
 ): Promise<boolean> {
     if ((isWindows ? WINDOWS_SHELL_COMMANDS : POSIX_SHELL_COMMANDS).has(name)) {
         return false
@@ -311,8 +334,11 @@ export async function runsProgramFromFolders(
         program.file,
         join(await resolveSymlinkAwarePath(dirname(program.file)), basename(program.file)),
         await resolveSymlinkAwarePath(program.file),
+        // On Windows an entry may use short (8.3) names or the \\?\ form; compare long names too
+        longName(program.file),
     ]
-    return places.some(place => workspaceUtils.isInWorkspace(folders, place))
+    const allFolders = [...folders, ...folders.map(longName)]
+    return places.some(place => workspaceUtils.isInWorkspace(allFolders, place))
 }
 
 /**
@@ -370,6 +396,21 @@ export function hasShortNameSegment(
         .slice(holder?.length ?? 0)
         .split(/[\\/]/)
         .some(segment => /~\d/.test(segment))
+}
+
+/**
+ * Folders that every user's programs share (C:\ProgramData, C:\Users\Public), which an approval does
+ * not allow as the cwd for later commands. The folders the environment names are used on any system.
+ */
+export function sharedDataFolders(
+    env: NodeJS.ProcessEnv = process.env,
+    isWindows: boolean = IS_WINDOWS_PLATFORM
+): string[] {
+    const drive = /^[a-zA-Z]:$/.test(env.SystemDrive ?? '') ? env.SystemDrive : 'C:'
+    const fixed = isWindows ? [`${drive}\\ProgramData`, `${drive}\\Users\\Public`] : []
+    return [env.ProgramData, env.ALLUSERSPROFILE, env.PUBLIC, ...fixed].filter(
+        (folder): folder is string => folder !== undefined && (isAbsolute(folder) || /^[a-zA-Z]:[\\/]/.test(folder))
+    )
 }
 
 /** The path with Windows short (8.3) names expanded, when it exists; otherwise the path */
@@ -853,7 +894,8 @@ export class ExecuteBash {
     /**
      * True when an approval can allow the cwd for later commands: it is not a credential or system
      * folder, a hidden folder or a folder in one, the home folder or a folder above it, a folder for
-     * application data in the home folder (Library, AppData), or a file system root. On Windows the
+     * application data in the home folder (Library, AppData), a folder all users share
+     * ({@link sharedDataFolders}), or a file system root. On Windows the
      * name checks also look at the long names of short (8.3) ones, and the home checks compare
      * folders on disk ({@link isSameOrAboveOnDisk}).
      */
@@ -877,6 +919,9 @@ export class ExecuteBash {
             isSamePath(canonicalCwd, folder) ||
             workspaceUtils.isParentFolder(folder, canonicalCwd) ||
             isSameOrAboveOnDisk(folder, canonicalCwd)
+        if (sharedDataFolders().some(isSameOrInside)) {
+            return false
+        }
         const home = homedir()
         const canonicalHome = await resolveSymlinkAwarePath(home).catch(() => home)
         return [home, canonicalHome].every(

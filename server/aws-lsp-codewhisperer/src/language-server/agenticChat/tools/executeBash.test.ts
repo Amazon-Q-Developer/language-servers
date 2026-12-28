@@ -20,6 +20,8 @@ import {
     isSameOrAboveOnDisk,
     windowsSystemPrograms,
     isPlainCommandName,
+    splitWindowsPath,
+    sharedDataFolders,
 } from './executeBash'
 import { multiplyLinkedFileWarning } from './toolShared'
 import * as toolShared from './toolShared'
@@ -2431,6 +2433,33 @@ describe('ExecuteBash looks at the program a command name runs and the folders a
             }
         })
 
+        it('does not offer a folder that all users share, or a folder in it, for approval', async () => {
+            const shared = path.join(outside, 'shared')
+            fs.mkdirSync(path.join(shared, 'tool'), { recursive: true })
+            const original = { ProgramData: process.env.ProgramData, PUBLIC: process.env.PUBLIC }
+            try {
+                for (const name of ['ProgramData', 'PUBLIC'] as const) {
+                    delete process.env.ProgramData
+                    delete process.env.PUBLIC
+                    process.env[name] = shared
+                    for (const cwd of [shared, path.join(shared, 'tool')]) {
+                        const result = await makeExecBash(ws).requiresAcceptance({ command: 'ls', cwd })
+
+                        assert.equal(result.requiresAcceptance, true, `${name} ${cwd}`)
+                        assert.equal(result.approvalPaths, undefined, `${name} ${cwd}`)
+                    }
+                }
+            } finally {
+                for (const [name, value] of Object.entries(original)) {
+                    if (value === undefined) {
+                        delete process.env[name]
+                    } else {
+                        process.env[name] = value
+                    }
+                }
+            }
+        })
+
         it('offers the folder in it for approval when a command runs there', async () => {
             const result = await makeExecBash(ws).requiresAcceptance(
                 { command: 'ls', cwd: path.join(outside, 'app') },
@@ -2571,6 +2600,15 @@ describe('ExecuteBash helpers for programs, approvals and Windows names', functi
             })
         })
 
+        it('reads a quoted entry with ";" in it as one entry', () => {
+            writeFile(path.join(root, 'tools;x', 'ls.bat'))
+
+            assert.deepStrictEqual(findProgramOnPath('ls', root, true, 'C:\\none;"tools;x"', '.BAT'), {
+                file: path.join(root, 'tools;x', 'ls.bat'),
+                fromRelativeEntry: true,
+            })
+        })
+
         it('drops quotes around an entry and skips empty entries', () => {
             writeFile(path.join(root, 'tools', 'cat.cmd'))
 
@@ -2603,6 +2641,26 @@ describe('ExecuteBash helpers for programs, approvals and Windows names', functi
                 await runsProgramFromFolders('cat', root, [ws], true, path.join(root, 'outside', 'bin'), ''),
                 true
             )
+        })
+
+        it('compares long names of the program and the folders on Windows', async function () {
+            // "//" starts a full path for cmd.exe and is a usable path here; the long names are given
+            if (process.platform === 'win32') {
+                return this.skip()
+            }
+            const ws = path.join(root, 'ws')
+            const shortWs = path.join(root, 'WS~1')
+            const shortBin = path.join(root, 'short', 'BIN~1')
+            writeFile(path.join(shortBin, 'cat.exe'))
+            writeFile(path.join(ws, 'bin', 'ls.exe'))
+            const longName = (p: string) => p.replace(shortBin, path.join(ws, 'bin')).replace(shortWs, ws)
+
+            assert.equal(await runsProgramFromFolders('cat', root, [ws], true, `/${shortBin}`, '', longName), true)
+            assert.equal(
+                await runsProgramFromFolders('ls', root, [shortWs], true, `/${path.join(ws, 'bin')}`, '', longName),
+                true
+            )
+            assert.equal(await runsProgramFromFolders('cat', root, [ws], true, `/${shortBin}`, '', p => p), false)
         })
 
         it('is false for a program outside the folders and for names the shell runs itself', async () => {
@@ -2765,6 +2823,28 @@ describe('ExecuteBash helpers for programs, approvals and Windows names', functi
                 calls.map(call => call.command),
                 [windowsSystemPrograms().where]
             )
+        })
+    })
+
+    describe('splitWindowsPath', () => {
+        it('splits at ";" outside double quotes and drops the quotes', () => {
+            assert.deepStrictEqual(splitWindowsPath('C:\\a;"C:\\b;c";;d"e"'), ['C:\\a', 'C:\\b;c', '', 'de'])
+            assert.deepStrictEqual(splitWindowsPath(''), [''])
+        })
+    })
+
+    describe('sharedDataFolders', () => {
+        it('names ProgramData and Public on Windows, and the folders the environment names', () => {
+            assert.deepStrictEqual(sharedDataFolders({ SystemDrive: 'D:' }, true), [
+                'D:\\ProgramData',
+                'D:\\Users\\Public',
+            ])
+            assert.deepStrictEqual(
+                sharedDataFolders({ ProgramData: 'E:\\PD', PUBLIC: 'E:\\Pub', SystemDrive: 'bad' }, true),
+                ['E:\\PD', 'E:\\Pub', 'C:\\ProgramData', 'C:\\Users\\Public']
+            )
+            assert.deepStrictEqual(sharedDataFolders({}, false), [])
+            assert.deepStrictEqual(sharedDataFolders({ ProgramData: 'relative' }, false), [])
         })
     })
 
