@@ -340,6 +340,11 @@ export const McpToolsServer: Server = ({
             }
             registered[server] = []
         }
+        try {
+            McpManager.instance.clearToolNameMapping()
+        } catch (error) {
+            logging.debug('McpManager not initialized, no tool names to clear')
+        }
 
         // Only close McpManager if it has been initialized
         try {
@@ -369,6 +374,16 @@ export const McpToolsServer: Server = ({
         // one, and cleanup must never unregister one.
         const builtInToolNames = getReservedBuiltInToolNames(agent.getBuiltInToolNames())
 
+        // The tool name mapping holds the server and tool of every name registered here, and only
+        // those. The chat controller reads it to find which server's tool a name runs.
+        let toolNameMapping = new Map<string, { serverName: string; toolName: string }>()
+        try {
+            toolNameMapping = McpManager.instance.getToolNameMapping()
+        } catch (error) {
+            // McpManager not initialized, use empty mapping
+            logging.debug('McpManager not initialized, using empty tool name mapping')
+        }
+
         // 1) remove old tools
         for (const name of registered[server] ?? []) {
             if (builtInToolNames.has(name)) {
@@ -377,22 +392,12 @@ export const McpToolsServer: Server = ({
             }
             agent.removeTool(name)
             allNamespacedTools.delete(name)
+            toolNameMapping.delete(name)
         }
         registered[server] = []
 
         // 2) add new enabled tools
         for (const def of defs) {
-            // Sanitize the tool name
-
-            // Check if this tool name is already in use
-            let toolNameMapping = new Map()
-            try {
-                toolNameMapping = McpManager.instance.getToolNameMapping()
-            } catch (error) {
-                // McpManager not initialized, use empty mapping
-                logging.debug('McpManager not initialized, using empty tool name mapping')
-            }
-
             const namespaced = createNamespacedToolName(
                 def.serverName,
                 def.toolName,
@@ -436,8 +441,16 @@ export const McpToolsServer: Server = ({
                 registered[server].push(namespaced)
                 logging.info(`MCP: registered tool ${loggedToolName}`)
             } catch (e) {
+                toolNameMapping.delete(namespaced)
+                allNamespacedTools.delete(namespaced)
                 console.warn(`Failed to register tool ${loggedToolName}:`, e)
             }
+        }
+
+        try {
+            McpManager.instance.setToolNameMapping(toolNameMapping)
+        } catch (error) {
+            logging.debug('McpManager not initialized, cannot record tool names')
         }
     }
 

@@ -39,7 +39,6 @@ import {
     SUFFIX_PERMISSION,
     SUFFIX_UNDOALL,
     SUFFIX_EXPLANATION,
-    getReservedBuiltInToolNames,
 } from './constants/toolConstants'
 import { SendMessageCommandInput, ChatCommandInput, ChatCommandOutput } from '../../shared/streamingClientService'
 import {
@@ -244,7 +243,7 @@ import {
     DISPLAY_FINDINGS_MESSAGE_SUFFIX,
 } from './tools/qCodeAnalysis/codeReviewConstants'
 import { McpEventHandler } from './tools/mcp/mcpEventHandler'
-import { enabledMCP, createNamespacedToolName } from './tools/mcp/mcpUtils'
+import { enabledMCP } from './tools/mcp/mcpUtils'
 import { McpManager } from './tools/mcp/mcpManager'
 import { McpTool } from './tools/mcp/mcpTool'
 import {
@@ -2314,7 +2313,8 @@ export class AgenticChatController implements ChatHandlers {
                                 undefined,
                                 undefined,
                                 acceptanceReason,
-                                (toolUse.input as { path?: unknown } | undefined)?.path
+                                (toolUse.input as { path?: unknown } | undefined)?.path,
+                                approvalPaths
                             )
                             cachedButtonBlockId = await chatResultStream.writeResultBlock(confirmationResult)
                             const isExecuteBash = toolUse.name === EXECUTE_BASH
@@ -2418,12 +2418,14 @@ export class AgenticChatController implements ChatHandlers {
                                     toolName
                                 )
                                 if (requiresAcceptance) {
+                                    // Two servers can offer tools of the same name, so the card names the server
+                                    const displayName = `${serverName} / ${toolName}`
                                     const confirmation = this.#processToolConfirmation(
                                         toolUse,
                                         requiresAcceptance,
                                         warning,
                                         undefined,
-                                        toolName // Pass the original tool name here
+                                        displayName
                                     )
                                     cachedButtonBlockId = await chatResultStream.writeResultBlock(confirmation)
                                     await this.waitForToolApproval(
@@ -2431,7 +2433,7 @@ export class AgenticChatController implements ChatHandlers {
                                         chatResultStream,
                                         cachedButtonBlockId,
                                         session,
-                                        toolName
+                                        displayName
                                     )
                                     toolApprovalGranted = true
                                 }
@@ -2449,7 +2451,9 @@ export class AgenticChatController implements ChatHandlers {
                                 break
                             }
                         }
-                        break
+                        // Only registered MCP tools reach this branch. A name with no recorded server
+                        // and tool, or whose server no longer lists the tool, is not run.
+                        throw new Error(`Tool ${toolUse.name} is not available`)
                 }
 
                 if (checkedCanonicalPaths && token?.isCancellationRequested) {
@@ -3450,7 +3454,8 @@ export class AgenticChatController implements ChatHandlers {
         toolType?: string,
         builtInPermission?: boolean,
         acceptanceReason?: CommandValidation['acceptanceReason'],
-        requestedPath?: unknown
+        requestedPath?: unknown,
+        approvalPaths?: readonly string[]
     ): ChatResult {
         // The name used for dispatch and classification is the registered tool
         // name, which is namespaced for MCP tools. `toolType` carries the
@@ -3544,7 +3549,9 @@ export class AgenticChatController implements ChatHandlers {
                     body: 'shell',
                     buttons,
                 }
-                body = shellCommandBlockStart(commandString)
+                // A folder outside the workspace that the command runs in is named above the command
+                const runsIn = (approvalPaths ?? []).map(folder => `Runs in \`${folder}\`\n\n`).join('')
+                body = runsIn + shellCommandBlockStart(commandString)
                 break
             }
 
@@ -5420,9 +5427,11 @@ export class AgenticChatController implements ChatHandlers {
             return allTools
         }
 
-        // Clear tool name mapping to avoid conflicts from previous registrations
+        // MCP tool registration records the server and tool of every name it registers, so the
+        // MCP tools are exactly the names in that mapping.
+        let mcpToolSpecNames: Set<string>
         try {
-            McpManager.instance.clearToolNameMapping()
+            mcpToolSpecNames = new Set(McpManager.instance.getToolNameMapping().keys())
         } catch (error) {
             // McpManager not initialized, return tools without MCP
             this.#features.logging.debug(
@@ -5433,43 +5442,7 @@ export class AgenticChatController implements ChatHandlers {
                 : allTools.filter(tool => !builtInWriteTools.has(tool.toolSpecification?.name || ''))
         }
 
-        const tempMapping = new Map<string, { serverName: string; toolName: string }>()
-
         // Read Only Tools = All Tools - Restricted Tools (MCP + Write Tools)
-        // TODO: mcp tool spec name will be server___tool.
-        // TODO: Will also need to handle rare edge cases of long server name + long tool name > 64 char
-        const allNamespacedTools = new Set<string>()
-        const builtInToolNames = getReservedBuiltInToolNames(this.#features.agent.getBuiltInToolNames())
-        let mcpToolSpecNames: Set<string>
-        try {
-            mcpToolSpecNames = new Set(
-                McpManager.instance
-                    .getAllTools()
-                    .map(tool =>
-                        createNamespacedToolName(
-                            tool.serverName,
-                            tool.toolName,
-                            allNamespacedTools,
-                            tempMapping,
-                            builtInToolNames
-                        )
-                    )
-            )
-        } catch (error) {
-            // McpManager not initialized, use empty set
-            this.#features.logging.debug(`McpManager not initialized, cannot get MCP tools because of error: ${error}`)
-            mcpToolSpecNames = new Set()
-        }
-
-        try {
-            McpManager.instance.setToolNameMapping(tempMapping)
-        } catch (error) {
-            // McpManager not initialized, skip setting mapping
-            this.#features.logging.debug(
-                `McpManager not initialized, cannot set tool name mapping because of error: ${error}`
-            )
-        }
-
         const restrictedToolNames = new Set([...mcpToolSpecNames, ...builtInWriteTools])
 
         const readOnlyTools = allTools.filter(tool => {
