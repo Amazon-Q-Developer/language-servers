@@ -168,6 +168,46 @@ export function splitCommandWords(command: string, isWindows: boolean = IS_WINDO
 }
 
 /**
+ * True on Windows when the command word as written differs from the first word of
+ * {@link splitCommandWords}. cmd.exe keeps quotes in the command word, so `d"i"r` or `dir""` is not
+ * its built-in dir: it runs a program of that name from the cwd or PATH instead. Other shells
+ * remove the quotes as split() does.
+ */
+export function commandWordChangesWhenSplit(command: string, isWindows: boolean = IS_WINDOWS_PLATFORM): boolean {
+    if (!isWindows) {
+        return false
+    }
+    const asWritten = /^[ \t\r\n]*([^ \t\r\n]*)/.exec(command)![1]
+    return splitCommandWords(command, true)[0] !== asWritten
+}
+
+// The PATHEXT value Windows sets by default; a custom PATHEXT adds to it below
+const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC'
+
+/**
+ * True on Windows when the cwd has a program that cmd.exe could run for this command name, such as
+ * "ls.bat" or "cat.cmd". cmd.exe looks in the cwd before PATH, so "ls" would run that program.
+ * The built-in dir and type are checked the same way, which keeps one rule for every read-only name.
+ */
+export function hasProgramInCwd(
+    name: string,
+    cwd: string | undefined,
+    isWindows: boolean = IS_WINDOWS_PLATFORM,
+    pathExt: string | undefined = process.env.PATHEXT
+): boolean {
+    if (!isWindows || !cwd) {
+        return false
+    }
+    const extensions = new Set(
+        `${DEFAULT_PATHEXT};${pathExt ?? ''}`
+            .split(';')
+            .filter(ext => ext.length > 0)
+            .map(ext => ext.toLowerCase())
+    )
+    return [...extensions].some(ext => existsSync(join(cwd, name + ext)))
+}
+
+/**
  * True on Windows when a path has a segment that ends in "." or a space (other than "." and "..").
  * Windows drops those characters when it opens the path ("docs." opens "docs"), while Node's path
  * functions keep them, so the checks would look at a different place than the one opened.
@@ -253,12 +293,16 @@ export class ExecuteBash {
             // Tokenization does not evaluate shell syntax. Retain the raw approval requirement,
             // including quoted or escaped markers, while collecting category and warning metadata.
             const expansionPattern = IS_WINDOWS_PLATFORM ? /[%!^*?[\]]/ : /[$`{}*?[\]]/
-            const requiresShellApproval = expansionPattern.test(params.command) || /[<>();&|\r\n]/.test(params.command)
-
             const args = splitCommandWords(params.command)
             if (!args || args.length === 0) {
                 return { requiresAcceptance: true }
             }
+            // On Windows the command word is also checked as written: cmd.exe reads `dir""` as a program
+            // name, not as its built-in dir
+            const requiresShellApproval =
+                expansionPattern.test(params.command) ||
+                /[<>();&|\r\n]/.test(params.command) ||
+                commandWordChangesWhenSplit(params.command)
 
             // Split commands by operators and process each segment
             let currentCmd: string[] = []
@@ -427,6 +471,11 @@ export class ExecuteBash {
 
                 const command = cmdArgs[0]
                 const category = commandCategories.get(command)
+
+                // On Windows "ls" runs an ls.bat or ls.exe in the cwd, not the ls on PATH
+                if (category === CommandCategory.ReadOnly && hasProgramInCwd(command, params.cwd)) {
+                    return { requiresAcceptance: true, commandCategory: highestCommandCategory }
+                }
 
                 // A recursive ls or dir that follows links lists folders that the checks above never see
                 if ((command === 'ls' || command === 'dir') && ExecuteBash.listsThroughLinks(cmdArgs.slice(1))) {
