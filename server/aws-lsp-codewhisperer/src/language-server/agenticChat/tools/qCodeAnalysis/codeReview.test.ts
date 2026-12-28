@@ -458,9 +458,11 @@ describe('CodeReview', () => {
                 false
             )
 
+            // The canonical root, as fs.promises.realpath gives it (on Windows it expands short names)
+            const canonicalRoot = await fs.promises.realpath(wsRoot)
             expect(processArtifactWithDiffStub.callCount).to.equal(2)
             for (const call of processArtifactWithDiffStub.getCalls()) {
-                expect(call.args[3]).to.deep.equal([wsRoot])
+                expect(call.args[3]).to.deep.equal([canonicalRoot])
             }
         })
 
