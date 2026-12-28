@@ -354,18 +354,24 @@ describe('CodeReviewUtils git process limits (stand-in git on PATH)', function (
     }
 
     before(function () {
+        // Saved before the skip: mocha still runs after() for a skipped suite, and
+        // assigning undefined to process.env.PATH would set it to the text "undefined"
+        savedPath = process.env.PATH
         if (process.platform === 'win32') {
             this.skip()
         }
         root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cr-git-limits-'))
         fs.mkdirSync(path.join(root, 'bin'))
         fs.mkdirSync(path.join(root, 'work'))
-        savedPath = process.env.PATH
         process.env.PATH = `${path.join(root, 'bin')}${path.delimiter}${savedPath ?? ''}`
     })
 
     after(() => {
-        process.env.PATH = savedPath
+        if (savedPath === undefined) {
+            delete process.env.PATH
+        } else {
+            process.env.PATH = savedPath
+        }
         if (root) {
             fs.rmSync(root, { recursive: true, force: true })
         }
