@@ -2461,7 +2461,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
         })
     })
 
-    describe('sign-in in the browser after a discovery that the checks refuse', () => {
+    describe('sign-in in the browser with discovered endpoints that the checks refuse', () => {
         const redirectUri = 'http://localhost:12345/oauth/callback'
         let showDocument: sinon.SinonStub
         let fetchStub: sinon.SinonStub
@@ -2475,6 +2475,30 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             const callback = Object.assign(new EventEmitter(), { close: (done: () => void) => done() })
             sinon.stub(OAuthClient as any, 'buildCallbackServer').resolves({ server: callback, redirectUri })
         })
+
+        for (const [label, name] of [
+            ['token endpoint', 'token_endpoint'],
+            ['authorization endpoint', 'authorization_endpoint'],
+        ] as const) {
+            it(`registers no client when the ${label} is on a private address`, async () => {
+                sinon.stub(OAuthClient as any, 'discoverAS').resolves({
+                    issuer: 'https://auth.example.com',
+                    authorization_endpoint: 'https://auth.example.com/authorize',
+                    token_endpoint: 'https://auth.example.com/token',
+                    registration_endpoint: 'https://auth.example.com/register',
+                    [name]: `https://intranet.example.com/${name}`,
+                })
+
+                const error = await rejectionOf(OAuthClient.getValidAccessToken(publicServer, { interactive: true }))
+
+                expect(error.message).to.equal(
+                    `OAuth: ${label} is on a private address, which this MCP server cannot send the client to`
+                )
+                // The registration endpoint never gets the registration request
+                sinon.assert.notCalled(fetchStub)
+                sinon.assert.notCalled(showDocument)
+            })
+        }
 
         it('fails with the first refusal of discovery, not with a missing registration endpoint', async () => {
             fetchStub.callsFake(async (url: string) => {

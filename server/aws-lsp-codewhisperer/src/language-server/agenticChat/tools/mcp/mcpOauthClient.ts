@@ -416,6 +416,9 @@ export class OAuthClient {
                     ? meta.scopes_supported
                     : ['openid', 'offline_access']
 
+            // Check the token and authorization endpoints before the client registration, so that a sign-in that these
+            // checks refuse registers no client
+            await this.assertSignInTargets(meta, mcpBase)
             const reg = await this.obtainClient(meta, regPath, scopes, redirectUri, mcpBase, pinned)
 
             // PKCE flow in the browser. The token, the client registration and the endpoints found now are saved only
@@ -900,6 +903,18 @@ export class OAuthClient {
         return { ...(tokenResponse as object), obtained_at: Date.now() } as Token
     }
 
+    /**
+     * Checks the token endpoint and then the authorization endpoint of a sign-in for the MCP server at `rs`: each must
+     * pass assertSignInEndpoint and assertAllowedTarget. Returns the parsed authorization endpoint.
+     */
+    private static async assertSignInTargets(meta: Meta, rs: URL): Promise<URL> {
+        this.validateTokenEndpoint(meta.token_endpoint)
+        await this.assertAllowedTarget(new URL(meta.token_endpoint), rs, 'token endpoint')
+        const authz = this.validateAuthorizationEndpoint(meta.authorization_endpoint)
+        await this.assertAllowedTarget(authz, rs, 'authorization endpoint')
+        return authz
+    }
+
     /** One PKCE flow: browser + loopback → code → token */
     private static async pkceGrant(
         meta: Meta,
@@ -909,18 +924,15 @@ export class OAuthClient {
         redirectUri: string,
         server: http.Server
     ): Promise<Token> {
-        this.validateTokenEndpoint(meta.token_endpoint)
-        // Check the token endpoint before the browser opens, so that a sign-in does not start with one that these
-        // checks refuse
-        await this.assertAllowedTarget(new URL(meta.token_endpoint), rs, 'token endpoint')
+        // Check the token and authorization endpoints before the browser opens, so that a sign-in does not start with
+        // ones that these checks refuse
+        const authz = await this.assertSignInTargets(meta, rs)
         const DEFAULT_PKCE_TIMEOUT_MS = 90_000
 
         const verifier = this.b64url(crypto.randomBytes(32))
         const challenge = this.b64url(crypto.createHash('sha256').update(verifier).digest())
         const state = this.b64url(crypto.randomBytes(16))
 
-        const authz = this.validateAuthorizationEndpoint(meta.authorization_endpoint)
-        await this.assertAllowedTarget(authz, rs, 'authorization endpoint')
         authz.search = new URLSearchParams({
             client_id: reg.client_id,
             response_type: 'code',
