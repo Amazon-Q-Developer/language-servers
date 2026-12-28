@@ -1308,6 +1308,30 @@ async function agentConfigMigrationTarget(
 }
 
 /**
+ * The path at which the migration of a workspace folder may read its legacy file at `sourcePath`, or undefined, after
+ * a warning, if it may not. The migration puts what the file holds into the folder's new agent config, so the file
+ * must meet the rule of decideWorkspaceConfigWrite for that folder, and it is read at the resolved path. The global
+ * migration reads its files at `sourcePath`.
+ */
+async function migrationSourcePath(
+    logging: Logger,
+    sourcePath: string,
+    location: AgentConfigLocation
+): Promise<string | undefined> {
+    if (location.kind === 'global') {
+        return sourcePath
+    }
+    const decision = await decideWorkspaceConfigWrite([location.folderPath], sourcePath)
+    if (decision.kind === 'refused') {
+        logging.warn(
+            `Did not migrate the MCP config and persona file of the workspace folder ${JSON.stringify(location.folderPath)}: ${JSON.stringify(sourcePath)} was not read because ${decision.refusal}`
+        )
+        return undefined
+    }
+    return decision.path
+}
+
+/**
  * `lead`, followed by the line and column of a JSON parse error of `text` when the parser's message ends with
  * "in JSON at position N" or "after JSON at position N", or by "the file ends early" for an unexpected end. The line
  * and column are the parser's own "(line L column C)" when the message ends with it; otherwise they are computed from
@@ -1410,7 +1434,8 @@ export async function checkMcpConfigWrite(workspace: Workspace, logging: Logger,
 
 /**
  * Migrate a specific config and persona to an agent config
- * @param location The global agent config, or a workspace folder that the agent config must be written in
+ * @param location The global agent config, or a workspace folder that the agent config must be written in and that
+ * the config and persona are read from, as migrationSourcePath allows
  */
 async function migrateConfigToAgent(
     workspace: Workspace,
@@ -1440,11 +1465,19 @@ async function migrateConfigToAgent(
     if (target === undefined) {
         return
     }
+    const configSourcePath = await migrationSourcePath(logging, normalizedConfigPath, location)
+    if (configSourcePath === undefined) {
+        return
+    }
+    const personaSourcePath = await migrationSourcePath(logging, normalizedPersonaPath, location)
+    if (personaSourcePath === undefined) {
+        return
+    }
 
     // Read MCP server configs directly from file
     const serverConfigs: Record<string, MCPServerConfig> = {}
     try {
-        const raw = (await workspace.fs.readFile(normalizedConfigPath)).toString().trim()
+        const raw = (await workspace.fs.readFile(configSourcePath)).toString().trim()
         if (raw) {
             const config = JSON.parse(raw)
 
@@ -1475,10 +1508,10 @@ async function migrateConfigToAgent(
     // Read persona config directly from file
     let personaConfig: any = { mcpServers: [], toolPerms: {} }
     try {
-        const personaExists = await workspace.fs.exists(normalizedPersonaPath)
+        const personaExists = await workspace.fs.exists(personaSourcePath)
 
         if (personaExists) {
-            const raw = (await workspace.fs.readFile(normalizedPersonaPath)).toString().trim()
+            const raw = (await workspace.fs.readFile(personaSourcePath)).toString().trim()
             if (raw) {
                 const config = JSON.parse(raw)
                 if (config.mcpServers || config.toolPerms) {

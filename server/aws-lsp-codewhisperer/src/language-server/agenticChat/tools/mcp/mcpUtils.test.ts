@@ -2179,6 +2179,115 @@ describe('migrateToAgentConfig', () => {
                 )
             ).to.have.length(1)
         })
+
+        describe('files that the migration of a workspace folder reads', () => {
+            const sourceRefusal = 'Did not migrate'
+            const outsideServers = JSON.stringify({ mcpServers: { outsideServer: { command: 'outside-cmd' } } })
+            const outsidePersona = JSON.stringify({ mcpServers: ['outsideServer'], toolPerms: {} })
+            let agentPath: string
+
+            // A file link; on Windows it can need a privilege that the test may not have
+            const linkFile = (context: Mocha.Context, target: string, linkPath: string) => {
+                try {
+                    fs.symlinkSync(target, linkPath, 'file')
+                } catch (e) {
+                    if (process.platform === 'win32') {
+                        context.skip()
+                    }
+                    throw e
+                }
+            }
+            const sourceRefusals = (reason: string) =>
+                warnings.filter(warning => warning.startsWith(sourceRefusal) && warning.includes(reason))
+
+            beforeEach(() => {
+                fs.mkdirSync(path.join(wsDir, '.amazonq', 'personas'), { recursive: true })
+                agentPath = path.join(wsDir, '.amazonq', 'agents', 'default.json')
+            })
+
+            it('does not migrate a folder whose mcp.json is outside it after links are followed', async function () {
+                const outsideFile = path.join(outsideDir, 'mcp.json')
+                fs.writeFileSync(outsideFile, outsideServers)
+                linkFile(this, outsideFile, path.join(wsDir, '.amazonq', 'mcp.json'))
+
+                await migrateToAgentConfig(workspace, logger, mockAgent)
+
+                expect(fs.existsSync(agentPath)).to.be.false
+                expect(sourceRefusals('outside the workspace folder')).to.have.length(1)
+            })
+
+            it('does not migrate a folder whose persona file is outside it after links are followed', async function () {
+                writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+                const outsideFile = path.join(outsideDir, 'persona.json')
+                fs.writeFileSync(outsideFile, outsidePersona)
+                linkFile(this, outsideFile, path.join(wsDir, '.amazonq', 'personas', 'default.json'))
+
+                await migrateToAgentConfig(workspace, logger, mockAgent)
+
+                expect(fs.existsSync(agentPath)).to.be.false
+                expect(sourceRefusals('outside the workspace folder')).to.have.length(1)
+            })
+
+            it('does not migrate a folder whose persona file location cannot be resolved', async function () {
+                writeRepoMcpConfig(path.join(wsDir, '.amazonq'))
+                const personasDir = path.join(wsDir, '.amazonq', 'personas')
+                // Two links that point at each other
+                linkFile(this, path.join(personasDir, 'loop.json'), path.join(personasDir, 'default.json'))
+                linkFile(this, path.join(personasDir, 'default.json'), path.join(personasDir, 'loop.json'))
+
+                await migrateToAgentConfig(workspace, logger, mockAgent)
+
+                expect(fs.existsSync(agentPath)).to.be.false
+                expect(sourceRefusals('could not be resolved')).to.have.length(1)
+            })
+
+            it('does not migrate a folder whose mcp.json is also reachable under another name', async function () {
+                if (process.platform === 'win32') {
+                    this.skip()
+                }
+                const outsideFile = path.join(outsideDir, 'mcp.json')
+                fs.writeFileSync(outsideFile, outsideServers)
+                fs.linkSync(outsideFile, path.join(wsDir, '.amazonq', 'mcp.json'))
+
+                await migrateToAgentConfig(workspace, logger, mockAgent)
+
+                expect(fs.existsSync(agentPath)).to.be.false
+                expect(sourceRefusals('another name')).to.have.length(1)
+            })
+
+            it('migrates the mcp.json and persona file through links that stay inside the folder', async function () {
+                const configDir = path.join(wsDir, 'config')
+                writeRepoMcpConfig(configDir)
+                fs.writeFileSync(
+                    path.join(configDir, 'persona.json'),
+                    JSON.stringify({ mcpServers: ['repoServer'], toolPerms: {} })
+                )
+                linkFile(this, path.join(configDir, 'mcp.json'), path.join(wsDir, '.amazonq', 'mcp.json'))
+                linkFile(
+                    this,
+                    path.join(configDir, 'persona.json'),
+                    path.join(wsDir, '.amazonq', 'personas', 'default.json')
+                )
+                const reads: string[] = []
+                const { readFile } = workspace.fs
+                workspace.fs.readFile = (p: string) => {
+                    reads.push(p)
+                    return readFile(p)
+                }
+
+                await migrateToAgentConfig(workspace, logger, mockAgent)
+
+                const written = JSON.parse(fs.readFileSync(agentPath, 'utf-8'))
+                expect(written.mcpServers).to.have.property('repoServer')
+                expect(warnings.filter(warning => warning.startsWith(sourceRefusal))).to.deep.equal([])
+                // Both files are read at the resolved paths that were checked
+                const resolvedConfigDir = fs.realpathSync.native(configDir)
+                expect(reads).to.include.members([
+                    path.join(resolvedConfigDir, 'mcp.json'),
+                    path.join(resolvedConfigDir, 'persona.json'),
+                ])
+            })
+        })
     })
 })
 describe('loadAgentConfig with registry support', () => {
