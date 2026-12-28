@@ -228,18 +228,19 @@ export const multiplyLinkedFileWarning = (access: FileAccessKind): string =>
  */
 export type ApprovedLinkedFiles = ReadonlyMap<string, readonly ExistingFileTarget[]>
 
-export const configFileWarning = 'This file is part of the Amazon Q, editor, or Git configuration.'
+export const configFileWarning = 'This file is part of the Amazon Q, editor, Git, or shell configuration.'
 export const uncheckedConfigLinksWarning =
     'Amazon Q could not check every link in the configuration folders of this workspace, so this file ' +
     'may be part of the Amazon Q, editor, or Git configuration.'
 
-// Folders inside a workspace that hold Amazon Q, editor, or Git configuration: Amazon Q, VS Code, Git, dev
-// containers, JetBrains IDEs (.idea, and .run for shared run configurations), and Eclipse project settings
-// and builders. They are searched for links as described in isInConfigFolder.
+// Folders inside a workspace that hold Amazon Q, editor, or Git configuration: Amazon Q, VS Code, Git, Git
+// hooks set up by husky, dev containers, JetBrains IDEs (.idea, and .run for shared run configurations), and
+// Eclipse project settings and builders. They are searched for links as described in isInConfigFolder.
 const configFolderNames = new Set([
     '.amazonq',
     '.vscode',
     '.git',
+    '.husky',
     '.devcontainer',
     '.idea',
     '.run',
@@ -260,7 +261,8 @@ const configFolderNameKeys = new Set(allConfigFolderNames.map(name => name.toLow
 
 // Lowercase names and extensions of editor configuration files in any folder of a workspace: dev
 // container, Visual Studio, .NET launch and Eclipse project configuration, VS Code workspace files,
-// JetBrains project files and run configurations, and Eclipse launch configurations
+// JetBrains project files and run configurations, and Eclipse launch configurations. Also the user's
+// Git configuration and shell startup files, which apply when the workspace is the home folder.
 const configFileNames = new Set([
     '.devcontainer.json',
     'tasks.vs.json',
@@ -269,6 +271,15 @@ const configFileNames = new Set([
     '.project',
     '.cproject',
     '.factorypath',
+    '.gitconfig',
+    '.bashrc',
+    '.bash_profile',
+    '.bash_login',
+    '.profile',
+    '.zshrc',
+    '.zshenv',
+    '.zprofile',
+    '.zlogin',
 ])
 const configFileExtensions = ['.code-workspace', '.run.xml', '.ipr', '.iws', '.launch']
 
@@ -451,6 +462,152 @@ async function isGitDirectory(dir: string): Promise<boolean> {
     return !!head?.isFile() && !!objects?.isDirectory() && !!refs?.isDirectory()
 }
 
+/** True when path segments include .config/git, the folder of the user's own Git configuration */
+function isInUserGitConfigFolder(segments: string[]): boolean {
+    const keys = segments.map(segment => windowsFileName(segment).toLowerCase())
+    return keys.some((key, index) => key === '.config' && keys[index + 1] === 'git')
+}
+
+// The largest Git config or commondir file read to find core.hooksPath
+const maxGitFileBytes = 1024 * 1024
+
+/** The text of a regular file no larger than maxGitFileBytes, or undefined */
+async function readGitFile(filePath: string): Promise<string | undefined> {
+    try {
+        const stats = await fs.promises.stat(filePath)
+        // Checked first so that a folder or a pipe with this name is not opened
+        if (!stats.isFile() || stats.size > maxGitFileBytes) {
+            return undefined
+        }
+        return await fs.promises.readFile(filePath, 'utf8')
+    } catch {
+        return undefined
+    }
+}
+
+/**
+ * The value that starts at `start` in Git configuration text, read as Git reads it: quotes are removed,
+ * \n, \t, \b, \" and \\ are escapes, a backslash at the end of a line continues the value on the next
+ * line, # or ; outside quotes starts a comment, and spaces around the value are dropped. `end` is where
+ * the next line starts. The value is undefined after an escape Git does not accept.
+ */
+function readGitConfigValue(text: string, start: number): { value: string | undefined; end: number } {
+    const escapes: Record<string, string> = { n: '\n', t: '\t', b: '\b', '"': '"', '\\': '\\' }
+    let value = ''
+    let spaces = ''
+    let quoted = false
+    let i = start
+    for (; i < text.length && text[i] !== '\n'; i++) {
+        const char = text[i]
+        if (!quoted && (char === '#' || char === ';')) {
+            const lineEnd = text.indexOf('\n', i)
+            i = lineEnd === -1 ? text.length : lineEnd
+            break
+        }
+        if (char === '\\') {
+            const next = text[i + 1]
+            if (next === '\n' || (next === '\r' && text[i + 2] === '\n')) {
+                i += next === '\n' ? 1 : 2
+                continue
+            }
+            if (next === undefined || !(next in escapes)) {
+                const lineEnd = text.indexOf('\n', i)
+                return { value: undefined, end: lineEnd === -1 ? text.length : lineEnd + 1 }
+            }
+            value += spaces + escapes[next]
+            spaces = ''
+            i++
+        } else if (char === '"') {
+            quoted = !quoted
+            value += spaces
+            spaces = ''
+        } else if (!quoted && (char === ' ' || char === '\t' || char === '\r')) {
+            // Spaces before the value are dropped, and spaces after it once the line ends
+            spaces = value ? spaces + char : ''
+        } else {
+            value += spaces + char
+            spaces = ''
+        }
+    }
+    return { value, end: i + 1 }
+}
+
+/**
+ * The last value of `name` (lowercase) in the section `section` (lowercase, with no subsection) of Git
+ * configuration text.
+ */
+function gitConfigValue(text: string, section: string, name: string): string | undefined {
+    let inSection = false
+    let found: string | undefined
+    let pos = 0
+    while (pos < text.length) {
+        const lineEnd = text.indexOf('\n', pos)
+        const rest = text.slice(pos, lineEnd === -1 ? text.length : lineEnd + 1)
+        const header = /^[ \t]*\[([^\]\n]*)\]/.exec(rest)
+        if (header) {
+            inSection = header[1].trim().toLowerCase() === section
+            // The rest of the line may hold an entry
+            pos += header[0].length
+            continue
+        }
+        const entry = /^[ \t]*([A-Za-z][A-Za-z0-9-]*)[ \t]*=/.exec(rest)
+        if (entry) {
+            const { value, end } = readGitConfigValue(text, pos + entry[0].length)
+            if (inSection && entry[1].toLowerCase() === name) {
+                found = value
+            }
+            pos = end
+            continue
+        }
+        pos += rest.length
+    }
+    return found
+}
+
+/**
+ * Where the folder that core.hooksPath names in the Git configuration of the repository at the top of
+ * `workspaceFolder` resolves to, read from the text of its config file without running Git. A relative
+ * folder is taken from the top of the workspace folder, as Git takes it from the top of the working tree.
+ *
+ * shortcut: reads only the repository's own config file (the shared one for a worktree), not files it
+ * includes, the user's global configuration or a config.worktree file, and only for the repository at
+ * the top of each workspace folder. Read those too if a hooks folder set there should ask.
+ */
+async function hooksPathFolder(workspaceFolder: string, logging?: Features['logging']): Promise<string | undefined> {
+    const dotGit = path.join(workspaceFolder, '.git')
+    const gitDir = (await resolveConfigLink(dotGit, logging)) ?? dotGit
+    const commonDir = (await readGitFile(path.join(gitDir, 'commondir')))?.split(/\r?\n/, 1)[0].trim()
+    const config = await readGitFile(path.join(commonDir ? path.resolve(gitDir, commonDir) : gitDir, 'config'))
+    const hooksPath = config === undefined ? undefined : gitConfigValue(config, 'core', 'hookspath')
+    if (!hooksPath) {
+        return undefined
+    }
+    const folder = /^~(?=[\\/]|$)/.test(hooksPath) ? path.join(getUserHomeDir(), hooksPath.slice(1)) : hooksPath
+    return resolveConfigLinkTarget(path.resolve(workspaceFolder, folder), logging)
+}
+
+/**
+ * Where the hooks folder that core.hooksPath names for each workspace folder (see hooksPathFolder)
+ * resolves to, when that is inside the workspace, and where the links inside it resolve to. A hooks
+ * folder outside the workspace is left out: writes there ask anyway.
+ */
+async function hooksPathLocations(
+    canonicalWorkspaceFolders: string[],
+    logging?: Features['logging']
+): Promise<string[]> {
+    const locations = await Promise.all(
+        canonicalWorkspaceFolders.map(async workspaceFolder => {
+            const folder = await hooksPathFolder(workspaceFolder, logging)
+            if (folder === undefined || !workspaceUtils.isInWorkspace(canonicalWorkspaceFolders, folder)) {
+                return []
+            }
+            const isFolder = (await fs.promises.stat(folder).catch(() => undefined))?.isDirectory()
+            return [folder, ...(isFolder ? await linkedLocationsInside(folder, false, logging) : [])]
+        })
+    )
+    return locations.flat()
+}
+
 /**
  * Where the configuration folders of each workspace folder resolve to, including the git directory
  * a .git file names and the targets of links inside the folders in configFolderNames, and the global
@@ -593,6 +750,9 @@ async function configFileLinkTargets(
  *   isConfigFileName), or the file that a link with such a name resolves to, when the link is at the
  *   top of a workspace folder or in a folder above the path
  * - in a Git directory, such as a bare repository or the Git directory of a nested repository
+ * - in the .config/git folder of the user's Git configuration
+ * - in the hooks folder that core.hooksPath of the repository at the top of a workspace folder names,
+ *   or where a link inside it resolves to (see hooksPathLocations)
  * - the AmazonQ.md rules file at the root of a workspace folder, or the file it links to
  * - in the global Amazon Q configuration folder (~/.aws/amazonq), or where a link inside it resolves
  *   to, when the workspace includes it
@@ -619,7 +779,8 @@ async function isInConfigFolder(
         return (
             segments !== undefined &&
             (segments.some(segment => configFolderNameKeys.has(windowsFileName(segment).toLowerCase())) ||
-                isConfigFileName(segments[segments.length - 1]))
+                isConfigFileName(segments[segments.length - 1]) ||
+                isInUserGitConfigFolder(segments))
         )
     }
     const inputFullPath = path.resolve(sanitize(inputPath))
@@ -637,6 +798,7 @@ async function isInConfigFolder(
             )
         ),
         configFileLinkTargets(canonicalPath, canonicalWorkspaceFolders, logging),
+        hooksPathLocations(canonicalWorkspaceFolders, logging),
     ]).catch(error => {
         if (error instanceof LinkSearchLimitError) {
             return undefined
@@ -646,13 +808,13 @@ async function isInConfigFolder(
     if (!found) {
         return 'uncheckedLinks'
     }
-    const [locations, linkedAbove, rootRulesFiles, rootConfigFileTargets] = found
+    const [locations, linkedAbove, rootRulesFiles, rootConfigFileTargets, hooksFolders] = found
     const isConfigFile = (configFile: string | undefined) =>
         configFile !== undefined &&
         isSamePath(path.dirname(configFile), path.dirname(canonicalPath)) &&
         isSamePath(path.basename(configFile), windowsFileName(path.basename(canonicalPath)))
     const isConfiguration =
-        [...locations, ...linkedAbove].some(
+        [...locations, ...linkedAbove, ...hooksFolders].some(
             location => isSamePath(location, canonicalPath) || pathInside(location, canonicalPath) !== undefined
         ) || [...rootRulesFiles, ...rootConfigFileTargets].some(isConfigFile)
     return isConfiguration && 'configuration'
@@ -718,11 +880,12 @@ export interface CommandValidation {
     /**
      * Why acceptance is required, when the reason is not simply that the path
      * lies outside the workspace. The confirmation prompt uses this to describe
-     * the right situation: a multiply linked path or a configuration file is
+     * the right situation: a multiply linked path, a configuration file or a
+     * path that needs an approval of the exact path (see needsExactApproval) is
      * inside the workspace, so the usual "outside of your workspace" wording
      * would be wrong.
      */
-    acceptanceReason?: 'multiplyLinkedFile' | 'configFile'
+    acceptanceReason?: 'multiplyLinkedFile' | 'configFile' | 'exactApprovalPath'
     /**
      * The canonical on-disk paths the check evaluated, in input order. Callers
      * that go on to act on these paths must use exactly these values rather
@@ -881,7 +1044,8 @@ export function isPathApproved(filePath: string, toolName: string, approvedPaths
  * Shared implementation to check if a file path requires user acceptance.
  * Returns true when the file is not resolvable within our workspace (i.e., is outside of our workspace).
  * If the path or one of its parent directories has already been approved (in approvedPaths), returns false.
- * A credential or system path (see needsExactApproval) returns false only when that exact path has been approved.
+ * A credential or system path (see needsExactApproval) returns false only when that exact path has been approved,
+ * inside the workspace too.
  * With flagConfigFiles, a configuration file in the workspace returns false only when that exact path has been approved.
  * With flagMultiplyLinkedFiles, a file with more than one hard link returns true unless it is listed in
  * approvedLinkedFiles; an approval of the path or a folder above it does not cover it.
@@ -949,11 +1113,11 @@ export async function requiresPathAcceptance(
             }
         }
 
-        // Credential and system paths need an approval of the exact path
-        const isApproved =
-            needsExactApproval(inputPath) || needsExactApproval(canonicalPath)
-                ? isPathExactlyApproved(canonicalPath, toolName, approvedPaths)
-                : isPathApproved(canonicalPath, toolName, approvedPaths)
+        // Credential and system paths need an approval of the exact path, inside the workspace too
+        const exactApprovalOnly = needsExactApproval(inputPath) || needsExactApproval(canonicalPath)
+        const isApproved = exactApprovalOnly
+            ? isPathExactlyApproved(canonicalPath, toolName, approvedPaths)
+            : isPathApproved(canonicalPath, toolName, approvedPaths)
         if (isApproved) {
             const warning = await linkedFileWarning()
             if (!warning) {
@@ -978,7 +1142,8 @@ export async function requiresPathAcceptance(
         }
 
         const canonicalWorkspaceFolders = await canonicalizeWorkspaceFolders(workspaceFolders)
-        if (workspaceUtils.isInWorkspace(canonicalWorkspaceFolders, canonicalPath)) {
+        const inWorkspace = workspaceUtils.isInWorkspace(canonicalWorkspaceFolders, canonicalPath)
+        if (inWorkspace && !exactApprovalOnly) {
             const warning = await linkedFileWarning()
             if (warning) {
                 return { requiresAcceptance: true, warning, acceptanceReason: 'multiplyLinkedFile', ...checked }
@@ -990,6 +1155,7 @@ export async function requiresPathAcceptance(
             return {
                 requiresAcceptance: true,
                 warning: 'Access to sensitive system files requires explicit approval',
+                ...(inWorkspace ? { acceptanceReason: 'exactApprovalPath' as const } : {}),
                 ...checked,
             }
         }
@@ -1009,6 +1175,7 @@ export async function requiresPathAcceptance(
 const exactApprovalPatterns = [
     /[\\/]\.(?:ssh|aws|azure|kube|gnupg|docker)(?:[\\/]|$)/i,
     /[\\/](?:\.config|AppData[\\/]Roaming)[\\/]gcloud(?:[\\/]|$)/i,
+    /[\\/](?:\.config[\\/]gh|AppData[\\/]Roaming[\\/]GitHub CLI)[\\/]hosts\.yml$/i,
     /[\\/]Library[\\/]Keychains(?:[\\/]|$)/i,
     /[\\/](?:\.netrc|_netrc|\.git-credentials)$/i,
     /[\\/]\.env(?:\.|$)/i,
