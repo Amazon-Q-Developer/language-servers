@@ -604,6 +604,7 @@ export class ExecuteBash {
 
             // Track highest command category (ReadOnly < Mutate < Destructive)
             let highestCommandCategory = CommandCategory.ReadOnly
+            let hasPathNeedingOwnApproval = false
 
             // Canonicalize the workspace folders once so every boundary check below
             // is symlink-aware: a workspace reached through a symlinked directory
@@ -751,13 +752,10 @@ export class ExecuteBash {
                         }
                     }
 
-                    // A credential folder or file in the workspace (.kube, .netrc, ...) asks as it does outside
+                    // A credential folder or file in the workspace (.kube, .netrc, ...) asks as it does
+                    // outside. The checks of the command below keep their own warning.
                     if (needsOwnApproval(candidate, fullPath, approvedPaths)) {
-                        return {
-                            requiresAcceptance: true,
-                            warning: credentialFileWarningMessage,
-                            commandCategory: CommandCategory.Mutate,
-                        }
+                        hasPathNeedingOwnApproval = true
                     }
                 }
 
@@ -827,6 +825,14 @@ export class ExecuteBash {
                         }
                 }
             }
+            if (hasPathNeedingOwnApproval) {
+                return {
+                    requiresAcceptance: true,
+                    warning: credentialFileWarningMessage,
+                    commandCategory: CommandCategory.Mutate,
+                }
+            }
+
             // Finally, check the cwd. A command without one runs in the language server's working
             // directory, which the checks above cannot resolve arguments against. On Windows, a cwd
             // such as "<workspace>\docs." starts the command in "<workspace>\docs", which the

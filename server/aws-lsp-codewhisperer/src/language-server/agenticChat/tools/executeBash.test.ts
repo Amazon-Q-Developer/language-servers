@@ -6,6 +6,8 @@ import {
     outOfWorkspaceWarningmessage,
     credentialFileWarningMessage,
     binaryFileWarningMessage,
+    destructiveCommandWarningMessage,
+    mutateCommandWarningMessage,
     CommandCategory,
     splitCommandWords,
     commandWordChangesWhenSplit,
@@ -2494,6 +2496,16 @@ describe('ExecuteBash looks at the program a command name runs and the folders a
                 assert.equal(result.requiresAcceptance, true)
             })
         }
+
+        it('keeps the warning of a command that changes files for an account file', async () => {
+            const destructive = await makeExecBash(home).requiresAcceptance({ command: 'rm .kube/config', cwd: home })
+            const mutate = await makeExecBash(home).requiresAcceptance({ command: 'chmod 600 .netrc', cwd: home })
+
+            assert.equal(destructive.warning, destructiveCommandWarningMessage)
+            assert.equal(destructive.commandCategory, CommandCategory.Destructive)
+            assert.equal(mutate.warning, mutateCommandWarningMessage)
+            assert.equal(mutate.commandCategory, CommandCategory.Mutate)
+        })
 
         it('asks for a file in a .kube folder named from inside it', async () => {
             const result = await makeExecBash(home).requiresAcceptance({
