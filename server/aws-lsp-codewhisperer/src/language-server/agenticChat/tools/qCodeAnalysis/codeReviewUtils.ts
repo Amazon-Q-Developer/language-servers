@@ -128,6 +128,12 @@ export class CodeReviewUtils {
      * fetching missing objects, which would start the transport programs the
      * config names; such a file gets no diff. Command-line config outranks the
      * repository's own config.
+     *
+     * A per-protocol `protocol.<name>.allow` key in any config still wins over
+     * protocol.allow, so every git child also gets {@link GIT_ENV}:
+     * GIT_ALLOW_PROTOCOL set to an empty string allows no protocol and makes git
+     * ignore every protocol.* key, and GIT_NO_LAZY_FETCH=1 (git 2.45+) turns off
+     * fetching missing objects. The rest of the environment is passed on as is.
      */
     public static readonly GIT_FIXED_OPTIONS = [
         '-c',
@@ -137,6 +143,12 @@ export class CodeReviewUtils {
         '-c',
         'protocol.allow=never',
     ]
+
+    /** Environment entries added for every git child; see {@link GIT_FIXED_OPTIONS}. */
+    public static readonly GIT_ENV: Readonly<Record<string, string>> = Object.freeze({
+        GIT_ALLOW_PROTOCOL: '',
+        GIT_NO_LAZY_FETCH: '1',
+    })
 
     /** Upper bound for one git call; a call that runs longer is stopped and yields no diff. */
     public static readonly GIT_TIMEOUT_MS = 30_000
@@ -456,7 +468,11 @@ export class CodeReviewUtils {
             const child = execFile(
                 gitPath,
                 [...CodeReviewUtils.GIT_FIXED_OPTIONS, ...args],
-                { cwd, timeout: CodeReviewUtils.GIT_TIMEOUT_MS },
+                {
+                    cwd,
+                    timeout: CodeReviewUtils.GIT_TIMEOUT_MS,
+                    env: { ...process.env, ...CodeReviewUtils.GIT_ENV },
+                },
                 (error: any, stdout: string, stderr: string) => {
                     resolve({ error, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
                 }

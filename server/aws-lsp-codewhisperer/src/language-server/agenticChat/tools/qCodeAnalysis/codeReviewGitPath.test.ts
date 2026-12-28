@@ -152,15 +152,16 @@ describe('CodeReviewUtils git diff with programs from the project or from config
     const markerProgram = (marker: string): string => `sh -c 'touch "${marker}" && cat'`
 
     before(function () {
+        // Saved before the skip: mocha still runs after() for a skipped suite
+        for (const key of envKeys) {
+            saved[key] = process.env[key]
+        }
         if (process.platform === 'win32') {
             this.skip()
         }
         realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
         root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cr-git-path-'))
         globalConfig = path.join(root, 'global.gitconfig')
-        for (const key of envKeys) {
-            saved[key] = process.env[key]
-        }
         process.env.GIT_CONFIG_GLOBAL = globalConfig
         process.env.GIT_CONFIG_NOSYSTEM = '1'
         delete process.env.GIT_SSH_COMMAND
@@ -291,6 +292,34 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         await CodeReviewUtils.getGitDiff(file, logging, [path.dirname(path.dirname(file))])
 
         expect(fs.existsSync(marker), 'the ssh program ran').to.equal(false)
+    })
+
+    it('does not start the ssh program when the repository config allows the ssh protocol by name', async () => {
+        const marker = path.join(root, 'fetch-ssh-allowed-ran')
+        const file = makePartialClone('fetch-ssh-allowed', {
+            'remote.origin.url': 'ssh://host.invalid/repo',
+            'core.sshCommand': failingProgram(marker),
+            'protocol.ssh.allow': 'always',
+        })
+
+        await CodeReviewUtils.getGitDiff(file, logging, [path.dirname(path.dirname(file))])
+
+        expect(fs.existsSync(marker), 'the ssh program ran').to.equal(false)
+    })
+
+    it('does not start the upload-pack program when the global config allows the file protocol by name', async () => {
+        const marker = path.join(root, 'fetch-file-allowed-ran')
+        const server = path.join(root, 'fetch-file-allowed-server')
+        fs.mkdirSync(server, { recursive: true })
+        git(['config', '--file', globalConfig, 'protocol.file.allow', 'always'], root)
+        const file = makePartialClone('fetch-file-allowed', {
+            'remote.origin.url': server,
+            'remote.origin.uploadpack': failingProgram(marker),
+        })
+
+        await CodeReviewUtils.getGitDiff(file, logging, [path.dirname(path.dirname(file))])
+
+        expect(fs.existsSync(marker), 'the upload-pack program ran').to.equal(false)
     })
 
     it('does not run a clean filter from the Git directory that a .git file names', async () => {

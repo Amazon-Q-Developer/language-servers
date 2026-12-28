@@ -191,6 +191,17 @@ describe('CodeReviewUtils', () => {
             expect(options.cwd).to.equal('/repo')
             expect(options.shell).to.be.undefined
             expect(options.timeout).to.equal(CodeReviewUtils.GIT_TIMEOUT_MS)
+            // Both calls (filter read and command) get the added entries on top of
+            // this process's environment; this runs on every platform.
+            for (const call of execFileStub.getCalls()) {
+                const env = (call.args[2] as any).env
+                expect(env.GIT_ALLOW_PROTOCOL).to.equal('')
+                expect(env.GIT_NO_LAZY_FETCH).to.equal('1')
+                // Windows keeps the name as `Path`
+                const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH')
+                expect(pathKey, 'PATH is passed on').to.not.equal(undefined)
+                expect(env[pathKey!]).to.equal(process.env.PATH)
+            }
         })
 
         it('does not run the command when the filter settings cannot be read', async () => {
