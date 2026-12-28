@@ -336,7 +336,7 @@ export class ExecuteBash {
             )
             // The cwd, when running in it needs approval. An approval of an out-of-workspace prompt
             // allows the cwd for later commands only for a read-only command without shell syntax,
-            // and only for a cwd that canAllowCwd accepts: the card does not show the cwd.
+            // and only for a cwd that canAllowCwd accepts. Only then does the card name the cwd (approvalPaths).
             const cwdNeedingApproval = params.cwd
                 ? await this.cwdNeedingApproval(params.cwd, canonicalWorkspaceFolders, approvedPaths)
                 : undefined

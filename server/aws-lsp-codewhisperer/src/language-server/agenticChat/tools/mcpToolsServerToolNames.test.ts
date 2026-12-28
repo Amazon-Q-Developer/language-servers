@@ -50,6 +50,8 @@ describe('McpToolsServer tool names', () => {
     }
 
     let enabledAtStart: McpToolDefinition[]
+    // The profile monitor the server started, whose callback runs when an admin turns MCP off
+    let monitor: { onMcpDisabled: () => void } | undefined
 
     beforeEach(() => {
         features = new TestFeatures()
@@ -101,7 +103,10 @@ describe('McpToolsServer tool names', () => {
         sinon.stub(ProfileStatusMonitor as any, 'loadMcpStateFromDisk')
         sinon.stub(ProfileStatusMonitor, 'getMcpState').returns(true)
         sinon.stub(ProfileStatusMonitor.prototype, 'checkInitialState').resolves(true)
-        sinon.stub(ProfileStatusMonitor.prototype, 'start')
+        monitor = undefined
+        sinon.stub(ProfileStatusMonitor.prototype, 'start').callsFake(function (this: any) {
+            monitor = this
+        })
     })
 
     afterEach(() => {
@@ -173,6 +178,40 @@ describe('McpToolsServer tool names', () => {
 
         expect([...mapping.keys()]).to.deep.equal(['search'])
         expect([...handlers.keys()]).to.deep.equal(['search'])
+    })
+
+    it('gives a refused name back, so the server gets the same name when it registers again', async () => {
+        let refuse = true
+        const addTool = features.agent.addTool
+        features.agent.addTool = ((spec: { name: string }, handler: any) => {
+            if (refuse && spec.name === 'beta___search') {
+                throw new Error('refused')
+            }
+            addTool(spec as any, handler)
+        }) as any
+        sinon.stub(console, 'warn')
+        enabledAtStart = [searchTool('alpha'), searchTool('beta')]
+        features.setClientParams({
+            initializationOptions: { aws: { awsClientCapabilities: { q: { mcp: true } } } },
+        } as any)
+        McpToolsServer(features as any)
+        await features.lsp.onInitialized.args[0][0]({})
+
+        refuse = false
+        toolsChanged('beta', [searchTool('beta')])
+
+        expect(mapping.get('beta___search')).to.deep.equal({ serverName: 'beta', toolName: 'search' })
+        expect(await serverThatRuns('beta___search')).to.equal('beta')
+    })
+
+    it('forgets every name when an admin turns MCP off', async () => {
+        await startWith(enabledAtStart)
+        expect(monitor, 'profile monitor started').to.not.equal(undefined)
+
+        monitor!.onMcpDisabled()
+
+        expect([...handlers.keys()]).to.deep.equal([])
+        expect([...mapping.keys()]).to.deep.equal([])
     })
 
     it('gives a tool named after a built-in tool a server prefix', async () => {
