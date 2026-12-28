@@ -124,9 +124,19 @@ export class CodeReviewUtils {
      * Options placed before every git subcommand. safe.bareRepository=explicit
      * (git 2.38+) makes Git refuse a repository it finds in a folder not named
      * .git; core.fsmonitor= keeps Git from starting an fsmonitor program on any
-     * version. Command-line config outranks the repository's own config.
+     * version. protocol.allow=never keeps a diff in a partial clone from
+     * fetching missing objects, which would start the transport programs the
+     * config names; such a file gets no diff. Command-line config outranks the
+     * repository's own config.
      */
-    public static readonly GIT_FIXED_OPTIONS = ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=']
+    public static readonly GIT_FIXED_OPTIONS = [
+        '-c',
+        'safe.bareRepository=explicit',
+        '-c',
+        'core.fsmonitor=',
+        '-c',
+        'protocol.allow=never',
+    ]
 
     /** Upper bound for one git call; a call that runs longer is stopped and yields no diff. */
     public static readonly GIT_TIMEOUT_MS = 30_000

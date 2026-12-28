@@ -182,6 +182,8 @@ describe('CodeReviewUtils', () => {
                 'safe.bareRepository=explicit',
                 '-c',
                 'core.fsmonitor=',
+                '-c',
+                'protocol.allow=never',
                 'diff',
                 '--',
                 ':(literal)/repo/file.ts',

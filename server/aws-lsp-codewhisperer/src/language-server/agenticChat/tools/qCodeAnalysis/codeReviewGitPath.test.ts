@@ -123,7 +123,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
     let globalConfig: string
     let realGit: string
     const saved: Record<string, string | undefined> = {}
-    const envKeys = ['PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']
+    // GIT_SSH_COMMAND and GIT_SSH outrank core.sshCommand, so they are unset while these tests run
+    const envKeys = ['PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_SSH_COMMAND', 'GIT_SSH']
 
     const git = (args: string[], cwd: string): string =>
         execFileSync(realGit, args, {
@@ -162,6 +163,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         }
         process.env.GIT_CONFIG_GLOBAL = globalConfig
         process.env.GIT_CONFIG_NOSYSTEM = '1'
+        delete process.env.GIT_SSH_COMMAND
+        delete process.env.GIT_SSH
     })
 
     beforeEach(() => {
@@ -241,6 +244,53 @@ describe('CodeReviewUtils git diff with programs from the project or from config
 
         expect(fs.existsSync(marker), 'the process filter ran').to.equal(false)
         expect(diff).to.include('+print(2)')
+    })
+
+    // A repository set up as a partial clone whose committed blob of app.py is missing, so a
+    // diff of the changed file would fetch it through the remote the config names
+    const makePartialClone = (name: string, remote: Record<string, string>): string => {
+        const project = path.join(root, name)
+        const file = makeRepo(project)
+        const blob = git(['rev-parse', 'HEAD:src/app.py'], project).trim()
+        fs.rmSync(path.join(project, '.git', 'objects', blob.slice(0, 2), blob.slice(2)))
+        git(['config', 'core.repositoryformatversion', '1'], project)
+        git(['config', 'extensions.partialClone', 'origin'], project)
+        git(['config', 'remote.origin.promisor', 'true'], project)
+        for (const [key, value] of Object.entries(remote)) {
+            git(['config', key, value], project)
+        }
+        return file
+    }
+    const failingProgram = (marker: string): string => {
+        const script = `${marker}.sh`
+        fs.writeFileSync(script, `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, { mode: 0o755 })
+        return script
+    }
+
+    it('does not start the upload-pack program of a partial clone remote to fetch a missing object', async () => {
+        const marker = path.join(root, 'fetch-uploadpack-ran')
+        const server = path.join(root, 'fetch-server')
+        fs.mkdirSync(server, { recursive: true })
+        const file = makePartialClone('fetch-uploadpack', {
+            'remote.origin.url': server,
+            'remote.origin.uploadpack': failingProgram(marker),
+        })
+
+        await CodeReviewUtils.getGitDiff(file, logging, [path.dirname(path.dirname(file))])
+
+        expect(fs.existsSync(marker), 'the upload-pack program ran').to.equal(false)
+    })
+
+    it('does not start the ssh program of a partial clone remote to fetch a missing object', async () => {
+        const marker = path.join(root, 'fetch-ssh-ran')
+        const file = makePartialClone('fetch-ssh', {
+            'remote.origin.url': 'ssh://host.invalid/repo',
+            'core.sshCommand': failingProgram(marker),
+        })
+
+        await CodeReviewUtils.getGitDiff(file, logging, [path.dirname(path.dirname(file))])
+
+        expect(fs.existsSync(marker), 'the ssh program ran').to.equal(false)
     })
 
     it('does not run a clean filter from the Git directory that a .git file names', async () => {
