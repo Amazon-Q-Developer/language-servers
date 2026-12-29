@@ -24,6 +24,7 @@ import {
     isPlainCommandName,
     splitWindowsPath,
     sharedDataFolders,
+    shortNameHidesProtectedPath,
 } from './executeBash'
 import { multiplyLinkedFileWarning } from './toolShared'
 import * as toolShared from './toolShared'
@@ -2167,9 +2168,9 @@ describe('ExecuteBash requiresAcceptance with Windows paths (real filesystem, Wi
 
         it('asks before a short (8.3) name in an argument or the cwd', async () => {
             const approved = new Map([['executeBash', new Set([ws])]])
+            // These short names do not exist here, so their long names cannot be read
             for (const [command, cwd] of [
                 ['type SSH~1\\id_ed25519', ws],
-                ['type ENV~1', ws],
                 ['dir', `${ws}\\PROGRA~1`],
             ]) {
                 const result = await makeExecBash(ws).requiresAcceptance({ command, cwd }, approved)
@@ -2744,6 +2745,42 @@ describe('ExecuteBash helpers for programs, approvals and Windows names', functi
             assert.equal(hasShortNameSegment('docs\\notes~.txt', true), false)
             assert.equal(hasShortNameSegment('docs\\notes.txt', true), false)
             assert.equal(hasShortNameSegment('SSH~1/id_ed25519', false), false)
+        })
+    })
+
+    describe('shortNameHidesProtectedPath', () => {
+        const longNames: Record<string, string> = {
+            'C:\\w\\SSH~1\\id': 'C:\\w\\.ssh\\id',
+            'C:\\w\\ENV~1': 'C:\\w\\.env',
+            'C:\\w\\NOTES~1.TXT': 'C:\\w\\notes for today.txt',
+            'C:\\Users\\RUNNER~1\\Temp\\out\\notes.txt': 'C:\\Users\\runneradmin\\Temp\\out\\notes.txt',
+            'C:\\Users\\RUNNER~1\\Temp\\out\\credentials': 'C:\\Users\\runneradmin\\Temp\\out\\credentials',
+        }
+        const check = (filePath: string, folders: string[] = []) =>
+            shortNameHidesProtectedPath(
+                filePath,
+                p => p.endsWith('credentials'),
+                true,
+                folders,
+                p => longNames[p]
+            )
+
+        it('is true when the long name needs its own approval, looks like a credential file, or cannot be read', () => {
+            assert.equal(check('C:\\w\\SSH~1\\id'), true)
+            assert.equal(check('C:\\w\\ENV~1'), true)
+            assert.equal(check('C:\\Users\\RUNNER~1\\Temp\\out\\credentials'), true)
+            assert.equal(check('C:\\w\\MISSIN~1'), true)
+        })
+
+        it('is false for other short names, names without one, and other systems', () => {
+            assert.equal(check('C:\\w\\NOTES~1.TXT'), false)
+            assert.equal(check('C:\\Users\\RUNNER~1\\Temp\\out\\notes.txt'), false)
+            assert.equal(check('C:\\w\\MISSIN~1', ['C:\\w\\MISSIN~1']), false)
+            assert.equal(check('C:\\w\\.ssh\\id'), false)
+            assert.equal(
+                shortNameHidesProtectedPath('C:\\w\\SSH~1\\id', () => true, false),
+                false
+            )
         })
     })
 

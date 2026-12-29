@@ -415,14 +415,39 @@ export function sharedDataFolders(
 
 /** The path with Windows short (8.3) names expanded, when it exists; otherwise the path */
 function withLongNames(filePath: string): string {
+    return longNameOf(filePath) ?? filePath
+}
+
+/** The path with Windows short (8.3) names expanded, or undefined when it cannot be read */
+function longNameOf(filePath: string): string | undefined {
     if (!IS_WINDOWS_PLATFORM) {
         return filePath
     }
     try {
         return realpathSync.native(filePath)
     } catch {
-        return filePath
+        return undefined
     }
+}
+
+/**
+ * True on Windows for a path written with a short (8.3) name segment below the folders (such as
+ * "SSH~1") whose long name needs its own approval or looks like a credential file, or whose long name
+ * cannot be read. Other short names, such as the temporary folder "C:\Users\RUNNER~1\...", are
+ * checked as written.
+ */
+export function shortNameHidesProtectedPath(
+    filePath: string,
+    isCredentialName: (filePath: string) => boolean,
+    isWindows: boolean = IS_WINDOWS_PLATFORM,
+    folders: string[] = [],
+    longName: (filePath: string) => string | undefined = longNameOf
+): boolean {
+    if (!hasShortNameSegment(filePath, isWindows, folders)) {
+        return false
+    }
+    const long = longName(filePath)
+    return long === undefined || needsExactApproval(long) || isCredentialName(long)
 }
 
 /**
@@ -671,8 +696,8 @@ export class ExecuteBash {
                     }
 
                     // Windows opens "docs.\notes.txt" as "docs\notes.txt", which the checks below
-                    // would not look at, and "SSH~1\id_ed25519" as ".ssh\id_ed25519"
-                    if (hasSegmentWindowsTrims(arg) || hasShortNameSegment(arg, IS_WINDOWS_PLATFORM, knownFolders)) {
+                    // would not look at
+                    if (hasSegmentWindowsTrims(arg)) {
                         return {
                             requiresAcceptance: true,
                             warning: outOfWorkspaceWarningmessage,
@@ -734,6 +759,23 @@ export class ExecuteBash {
                         return {
                             requiresAcceptance: true,
                             warning: multiplyLinkedFileWarning(isReadOnlyCommand ? 'read' : 'modify'),
+                            commandCategory: highestCommandCategory,
+                        }
+                    }
+
+                    // Windows opens "SSH~1\id_ed25519" as ".ssh\id_ed25519", which the name checks
+                    // would not see. It asks after the file checks above, so their warning is kept.
+                    if (
+                        shortNameHidesProtectedPath(
+                            candidate,
+                            p => this.isLikelyCredentialFile(p),
+                            IS_WINDOWS_PLATFORM,
+                            knownFolders
+                        )
+                    ) {
+                        return {
+                            requiresAcceptance: true,
+                            warning: outOfWorkspaceWarningmessage,
                             commandCategory: highestCommandCategory,
                         }
                     }
@@ -841,7 +883,12 @@ export class ExecuteBash {
                 cwdNeedingApproval ||
                 !params.cwd ||
                 hasSegmentWindowsTrims(params.cwd) ||
-                hasShortNameSegment(params.cwd, IS_WINDOWS_PLATFORM, knownFolders)
+                shortNameHidesProtectedPath(
+                    params.cwd,
+                    p => this.isLikelyCredentialFile(p),
+                    IS_WINDOWS_PLATFORM,
+                    knownFolders
+                )
             ) {
                 return {
                     requiresAcceptance: true,
