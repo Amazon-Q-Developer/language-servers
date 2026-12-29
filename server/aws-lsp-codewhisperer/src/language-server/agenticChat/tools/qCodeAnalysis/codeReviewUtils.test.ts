@@ -172,7 +172,7 @@ describe('CodeReviewUtils', () => {
 
             // git is started by its full path, the argv is passed verbatim, the
             // working directory is set via cwd, and no shell option is present.
-            // The first call reads the filter settings; the second is the command.
+            // The first call reads the filter and hook settings; the second is the command.
             expect(execFileStub.callCount).to.equal(2)
             const [file, args, options] = execFileStub.secondCall.args as unknown as [string, string[], any]
             expect(path.isAbsolute(file)).to.equal(true)
@@ -184,10 +184,14 @@ describe('CodeReviewUtils', () => {
                 'core.fsmonitor=',
                 '-c',
                 'protocol.allow=never',
+                '-c',
+                `core.hooksPath=${file}`,
                 'diff',
                 '--',
                 ':(literal)/repo/file.ts',
             ])
+            // The config read gets the same hooks path
+            expect(execFileStub.firstCall.args[1]).to.include(`core.hooksPath=${file}`)
             expect(options.cwd).to.equal('/repo')
             expect(options.shell).to.be.undefined
             expect(options.timeout).to.equal(CodeReviewUtils.GIT_TIMEOUT_MS)
@@ -219,28 +223,50 @@ describe('CodeReviewUtils', () => {
             expect(execFileStub.firstCall.args[1]).to.include('config')
             sinon.assert.calledWith(
                 mockLogging.warn,
-                sinon.match(str => str.includes('filter settings of /repo could not be read'))
+                sinon.match(str => str.includes('filter and hook settings of /repo could not be read'))
             )
         })
 
-        it('turns off each filter driver that the config names, before the command', async () => {
+        it('turns off each filter driver and configured hook that the config names, before the command', async () => {
             const execFileStub = sandbox
                 .stub(childProcess, 'execFile')
                 .callsFake((file: any, args: any, options: any, callback: any) => {
                     const isConfig = args.includes('config')
-                    callback(null, isConfig ? 'filter.lfs.clean\0filter.lfs.process\0filter.a.b.smudge\0' : 'ok', '')
+                    callback(
+                        null,
+                        isConfig
+                            ? 'filter.lfs.clean\0filter.lfs.process\0filter.a.b.smudge\0' +
+                                  'hook.jobs\0hook.mark.event\0hook.mark.command\0hook.Up.Date.event\0'
+                            : 'ok',
+                        ''
+                    )
                     return {} as childProcess.ChildProcess
                 })
 
             expect(await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)).to.equal('ok')
 
+            const file = execFileStub.secondCall.args[0] as unknown as string
             const args = execFileStub.secondCall.args[1] as unknown as string[]
             expect(args).to.deep.equal([
                 ...CodeReviewUtils.GIT_FIXED_OPTIONS,
+                ...['-c', `core.hooksPath=${file}`],
                 ...['-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false'],
                 ...['-c', 'filter.a.b.clean=', '-c', 'filter.a.b.process=', '-c', 'filter.a.b.required=false'],
+                ...['-c', 'hook.mark.enabled=false', '-c', 'hook.Up.Date.enabled=false'],
                 'diff',
             ])
+        })
+
+        it('does not run the command when a configured hook name cannot be passed as an option', async () => {
+            const execFileStub = sandbox
+                .stub(childProcess, 'execFile')
+                .callsFake((file: any, args: any, options: any, callback: any) => {
+                    callback(null, args.includes('config') ? 'hook.my hook.event\0' : 'ok', '')
+                    return {} as childProcess.ChildProcess
+                })
+
+            expect(await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)).to.equal('')
+            expect(execFileStub.callCount).to.equal(1)
         })
 
         it('should handle errors and return empty string', async () => {
@@ -1011,19 +1037,18 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
         calls = []
         configCalls = []
         sandbox.stub(childProcess, 'execFile').callsFake((file: any, args: any, options: any, callback: any) => {
-            // Every call starts with the fixed options; record the rest.
-            expect(args.slice(0, CodeReviewUtils.GIT_FIXED_OPTIONS.length)).to.deep.equal(
-                CodeReviewUtils.GIT_FIXED_OPTIONS
-            )
-            // The filter settings read before each diff is recorded on its own
-            if (args[CodeReviewUtils.GIT_FIXED_OPTIONS.length] === 'config') {
+            // Every call starts with the fixed options and the hooks path; record the rest.
+            const fixed = [...CodeReviewUtils.GIT_FIXED_OPTIONS, '-c', `core.hooksPath=${file}`]
+            expect(args.slice(0, fixed.length)).to.deep.equal(fixed)
+            // The filter and hook settings read before each diff is recorded on its own
+            if (args[fixed.length] === 'config') {
                 configCalls.push({ file, cwd: options?.cwd })
                 callback(null, '', '')
                 return {} as childProcess.ChildProcess
             }
             calls.push({
                 file,
-                args: args.slice(CodeReviewUtils.GIT_FIXED_OPTIONS.length),
+                args: args.slice(fixed.length),
                 cwd: options?.cwd,
                 shell: options?.shell,
             })
@@ -1049,7 +1074,7 @@ describe('CodeReviewUtils git argv construction (child_process boundary)', () =>
         await CodeReviewUtils.getGitDiff(artifact, noopLogging)
 
         expect(calls.length).to.equal(2)
-        // The two diffs share one read of the filter settings, in the same folder
+        // The two diffs share one read of the filter and hook settings, in the same folder
         expect(configCalls.length).to.equal(1)
         expect(configCalls[0].cwd).to.equal(dir)
         expectResolvedGit(configCalls[0].file)

@@ -20,6 +20,12 @@ import { InvokeOutput } from '../toolShared'
 import { CancellationToken } from '@aws/language-server-runtimes/server-interface'
 import { CodeReviewMetric } from './codeReviewTypes'
 
+/** Filter driver names and configured hook names found in the config git reads */
+interface ConfigNames {
+    filters: string[]
+    hooks: string[]
+}
+
 /**
  * Utility functions for CodeReview
  */
@@ -159,11 +165,11 @@ export class CodeReviewUtils {
     /** Git lookups by PATH, PATHEXT and the folders to pass over; see {@link findGitExecutable}. */
     private static readonly gitLookups = new Map<string, Promise<string | undefined>>()
 
-    /** Filter driver reads still running, by git path and cwd; see {@link readFilterDrivers}. */
-    private static readonly pendingFilterReads = new Map<string, Promise<string[] | undefined>>()
+    /** Filter driver and hook name reads still running, by git path and cwd; see {@link readConfigNames}. */
+    private static readonly pendingConfigReads = new Map<string, Promise<ConfigNames | undefined>>()
 
-    /** Filter driver names that can be passed safely in a `-c` option */
-    private static readonly SAFE_FILTER_NAME = /^[A-Za-z0-9._-]+$/
+    /** Filter driver and hook names that can be passed safely in a `-c` option */
+    private static readonly SAFE_CONFIG_NAME = /^[A-Za-z0-9._-]+$/
 
     /**
      * Find git on PATH the way a program lookup would, but only in absolute PATH
@@ -361,10 +367,14 @@ export class CodeReviewUtils {
      * Git is started by the full path {@link resolveGitPath} finds, never from
      * `cwd` or a workspace folder. Filter drivers (clean and process programs)
      * from any config git reads, repository or global, are turned off for the
-     * call (see {@link readFilterDrivers}); diff output is the same for every
-     * file that no filter applies to.
+     * call (see {@link readConfigNames}); diff output is the same for every
+     * file that no filter applies to. No git hook runs either: see
+     * {@link runGit} for hooks in a hooks folder, and each hook named in config
+     * (`hook.<name>.*`, git 2.54+) is turned off with `hook.<name>.enabled=false`.
+     * `git diff` can refresh the index, which would start the
+     * post-index-change hook.
      *
-     * Calls for the same cwd that overlap share one folder check and one filter
+     * Calls for the same cwd that overlap share one folder check and one config
      * read, so git starts in the order the calls were made (getGitDiff:
      * unstaged, then staged).
      *
@@ -398,20 +408,20 @@ export class CodeReviewUtils {
             logging.warn(`Git diff failed for ${type}: git was not found on PATH outside the workspace folders`)
             return ''
         }
-        const filterKey = `${gitPath}\0${cwd}`
-        let filterRead = CodeReviewUtils.pendingFilterReads.get(filterKey)
-        if (!filterRead) {
-            filterRead = CodeReviewUtils.readFilterDrivers(gitPath, cwd).finally(() =>
-                CodeReviewUtils.pendingFilterReads.delete(filterKey)
+        const configKey = `${gitPath}\0${cwd}`
+        let configRead = CodeReviewUtils.pendingConfigReads.get(configKey)
+        if (!configRead) {
+            configRead = CodeReviewUtils.readConfigNames(gitPath, cwd).finally(() =>
+                CodeReviewUtils.pendingConfigReads.delete(configKey)
             )
-            CodeReviewUtils.pendingFilterReads.set(filterKey, filterRead)
+            CodeReviewUtils.pendingConfigReads.set(configKey, configRead)
         }
-        const drivers = await filterRead
-        if (drivers === undefined) {
-            logging.warn(`Git diff failed for ${type}: the filter settings of ${cwd} could not be read`)
+        const names = await configRead
+        if (names === undefined) {
+            logging.warn(`Git diff failed for ${type}: the filter and hook settings of ${cwd} could not be read`)
             return ''
         }
-        const filterOptions = drivers.flatMap(driver => [
+        const filterOptions = names.filters.flatMap(driver => [
             '-c',
             `filter.${driver}.clean=`,
             '-c',
@@ -419,7 +429,12 @@ export class CodeReviewUtils {
             '-c',
             `filter.${driver}.required=false`,
         ])
-        const { error, stdout, stderr } = await CodeReviewUtils.runGit(gitPath, [...filterOptions, ...args], cwd)
+        const hookOptions = names.hooks.flatMap(hook => ['-c', `hook.${hook}.enabled=false`])
+        const { error, stdout, stderr } = await CodeReviewUtils.runGit(
+            gitPath,
+            [...filterOptions, ...hookOptions, ...args],
+            cwd
+        )
         if (error) {
             logging.warn(`Git diff failed for ${type}: ${stderr || error.message}`)
             return ''
@@ -428,37 +443,53 @@ export class CodeReviewUtils {
     }
 
     /**
-     * The names of the filter drivers that any config git reads in `cwd` defines,
-     * so a call can turn each one off with `-c` options (an empty clean and
-     * process program and required=false), which take precedence over every
+     * The names of the filter drivers (`filter.<name>.*`) and configured hooks
+     * (`hook.<name>.*`) that any config git reads in `cwd` defines, so a call
+     * can turn each one off with `-c` options, which take precedence over every
      * config file. Reading config starts no program.
      *
-     * @returns The driver names, [] when there are none, or undefined when the
+     * @returns The names, empty lists when there are none, or undefined when the
      *   config could not be read or a name can't be passed safely
      */
-    private static async readFilterDrivers(gitPath: string, cwd: string): Promise<string[] | undefined> {
+    private static async readConfigNames(gitPath: string, cwd: string): Promise<ConfigNames | undefined> {
         const { error, stdout } = await CodeReviewUtils.runGit(
             gitPath,
-            ['config', '-z', '--name-only', '--get-regexp', '^filter\\.'],
+            ['config', '-z', '--name-only', '--get-regexp', '^(filter|hook)\\.'],
             cwd
         )
         if (error) {
             // Exit status 1 means no key matched
-            return error.code === 1 ? [] : undefined
+            return error.code === 1 ? { filters: [], hooks: [] } : undefined
         }
-        const drivers = new Set<string>()
-        for (const name of stdout.split('\0')) {
-            const lastDot = name.lastIndexOf('.')
-            if (!name.startsWith('filter.') || lastDot <= 'filter.'.length) {
+        const found: Record<'filter' | 'hook', Set<string>> = { filter: new Set(), hook: new Set() }
+        for (const key of stdout.split('\0')) {
+            const section = key.slice(0, key.indexOf('.'))
+            const lastDot = key.lastIndexOf('.')
+            // A key with no name part, such as hook.jobs, names nothing to turn off
+            if ((section !== 'filter' && section !== 'hook') || lastDot <= section.length + 1) {
                 continue
             }
-            drivers.add(name.slice('filter.'.length, lastDot))
+            found[section].add(key.slice(section.length + 1, lastDot))
         }
-        const names = [...drivers]
-        return names.every(driver => CodeReviewUtils.SAFE_FILTER_NAME.test(driver)) ? names : undefined
+        const filters = [...found.filter]
+        const hooks = [...found.hook]
+        return [...filters, ...hooks].every(name => CodeReviewUtils.SAFE_CONFIG_NAME.test(name))
+            ? { filters, hooks }
+            : undefined
     }
 
-    /** Run git with {@link GIT_FIXED_OPTIONS} first, no shell, the timeout, and closed stdin */
+    /**
+     * Run git with {@link GIT_FIXED_OPTIONS} first, no shell, the timeout, and closed stdin.
+     *
+     * Every call also sets core.hooksPath to a path below the git program file,
+     * `<gitPath>/`, so git looks for hooks in a folder that cannot exist while
+     * git runs: below a regular file every lookup fails (ENOTDIR on Linux and
+     * macOS, path not found on Windows). `/dev/null`, the value git's own docs
+     * name, has the same effect on Linux and macOS, but Git for Windows reads
+     * it as `\dev\null` on the drive of the folder git runs in, a folder that
+     * may exist. An empty value is not used: git then looks for hooks at the
+     * root of the file system.
+     */
     private static runGit(
         gitPath: string,
         args: string[],
@@ -467,7 +498,7 @@ export class CodeReviewUtils {
         return new Promise(resolve => {
             const child = execFile(
                 gitPath,
-                [...CodeReviewUtils.GIT_FIXED_OPTIONS, ...args],
+                [...CodeReviewUtils.GIT_FIXED_OPTIONS, '-c', `core.hooksPath=${gitPath}`, ...args],
                 {
                     cwd,
                     timeout: CodeReviewUtils.GIT_TIMEOUT_MS,

@@ -380,7 +380,7 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         expect(diff).to.equal(null)
         sinon.assert.calledWith(
             logging.warn,
-            sinon.match((s: string) => s.includes('filter settings'))
+            sinon.match((s: string) => s.includes('filter and hook settings'))
         )
     })
 
@@ -425,5 +425,104 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         fs.writeFileSync(path.join(project, '.gitattributes'), '*.bin filter=bin\n')
 
         expect(await CodeReviewUtils.getGitDiff(file, logging, [project])).to.equal(plainDiff(file))
+    })
+
+    // git diff writes the index when a file it compares has new times but the same
+    // content, and writing the index starts the post-index-change hook. `markIndexStale`
+    // gives the unchanged committed file src/same.py a new modified time, so the next
+    // diff of that file or of src writes the index.
+    const makeHookRepo = (name: string): { project: string; same: string; markIndexStale: () => void } => {
+        const project = path.join(root, name)
+        makeRepo(project)
+        const same = path.join(project, 'src', 'same.py')
+        fs.writeFileSync(same, 'x = 1\n')
+        git(['add', 'src/same.py'], project)
+        git(['commit', '-q', '-m', 'same'], project)
+        let year = 2001
+        const markIndexStale = () => {
+            const time = new Date(`${year++}-01-01T00:00:00Z`)
+            fs.utimesSync(same, time, time)
+        }
+        return { project, same, markIndexStale }
+    }
+    const markerHook = (marker: string): string => `#!/bin/sh\necho "$@" >> "${marker}"\n`
+    // Plain git with the fixed options and no hook options: proves the hook would run
+    const plainDiffRunsHook = (same: string, marker: string, markIndexStale: () => void): boolean => {
+        markIndexStale()
+        git(
+            [...CodeReviewUtils.GIT_FIXED_OPTIONS, 'diff', '--no-ext-diff', '--no-textconv', '--', `:(literal)${same}`],
+            path.dirname(same)
+        )
+        const ran = fs.existsSync(marker)
+        fs.rmSync(marker, { force: true })
+        return ran
+    }
+    const expectNoHookRuns = async (project: string, same: string, marker: string, markIndexStale: () => void) => {
+        const src = path.dirname(same)
+        markIndexStale()
+        const fileDiff = await CodeReviewUtils.getGitDiff(same, logging, [project])
+        markIndexStale()
+        const folderDiff = await CodeReviewUtils.getGitDiff(src, logging, [project])
+        markIndexStale()
+        const names = await CodeReviewUtils.getGitDiffNames(src, logging, [project])
+
+        expect(fs.existsSync(marker), 'a git hook ran').to.equal(false)
+        expect(fileDiff).to.equal(null)
+        expect(folderDiff).to.include('+print(2)')
+        expect([...names]).to.deep.equal(['src/app.py'])
+        expect(folderDiff).to.equal(plainDiff(src))
+    }
+
+    it('runs no post-index-change hook from the hooks folder of the repository', async () => {
+        const { project, same, markIndexStale } = makeHookRepo('hook-folder')
+        const marker = path.join(root, 'hook-folder-ran')
+        fs.writeFileSync(path.join(project, '.git', 'hooks', 'post-index-change'), markerHook(marker), {
+            mode: 0o755,
+        })
+        expect(plainDiffRunsHook(same, marker, markIndexStale), 'plain git diff runs the hook').to.equal(true)
+
+        await expectNoHookRuns(project, same, marker, markIndexStale)
+    })
+
+    it('runs no post-index-change hook from a hooks folder that the repository config names', async () => {
+        const { project, same, markIndexStale } = makeHookRepo('hook-path-repo')
+        const marker = path.join(root, 'hook-path-repo-ran')
+        fs.mkdirSync(path.join(project, 'tools', 'hooks'), { recursive: true })
+        fs.writeFileSync(path.join(project, 'tools', 'hooks', 'post-index-change'), markerHook(marker), {
+            mode: 0o755,
+        })
+        git(['config', 'core.hooksPath', 'tools/hooks'], project)
+        expect(plainDiffRunsHook(same, marker, markIndexStale), 'plain git diff runs the hook').to.equal(true)
+
+        await expectNoHookRuns(project, same, marker, markIndexStale)
+    })
+
+    it('runs no post-index-change hook from a hooks folder that the global config names', async () => {
+        const { project, same, markIndexStale } = makeHookRepo('hook-path-global')
+        const marker = path.join(root, 'hook-path-global-ran')
+        const hooks = path.join(root, 'global-hooks')
+        fs.mkdirSync(hooks, { recursive: true })
+        fs.writeFileSync(path.join(hooks, 'post-index-change'), markerHook(marker), { mode: 0o755 })
+        git(['config', '--file', globalConfig, 'core.hooksPath', hooks], root)
+        expect(plainDiffRunsHook(same, marker, markIndexStale), 'plain git diff runs the hook').to.equal(true)
+
+        await expectNoHookRuns(project, same, marker, markIndexStale)
+    })
+
+    it('runs no post-index-change hook that the repository or global config defines by name (git 2.54+)', async function () {
+        const { project, same, markIndexStale } = makeHookRepo('hook-config')
+        const marker = path.join(root, 'hook-config-ran')
+        const script = path.join(root, 'hook-config.sh')
+        fs.writeFileSync(script, markerHook(marker), { mode: 0o755 })
+        git(['config', 'hook.mark.event', 'post-index-change'], project)
+        git(['config', 'hook.mark.command', script], project)
+        git(['config', '--file', globalConfig, 'hook.Other.Name.event', 'post-index-change'], root)
+        git(['config', '--file', globalConfig, 'hook.Other.Name.command', script], root)
+        if (!plainDiffRunsHook(same, marker, markIndexStale)) {
+            // Older git has no hooks defined in config
+            this.skip()
+        }
+
+        await expectNoHookRuns(project, same, marker, markIndexStale)
     })
 })
