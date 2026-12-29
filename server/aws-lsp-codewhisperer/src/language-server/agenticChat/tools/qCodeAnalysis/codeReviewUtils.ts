@@ -168,8 +168,15 @@ export class CodeReviewUtils {
     /** Filter driver and hook name reads still running, by git path and cwd; see {@link readConfigNames}. */
     private static readonly pendingConfigReads = new Map<string, Promise<ConfigNames | undefined>>()
 
-    /** Filter driver and hook names that can be passed safely in a `-c` option */
-    private static readonly SAFE_CONFIG_NAME = /^[A-Za-z0-9._-]+$/
+    /** Filter driver names that can be passed safely in a `-c` option */
+    private static readonly SAFE_FILTER_NAME = /^[A-Za-z0-9._-]+$/
+
+    /**
+     * Hook names that can be passed in a `-c` option: git splits `-c` at the
+     * first `=`, and git is started with no shell, so any other text is kept
+     * as is. Hooks are often named in words, such as "my linter".
+     */
+    private static readonly SAFE_HOOK_NAME = /^[^=\n\r\0]*$/
 
     /**
      * Find git on PATH the way a program lookup would, but only in absolute PATH
@@ -372,7 +379,11 @@ export class CodeReviewUtils {
      * {@link runGit} for hooks in a hooks folder, and each hook named in config
      * (`hook.<name>.*`, git 2.54+) is turned off with `hook.<name>.enabled=false`.
      * `git diff` can refresh the index, which would start the
-     * post-index-change hook.
+     * post-index-change hook. The diff callers also pass
+     * `--ignore-submodules=dirty --submodule=short`: git then compares only the
+     * commit a submodule points at and starts no git inside the submodule, which
+     * would read the submodule's own config. A moved submodule commit still
+     * shows as a `Subproject commit` change.
      *
      * Calls for the same cwd that overlap share one folder check and one config
      * read, so git starts in the order the calls were made (getGitDiff:
@@ -464,16 +475,23 @@ export class CodeReviewUtils {
         const found: Record<'filter' | 'hook', Set<string>> = { filter: new Set(), hook: new Set() }
         for (const key of stdout.split('\0')) {
             const section = key.slice(0, key.indexOf('.'))
-            const lastDot = key.lastIndexOf('.')
-            // A key with no name part, such as hook.jobs, names nothing to turn off
-            if ((section !== 'filter' && section !== 'hook') || lastDot <= section.length + 1) {
+            if (section !== 'filter' && section !== 'hook') {
                 continue
             }
-            found[section].add(key.slice(section.length + 1, lastDot))
+            const lastDot = key.lastIndexOf('.')
+            const name = lastDot > section.length ? key.slice(section.length + 1, lastDot) : ''
+            // A filter key with no name part names no driver. A hook key with no name
+            // part (hook.event, hook.command) defines the hook named "" in git 2.54,
+            // which `-c hook..enabled=false` turns off.
+            if (section === 'filter' && name === '') {
+                continue
+            }
+            found[section].add(name)
         }
         const filters = [...found.filter]
         const hooks = [...found.hook]
-        return [...filters, ...hooks].every(name => CodeReviewUtils.SAFE_CONFIG_NAME.test(name))
+        return filters.every(name => CodeReviewUtils.SAFE_FILTER_NAME.test(name)) &&
+            hooks.every(name => CodeReviewUtils.SAFE_HOOK_NAME.test(name))
             ? { filters, hooks }
             : undefined
     }
@@ -539,14 +557,31 @@ export class CodeReviewUtils {
         try {
             const [unstagedDiff, stagedDiff] = await Promise.all([
                 CodeReviewUtils.executeGitCommand(
-                    ['diff', '--no-ext-diff', '--no-textconv', '--', pathspec],
+                    [
+                        'diff',
+                        '--no-ext-diff',
+                        '--no-textconv',
+                        '--ignore-submodules=dirty',
+                        '--submodule=short',
+                        '--',
+                        pathspec,
+                    ],
                     directoryPath,
                     'unstaged',
                     logging,
                     workspaceFolders
                 ),
                 CodeReviewUtils.executeGitCommand(
-                    ['diff', '--staged', '--no-ext-diff', '--no-textconv', '--', pathspec],
+                    [
+                        'diff',
+                        '--staged',
+                        '--no-ext-diff',
+                        '--no-textconv',
+                        '--ignore-submodules=dirty',
+                        '--submodule=short',
+                        '--',
+                        pathspec,
+                    ],
                     directoryPath,
                     'staged',
                     logging,
@@ -586,7 +621,7 @@ export class CodeReviewUtils {
         try {
             const unstagedDiff = (
                 await CodeReviewUtils.executeGitCommand(
-                    ['diff', '--name-only', '--', pathspec],
+                    ['diff', '--name-only', '--ignore-submodules=dirty', '--submodule=short', '--', pathspec],
                     directoryPath,
                     'unstaged name only',
                     logging,
@@ -595,7 +630,15 @@ export class CodeReviewUtils {
             ).split('\n')
             const stagedDiff = (
                 await CodeReviewUtils.executeGitCommand(
-                    ['diff', '--name-only', '--staged', '--', pathspec],
+                    [
+                        'diff',
+                        '--name-only',
+                        '--staged',
+                        '--ignore-submodules=dirty',
+                        '--submodule=short',
+                        '--',
+                        pathspec,
+                    ],
                     directoryPath,
                     'staged name only',
                     logging,

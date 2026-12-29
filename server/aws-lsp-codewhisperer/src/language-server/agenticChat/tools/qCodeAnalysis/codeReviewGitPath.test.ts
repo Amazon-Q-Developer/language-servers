@@ -525,4 +525,141 @@ describe('CodeReviewUtils git diff with programs from the project or from config
 
         await expectNoHookRuns(project, same, marker, markIndexStale)
     })
+
+    // hook.event (no name part) and [hook ""] both define the hook named ""; a name may hold spaces
+    for (const [label, name, keyPrefix] of [
+        ['with no name part', 'noname', 'hook'],
+        ['with an empty name', 'emptyname', 'hook.'],
+        ['with spaces in its name', 'spaced', 'hook.my linter'],
+    ]) {
+        it(`runs no post-index-change hook that the config defines ${label} (git 2.54+)`, async function () {
+            const { project, same, markIndexStale } = makeHookRepo(`hook-${name}`)
+            const marker = path.join(root, `hook-${name}-ran`)
+            const script = path.join(root, `hook-${name}.sh`)
+            fs.writeFileSync(script, markerHook(marker), { mode: 0o755 })
+            git(['config', '--file', globalConfig, `${keyPrefix}.event`, 'post-index-change'], root)
+            git(['config', '--file', globalConfig, `${keyPrefix}.command`, script], root)
+            if (!plainDiffRunsHook(same, marker, markIndexStale)) {
+                // Older git has no hooks defined in config
+                this.skip()
+            }
+
+            await expectNoHookRuns(project, same, marker, markIndexStale)
+        })
+    }
+
+    // A repository with a changed src/app.py and a submodule at src/sub holding lib.py
+    const makeSubmoduleRepo = (name: string): { project: string; src: string; sub: string; subGitDir: string } => {
+        const subSource = path.join(root, `${name}-source`)
+        fs.mkdirSync(subSource, { recursive: true })
+        git(['init', '-q', '.'], subSource)
+        fs.writeFileSync(path.join(subSource, 'lib.py'), 'y = 1\n')
+        git(['add', '-A'], subSource)
+        git(['commit', '-q', '-m', 'init'], subSource)
+        const project = path.join(root, name)
+        makeRepo(project)
+        git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSource, 'src/sub'], project)
+        git(['commit', '-q', '-m', 'add submodule'], project)
+        const sub = path.join(project, 'src', 'sub')
+        const subGitDir = git(['rev-parse', '--absolute-git-dir'], sub).trim()
+        fs.mkdirSync(path.join(subGitDir, 'info'), { recursive: true })
+        return { project, src: path.join(project, 'src'), sub, subGitDir }
+    }
+
+    it('starts no git inside a changed submodule, so its own hooks and filters do not run', async () => {
+        const marker = path.join(root, 'submodule-ran')
+        const { project, src, sub, subGitDir } = makeSubmoduleRepo('submodule-parent')
+
+        // The submodule's own config names a hook, a hooks-folder hook and a clean filter
+        const script = path.join(root, 'submodule-hook.sh')
+        fs.writeFileSync(script, markerHook(marker), { mode: 0o755 })
+        git(['config', 'hook.sub.event', 'post-index-change'], sub)
+        git(['config', 'hook.sub.command', script], sub)
+        fs.mkdirSync(path.join(subGitDir, 'hooks'), { recursive: true })
+        fs.writeFileSync(path.join(subGitDir, 'hooks', 'post-index-change'), markerHook(marker), { mode: 0o755 })
+        git(['config', 'filter.sf.clean', markerProgram(marker)], sub)
+        fs.writeFileSync(path.join(subGitDir, 'info', 'attributes'), '*.py filter=sf\n')
+        let year = 2001
+        const markSubmoduleStale = () => {
+            const time = new Date(`${year++}-01-01T00:00:00Z`)
+            fs.utimesSync(path.join(sub, 'lib.py'), time, time)
+        }
+
+        // Plain git checks the submodule with a git started inside it
+        markSubmoduleStale()
+        git(
+            [...CodeReviewUtils.GIT_FIXED_OPTIONS, 'diff', '--no-ext-diff', '--no-textconv', '--', `:(literal)${src}`],
+            src
+        )
+        expect(fs.existsSync(marker), 'plain git diff runs a program from the submodule').to.equal(true)
+        fs.rmSync(marker, { force: true })
+
+        markSubmoduleStale()
+        const diff = await CodeReviewUtils.getGitDiff(src, logging, [project])
+        markSubmoduleStale()
+        const names = await CodeReviewUtils.getGitDiffNames(src, logging, [project])
+        expect(fs.existsSync(marker), 'a program from the submodule ran').to.equal(false)
+        expect(diff).to.include('+print(2)')
+        expect([...names]).to.deep.equal(['src/app.py'])
+
+        // A new submodule commit still shows in the diff
+        git(
+            [
+                '-c',
+                'core.hooksPath=/dev/null',
+                '-c',
+                'hook.sub.enabled=false',
+                'commit',
+                '-q',
+                '--allow-empty',
+                '-m',
+                'next',
+            ],
+            sub
+        )
+        fs.rmSync(marker, { force: true })
+        markSubmoduleStale()
+        const movedDiff = await CodeReviewUtils.getGitDiff(src, logging, [project])
+        const movedNames = await CodeReviewUtils.getGitDiffNames(src, logging, [project])
+        expect(fs.existsSync(marker), 'a program from the submodule ran').to.equal(false)
+        expect(movedDiff).to.include('Subproject commit')
+        expect([...movedNames].sort()).to.deep.equal(['src/app.py', 'src/sub'])
+    })
+
+    for (const [label, attribute, key, value] of [
+        ['textconv program', 'diff=tc', 'diff.tc.textconv', 'sh -c \'touch "MARKER"; cat "$1"\' -'],
+        ['external diff program', 'diff=ex', 'diff.ex.command', 'sh -c \'touch "MARKER"\''],
+    ]) {
+        it(`does not run the ${label} of a submodule when the config asks for submodule diffs in full`, async () => {
+            const marker = path.join(root, `submodule-${attribute}-ran`)
+            const { project, src, sub, subGitDir } = makeSubmoduleRepo(`submodule-${attribute}`)
+            git(['config', 'diff.submodule', 'diff'], project)
+            git(['config', key, value.replace('MARKER', marker)], sub)
+            fs.writeFileSync(path.join(subGitDir, 'info', 'attributes'), `lib.py ${attribute}\n`)
+            fs.writeFileSync(path.join(sub, 'lib.py'), 'y = 2\n')
+            git(['commit', '-q', '-a', '-m', 'next'], sub)
+            fs.rmSync(marker, { force: true })
+
+            // Plain git shows the submodule change with a git diff started inside it
+            git(
+                [
+                    ...CodeReviewUtils.GIT_FIXED_OPTIONS,
+                    'diff',
+                    '--ignore-submodules=dirty',
+                    '--no-ext-diff',
+                    '--no-textconv',
+                    '--',
+                    `:(literal)${src}`,
+                ],
+                src
+            )
+            expect(fs.existsSync(marker), `plain git diff runs the submodule's ${label}`).to.equal(true)
+            fs.rmSync(marker, { force: true })
+
+            const diff = await CodeReviewUtils.getGitDiff(src, logging, [project])
+            expect(fs.existsSync(marker), `the submodule's ${label} ran`).to.equal(false)
+            expect(diff).to.include('Subproject commit')
+            expect(diff).to.include('+print(2)')
+        })
+    }
 })
