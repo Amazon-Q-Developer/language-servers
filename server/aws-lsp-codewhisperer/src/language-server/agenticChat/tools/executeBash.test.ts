@@ -11,6 +11,7 @@ import {
     CommandCategory,
     splitCommandWords,
     commandWordChangesWhenSplit,
+    cmdExeWords,
     hasProgramInCwd,
     hasSegmentWindowsTrims,
     isDriveRelative,
@@ -1917,6 +1918,30 @@ describe('splitCommandWords', () => {
     })
 })
 
+describe('cmdExeWords', () => {
+    it('splits at spaces, tabs, ",", ";" and "=" as cmd.exe does', () => {
+        assert.deepEqual(cmdExeWords('type README.md,\\data\\notes.txt'), ['type', 'README.md', '\\data\\notes.txt'])
+        assert.deepEqual(cmdExeWords('type ,\\data\\notes.txt'), ['type', '\\data\\notes.txt'])
+        assert.deepEqual(cmdExeWords('dir ,\\'), ['dir', '\\'])
+        assert.deepEqual(cmdExeWords('type README.md=\\data\\notes.txt'), ['type', 'README.md', '\\data\\notes.txt'])
+        assert.deepEqual(cmdExeWords('type a;b\tc'), ['type', 'a', 'b', 'c'])
+        assert.deepEqual(cmdExeWords('type a\u000bb\u000cc'), ['type', 'a', 'b', 'c'])
+    })
+
+    it('reads a single quote as a plain character', () => {
+        assert.deepEqual(cmdExeWords("type 'a,\\data\\notes.txt,'b"), ['type', "'a", '\\data\\notes.txt', "'b"])
+        assert.deepEqual(cmdExeWords("type 'a\t\\data\\notes.txt\t'b"), ['type', "'a", '\\data\\notes.txt', "'b"])
+    })
+
+    it('keeps separators inside double quotes and drops the quotes', () => {
+        assert.deepEqual(cmdExeWords('type "README.md"'), ['type', 'README.md'])
+        assert.deepEqual(cmdExeWords('type "data files\\a,b=c.txt"'), ['type', 'data files\\a,b=c.txt'])
+        assert.deepEqual(cmdExeWords('type "README.md",\\data'), ['type', 'README.md', '\\data'])
+        assert.deepEqual(cmdExeWords('type ""'), ['type'])
+        assert.deepEqual(cmdExeWords('\tdir'), ['dir'])
+    })
+})
+
 describe('commandWordChangesWhenSplit', () => {
     it('finds a quoted command word on Windows', () => {
         for (const command of [
@@ -2111,6 +2136,49 @@ describe('ExecuteBash requiresAcceptance with Windows paths (real filesystem, Wi
         const result = await makeExecBash(ws).requiresAcceptance({ command: 'type sub\\notes.txt', cwd: ws })
 
         assert.equal(result.requiresAcceptance, false)
+    })
+
+    describe('words cmd.exe splits at "," "=" tabs and single quotes', () => {
+        beforeEach(() => {
+            fs.writeFileSync(path.join(ws, 'README.md'), 'readme')
+        })
+
+        // "\<root>\outside" is <outside> on the drive of the cwd
+        const rooted = () => outside.slice(2)
+        const asksFor: [string, () => string][] = [
+            ['dir ,\\', () => 'dir ,\\'],
+            ['type README.md,<rooted outside>\\notes.txt', () => `type README.md,${rooted()}\\notes.txt`],
+            ['type ,<rooted outside>\\notes.txt', () => `type ,${rooted()}\\notes.txt`],
+            ['dir ,<rooted outside>', () => `dir ,${rooted()}`],
+            ['type README.md=<rooted outside>\\notes.txt', () => `type README.md=${rooted()}\\notes.txt`],
+            ["type 'a,<rooted outside>\\notes.txt,'b", () => `type 'a,${rooted()}\\notes.txt,'b`],
+            ["type 'a<TAB><rooted outside>\\notes.txt<TAB>'b", () => `type 'a\t${rooted()}\\notes.txt\t'b`],
+            ['type "README.md",<rooted outside>\\notes.txt', () => `type "README.md",${rooted()}\\notes.txt`],
+        ]
+        for (const [title, command] of asksFor) {
+            it(`asks before ${title}`, async () => {
+                const result = await makeExecBash(ws).requiresAcceptance({ command: command(), cwd: ws })
+
+                assert.equal(result.requiresAcceptance, true)
+            })
+        }
+
+        for (const command of [
+            'dir',
+            'type README.md',
+            'type "README.md"',
+            'type README.md,sub\\notes.txt',
+            'type README.md=sub\\notes.txt',
+            "type 'a,sub\\notes.txt,'b",
+            'type "README.md","sub\\notes.txt"',
+            '\tdir',
+        ]) {
+            it(`runs ${JSON.stringify(command)} without asking`, async () => {
+                const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
+
+                assert.equal(result.requiresAcceptance, false)
+            })
+        }
     })
 
     describe('command words', () => {

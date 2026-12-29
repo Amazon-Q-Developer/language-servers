@@ -180,6 +180,34 @@ export function commandWordChangesWhenSplit(command: string, isWindows: boolean 
     return splitCommandWords(command, true)[0] !== asWritten
 }
 
+/**
+ * The words cmd.exe passes to a built-in command such as type or dir. Outside double quotes it ends a
+ * word at a space, a tab, ",", ";", "=" and a few other separators, and it drops the double quotes.
+ * A single quote is a plain character to cmd.exe, so `'a,\data\notes.txt,'b` holds the word
+ * `\data\notes.txt`.
+ */
+export function cmdExeWords(command: string): string[] {
+    const words: string[] = []
+    let word = ''
+    let quoted = false
+    for (const char of command) {
+        if (char === '"') {
+            quoted = !quoted
+        } else if (!quoted && /[ \t,;=\v\f\u00a0\u00ff]/.test(char)) {
+            if (word) {
+                words.push(word)
+            }
+            word = ''
+        } else {
+            word += char
+        }
+    }
+    if (word) {
+        words.push(word)
+    }
+    return words
+}
+
 // The PATHEXT value Windows sets by default; a custom PATHEXT adds to it below
 const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC'
 
@@ -660,13 +688,21 @@ export class ExecuteBash {
                     ? { approvalPaths: [cwdNeedingApproval] }
                     : {}
 
+            // On Windows the arguments are also checked as cmd.exe splits them: "type README.md,\data\x"
+            // opens "\data\x" as well. A command with more than one part always asks (see above).
+            const cmdExeArgs = IS_WINDOWS_PLATFORM
+                ? cmdExeWords(params.command)
+                      .slice(1)
+                      .filter(word => !args.includes(word))
+                : []
+
             for (const cmdArgs of allCommands) {
                 if (cmdArgs.length === 0) {
                     return { requiresAcceptance: true, commandCategory: highestCommandCategory }
                 }
 
                 // For each command, validate arguments for path safety within workspace
-                for (const arg of cmdArgs) {
+                for (const arg of cmdArgs === allCommands[0] ? [...cmdArgs, ...cmdExeArgs] : cmdArgs) {
                     // looksLikePath catches obvious paths (absolute, ./, ../, ".."
                     // traversal, Windows drive letters, tilde, ...).
                     // looksLikeRelativePath additionally catches bare relative
