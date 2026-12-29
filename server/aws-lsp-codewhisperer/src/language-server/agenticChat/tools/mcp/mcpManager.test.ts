@@ -3251,6 +3251,35 @@ describe('McpManager error handling', () => {
         errors = mgr.getConfigLoadErrors()
         expect(errors).to.be.undefined
     })
+
+    describe('of an OAuth sign-in', () => {
+        /** The error state of a remote server that asks for OAuth, after the sign-in fails with `error` */
+        async function signInError(error: Error): Promise<string | undefined> {
+            stubAgentConfig()
+            const mgr = await McpManager.init([], features)
+            const { OAuthClient } = require('./mcpOauthClient')
+            sinon.stub(globalThis, 'fetch').resolves({ status: 401, headers: { get: () => null } } as any)
+            sinon.stub(OAuthClient, 'getValidAccessToken').rejects(error)
+            await (mgr as any).initOneServerInternal('svc', { url: 'https://mcp.example.com/mcp' })
+            return mgr.getServerState('svc')?.lastError
+        }
+
+        it('shows the text of a refusal, also when its origin contains a word of a cancelled sign-in', async () => {
+            const { DiscoveryRefusedError } = require('./mcpOauthClient')
+            const refusal =
+                'OAuth: the issuer of the authorization server metadata at https://login.example.com is not the authorization server it was requested for'
+
+            expect(await signInError(new DiscoveryRefusedError(refusal))).to.equal(
+                `MCP: server 'svc' failed to connect (OAuth): MCP: OAuth failed: ${refusal}`
+            )
+        })
+
+        it('shows a short text for another error with such a word', async () => {
+            expect(await signInError(new Error('Authorization error: access_denied'))).to.equal(
+                "MCP: server 'svc' failed to connect: MCP: Sign-in was cancelled or failed. Please try again."
+            )
+        })
+    })
 })
 
 describe('Registry Synchronization', () => {

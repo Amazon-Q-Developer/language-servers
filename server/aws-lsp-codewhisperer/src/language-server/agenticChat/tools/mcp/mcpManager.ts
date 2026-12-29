@@ -71,7 +71,7 @@ import {
 } from './mcpConsentStore'
 import { sanitizeInput } from '../../../../shared/utils'
 import { ProfileStatusMonitor } from './profileStatusMonitor'
-import { OAuthClient } from './mcpOauthClient'
+import { OAuthClient, OAuthRefusalError } from './mcpOauthClient'
 import { AgentPermissionManager } from './agentPermissionManager'
 import { McpRegistryService } from './mcpRegistryService'
 import { McpRegistryData } from './mcpTypes'
@@ -1987,13 +1987,18 @@ export class McpManager {
                                 }
                             } catch (e: any) {
                                 const msg = e?.message || ''
-                                const short = /authorization_timed_out/i.test(msg)
-                                    ? 'Sign-in timed out. Please try again.'
-                                    : /Authorization error|PKCE|access_denied|login|consent|token exchange failed/i.test(
-                                            msg
-                                        )
-                                      ? 'Sign-in was cancelled or failed. Please try again.'
-                                      : `OAuth failed: ${msg}`
+                                // A refusal of an OAuth check is shown with its text, because an origin in that text can
+                                // contain the words below
+                                const short =
+                                    e instanceof OAuthRefusalError
+                                        ? `OAuth failed: ${msg}`
+                                        : /authorization_timed_out/i.test(msg)
+                                          ? 'Sign-in timed out. Please try again.'
+                                          : /Authorization error|PKCE|access_denied|login|consent|token exchange failed/i.test(
+                                                  msg
+                                              )
+                                            ? 'Sign-in was cancelled or failed. Please try again.'
+                                            : `OAuth failed: ${msg}`
 
                                 throw new AgenticChatError(`MCP: ${short}`, 'MCPServerAuthFailed')
                             }
