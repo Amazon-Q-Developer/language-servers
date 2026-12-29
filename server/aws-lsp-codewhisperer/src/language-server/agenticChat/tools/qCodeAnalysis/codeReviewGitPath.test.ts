@@ -367,12 +367,72 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         expect([...names]).to.deep.equal(['src/app.py'])
     })
 
+    // Plain git diff with the fixed options only: proves the filter would run
+    const plainDiffRunsFilter = (file: string, marker: string): boolean => {
+        plainDiff(file)
+        const ran = fs.existsSync(marker)
+        fs.rmSync(marker, { force: true })
+        return ran
+    }
+
+    // `filter=` with no value selects the driver named "" ([filter ""])
+    for (const [label, attributes, where] of [
+        ['the repository config', '* filter=\n', 'repo'],
+        ['the global config', '*.py filter=\n', 'global'],
+    ]) {
+        it(`does not run the clean filter named "" from ${label}`, async () => {
+            const project = path.join(root, `empty-filter-${where}`)
+            const file = makeRepo(project)
+            const marker = path.join(root, `empty-filter-${where}-ran`)
+            const configFile = where === 'repo' ? path.join(project, '.git', 'config') : globalConfig
+            git(['config', '--file', configFile, 'filter..clean', markerProgram(marker)], root)
+            fs.writeFileSync(path.join(project, '.gitattributes'), attributes)
+            expect(plainDiffRunsFilter(file, marker), 'plain git diff runs the filter').to.equal(true)
+
+            const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+            const names = await CodeReviewUtils.getGitDiffNames(file, logging, [project])
+
+            expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+            expect(diff).to.include('+print(2)')
+            expect([...names]).to.deep.equal(['src/app.py'])
+        })
+    }
+
+    it('does not start the process filter named "" from the repository config', async () => {
+        const project = path.join(root, 'empty-process')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'empty-process-ran')
+        git(['config', 'filter..process', markerProgram(marker)], project)
+        fs.writeFileSync(path.join(project, '.git', 'info', 'attributes'), '* filter=\n')
+        expect(plainDiffRunsFilter(file, marker), 'plain git diff starts the filter').to.equal(true)
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'the process filter ran').to.equal(false)
+        expect(diff).to.include('+print(2)')
+    })
+
+    it('does not run a clean filter whose name has letters outside ASCII', async () => {
+        const project = path.join(root, 'unicode-filter')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'unicode-filter-ran')
+        git(['config', 'filter.filtré.clean', markerProgram(marker)], project)
+        fs.writeFileSync(path.join(project, '.gitattributes'), '*.py filter=filtré\n')
+        expect(plainDiffRunsFilter(file, marker), 'plain git diff runs the filter').to.equal(true)
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+        expect(diff).to.include('+print(2)')
+    })
+
     it('returns no diff when a filter driver name cannot be passed as an option', async () => {
         const project = path.join(root, 'odd-name')
         const file = makeRepo(project)
         const marker = path.join(root, 'odd-name-ran')
-        git(['config', 'filter.a+b.clean', markerProgram(marker)], project)
-        fs.writeFileSync(path.join(project, '.gitattributes'), '*.py filter=a+b\n')
+        git(['config', 'filter.a=b.clean', markerProgram(marker)], project)
+        fs.writeFileSync(path.join(project, '.gitattributes'), '*.py filter=a=b\n')
+        expect(plainDiffRunsFilter(file, marker), 'plain git diff runs the filter').to.equal(true)
 
         const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
 

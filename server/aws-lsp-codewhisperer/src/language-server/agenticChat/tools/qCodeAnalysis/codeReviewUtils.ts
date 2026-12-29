@@ -165,18 +165,17 @@ export class CodeReviewUtils {
     /** Git lookups by PATH, PATHEXT and the folders to pass over; see {@link findGitExecutable}. */
     private static readonly gitLookups = new Map<string, Promise<string | undefined>>()
 
-    /** Filter driver and hook name reads still running, by git path and cwd; see {@link readConfigNames}. */
+    /** Filter driver and hook name reads still running, by cwd and workspace folders; see {@link readConfigNames}. */
     private static readonly pendingConfigReads = new Map<string, Promise<ConfigNames | undefined>>()
 
-    /** Filter driver names that can be passed safely in a `-c` option */
-    private static readonly SAFE_FILTER_NAME = /^[A-Za-z0-9._-]+$/
-
     /**
-     * Hook names that can be passed in a `-c` option: git splits `-c` at the
-     * first `=`, and git is started with no shell, so any other text is kept
-     * as is. Hooks are often named in words, such as "my linter".
+     * Filter driver and hook names that can be passed in a `-c` option: git
+     * splits `-c` at the first `=`, and git is started with no shell, so any
+     * other text, spaces and non-ASCII letters included, is kept as is. The
+     * empty name is a real name: `[filter ""]` is the driver that the attribute
+     * `filter=` (no value) selects, and `[hook ""]` is a hook.
      */
-    private static readonly SAFE_HOOK_NAME = /^[^=\n\r\0]*$/
+    private static readonly SAFE_CONFIG_NAME = /^[^=\n\r\0]*$/
 
     /**
      * Find git on PATH the way a program lookup would, but only in absolute PATH
@@ -243,16 +242,23 @@ export class CodeReviewUtils {
      * The git to start for a call in `cwd`: {@link findGitExecutable} over this
      * process's PATH, passing over `cwd` and the workspace folders. Starting git
      * by its full path keeps the program lookup from using the folder git runs in.
-     * Lookups are kept by their inputs.
-     * shortcut: a lookup is kept for the life of the server, so a git installed
-     * later is found only after a PATH change or a restart. Drop the entry on a
-     * failed start if that is ever needed.
+     * Lookups are kept by their inputs; `refresh` drops the kept one first
+     * (see {@link startGit}).
+     * shortcut: a lookup that found no git is kept for the life of the server,
+     * so a git installed later is found only after a PATH change or a restart.
      */
-    private static resolveGitPath(cwd: string, workspaceFolders: string[]): Promise<string | undefined> {
+    private static resolveGitPath(
+        cwd: string,
+        workspaceFolders: string[],
+        refresh = false
+    ): Promise<string | undefined> {
         const skipFolders = [cwd, ...workspaceFolders]
         const pathValue = process.env.PATH
         const pathExt = process.env.PATHEXT
         const cacheKey = JSON.stringify([process.platform, pathValue, pathExt, skipFolders])
+        if (refresh) {
+            CodeReviewUtils.gitLookups.delete(cacheKey)
+        }
         let lookup = CodeReviewUtils.gitLookups.get(cacheKey)
         if (!lookup) {
             lookup = CodeReviewUtils.findGitExecutable({
@@ -414,15 +420,15 @@ export class CodeReviewUtils {
             logging.warn(`Git diff skipped for ${type}: ${cwd} is inside a Git directory not named .git`)
             return ''
         }
-        const gitPath = await CodeReviewUtils.resolveGitPath(cwd, workspaceFolders)
-        if (gitPath === undefined) {
-            logging.warn(`Git diff failed for ${type}: git was not found on PATH outside the workspace folders`)
+        const notFound = `Git diff failed for ${type}: git was not found on PATH outside the workspace folders`
+        if ((await CodeReviewUtils.resolveGitPath(cwd, workspaceFolders)) === undefined) {
+            logging.warn(notFound)
             return ''
         }
-        const configKey = `${gitPath}\0${cwd}`
+        const configKey = JSON.stringify([cwd, workspaceFolders])
         let configRead = CodeReviewUtils.pendingConfigReads.get(configKey)
         if (!configRead) {
-            configRead = CodeReviewUtils.readConfigNames(gitPath, cwd).finally(() =>
+            configRead = CodeReviewUtils.readConfigNames(cwd, workspaceFolders).finally(() =>
                 CodeReviewUtils.pendingConfigReads.delete(configKey)
             )
             CodeReviewUtils.pendingConfigReads.set(configKey, configRead)
@@ -441,11 +447,16 @@ export class CodeReviewUtils {
             `filter.${driver}.required=false`,
         ])
         const hookOptions = names.hooks.flatMap(hook => ['-c', `hook.${hook}.enabled=false`])
-        const { error, stdout, stderr } = await CodeReviewUtils.runGit(
-            gitPath,
+        const result = await CodeReviewUtils.startGit(
             [...filterOptions, ...hookOptions, ...args],
-            cwd
+            cwd,
+            workspaceFolders
         )
+        if (result === undefined) {
+            logging.warn(notFound)
+            return ''
+        }
+        const { error, stdout, stderr } = result
         if (error) {
             logging.warn(`Git diff failed for ${type}: ${stderr || error.message}`)
             return ''
@@ -462,12 +473,16 @@ export class CodeReviewUtils {
      * @returns The names, empty lists when there are none, or undefined when the
      *   config could not be read or a name can't be passed safely
      */
-    private static async readConfigNames(gitPath: string, cwd: string): Promise<ConfigNames | undefined> {
-        const { error, stdout } = await CodeReviewUtils.runGit(
-            gitPath,
+    private static async readConfigNames(cwd: string, workspaceFolders: string[]): Promise<ConfigNames | undefined> {
+        const result = await CodeReviewUtils.startGit(
             ['config', '-z', '--name-only', '--get-regexp', '^(filter|hook)\\.'],
-            cwd
+            cwd,
+            workspaceFolders
         )
+        if (result === undefined) {
+            return undefined
+        }
+        const { error, stdout } = result
         if (error) {
             // Exit status 1 means no key matched
             return error.code === 1 ? { filters: [], hooks: [] } : undefined
@@ -479,21 +494,42 @@ export class CodeReviewUtils {
                 continue
             }
             const lastDot = key.lastIndexOf('.')
+            // `[filter ""]` (filter..clean) and `[hook ""]` (hook..event) name the driver
+            // or hook "", and git 2.54 also reads hook.event as the hook "". Turning off
+            // "" when git ignores the key (filter.clean, hook.jobs) changes nothing.
             const name = lastDot > section.length ? key.slice(section.length + 1, lastDot) : ''
-            // A filter key with no name part names no driver. A hook key with no name
-            // part (hook.event, hook.command) defines the hook named "" in git 2.54,
-            // which `-c hook..enabled=false` turns off.
-            if (section === 'filter' && name === '') {
-                continue
-            }
             found[section].add(name)
         }
         const filters = [...found.filter]
         const hooks = [...found.hook]
-        return filters.every(name => CodeReviewUtils.SAFE_FILTER_NAME.test(name)) &&
-            hooks.every(name => CodeReviewUtils.SAFE_HOOK_NAME.test(name))
+        return [...filters, ...hooks].every(name => CodeReviewUtils.SAFE_CONFIG_NAME.test(name))
             ? { filters, hooks }
             : undefined
+    }
+
+    /**
+     * Start git (see {@link runGit}) by the path {@link resolveGitPath} finds.
+     * When that git is gone (the start fails with ENOENT, as after an upgrade
+     * that removed the old install folder), the lookup is dropped and done once
+     * more, and git is started again.
+     *
+     * @returns The result, or undefined when no git is found
+     */
+    private static async startGit(
+        args: string[],
+        cwd: string,
+        workspaceFolders: string[]
+    ): Promise<{ error: (Error & { code?: unknown }) | null; stdout: string; stderr: string } | undefined> {
+        let gitPath = await CodeReviewUtils.resolveGitPath(cwd, workspaceFolders)
+        if (gitPath === undefined) {
+            return undefined
+        }
+        const result = await CodeReviewUtils.runGit(gitPath, args, cwd)
+        if (result.error?.code !== 'ENOENT') {
+            return result
+        }
+        gitPath = await CodeReviewUtils.resolveGitPath(cwd, workspaceFolders, true)
+        return gitPath === undefined ? undefined : CodeReviewUtils.runGit(gitPath, args, cwd)
     }
 
     /**

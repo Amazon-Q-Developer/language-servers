@@ -236,6 +236,7 @@ describe('CodeReviewUtils', () => {
                         null,
                         isConfig
                             ? 'filter.lfs.clean\0filter.lfs.process\0filter.a.b.smudge\0' +
+                                  'filter..clean\0filter.clean\0filter.my filtré.clean\0' +
                                   'hook.jobs\0hook.event\0hook..command\0hook.mark.event\0hook.mark.command\0' +
                                   'hook.Up.Date.event\0hook.my linter.event\0'
                             : 'ok',
@@ -253,11 +254,64 @@ describe('CodeReviewUtils', () => {
                 ...['-c', `core.hooksPath=${file}`],
                 ...['-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false'],
                 ...['-c', 'filter.a.b.clean=', '-c', 'filter.a.b.process=', '-c', 'filter.a.b.required=false'],
+                // filter..clean and filter.clean both name the driver ""
+                ...['-c', 'filter..clean=', '-c', 'filter..process=', '-c', 'filter..required=false'],
+                ...[
+                    '-c',
+                    'filter.my filtré.clean=',
+                    '-c',
+                    'filter.my filtré.process=',
+                    '-c',
+                    'filter.my filtré.required=false',
+                ],
                 // hook.jobs, hook.event and hook..command all name the hook ""
                 ...['-c', 'hook..enabled=false', '-c', 'hook.mark.enabled=false'],
                 ...['-c', 'hook.Up.Date.enabled=false', '-c', 'hook.my linter.enabled=false'],
                 'diff',
             ])
+        })
+
+        it('starts git again after looking it up once more when the git found before is gone', async () => {
+            let starts = 0
+            const execFileStub = sandbox
+                .stub(childProcess, 'execFile')
+                .callsFake((file: any, args: any, options: any, callback: any) => {
+                    starts++
+                    if (starts === 1) {
+                        callback(Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' }), '', '')
+                    } else {
+                        callback(null, args.includes('config') ? '' : 'ok', '')
+                    }
+                    return {} as childProcess.ChildProcess
+                })
+
+            expect(await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)).to.equal('ok')
+            // config read (gone), config read again, then the command
+            expect(execFileStub.callCount).to.equal(3)
+        })
+
+        it('starts git only twice when the git it finds again is also gone', async () => {
+            const execFileStub = sandbox
+                .stub(childProcess, 'execFile')
+                .callsFake((file: any, args: any, options: any, callback: any) => {
+                    callback(Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' }), '', '')
+                    return {} as childProcess.ChildProcess
+                })
+
+            expect(await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)).to.equal('')
+            expect(execFileStub.callCount).to.equal(2)
+        })
+
+        it('does not run the command when a filter driver name cannot be passed as an option', async () => {
+            const execFileStub = sandbox
+                .stub(childProcess, 'execFile')
+                .callsFake((file: any, args: any, options: any, callback: any) => {
+                    callback(null, args.includes('config') ? 'filter.ok.clean\0filter.a=b.clean\0' : 'ok', '')
+                    return {} as childProcess.ChildProcess
+                })
+
+            expect(await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)).to.equal('')
+            expect(execFileStub.callCount).to.equal(1)
         })
 
         for (const name of ['a=b', 'a\nb']) {
