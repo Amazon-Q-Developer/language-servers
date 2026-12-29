@@ -18,11 +18,11 @@ import { CancellationError, processUtils, workspaceUtils } from '@aws/lsp-core'
 import { CancellationToken } from 'vscode-languageserver'
 import { ChildProcess, ChildProcessOptions } from '@aws/lsp-core/out/util/processUtils'
 // eslint-disable-next-line import/no-nodejs-modules
-import { isAbsolute, resolve, extname, join, parse } from 'path' // Safe to import on web since this is part of path-browserify
+import { isAbsolute, resolve, extname, join, parse, win32 } from 'path' // Safe to import on web since this is part of path-browserify
 import { Features } from '../../types'
 import { getWorkspaceFolderPaths } from '@aws/lsp-core/out/util/workspaceUtils'
 // eslint-disable-next-line import/no-nodejs-modules
-import { existsSync, statSync, lstatSync } from 'fs'
+import { existsSync, statSync, lstatSync, promises as fsPromises, Stats } from 'fs'
 // eslint-disable-next-line import/no-nodejs-modules
 import { homedir } from 'os'
 import { parseBaseCommands } from '../utils/commandParser'
@@ -107,6 +107,7 @@ export const lineCount: number = 1024
 export const destructiveCommandWarningMessage = 'WARNING: Potentially destructive command detected:\n\n'
 export const mutateCommandWarningMessage = 'Mutation command:\n\n'
 export const outOfWorkspaceWarningmessage = 'Execution out of workspace scope:\n\n'
+export const downloadAndPipeWarningMessage = 'WARNING: Downloading and piping to shell execution is dangerous:\n\n'
 export const credentialFileWarningMessage =
     'WARNING: Command involves credential files that require secure permissions:\n\n'
 export const binaryFileWarningMessage = 'WARNING: Command involves binary files that require secure permissions:\n\n'
@@ -142,6 +143,233 @@ export interface ExecuteBashOutput {
  * true if the platform should use Windows command shell, false for Unix-like shells
  */
 const IS_WINDOWS_PLATFORM = process.platform === 'win32'
+
+/**
+ * Detects a Windows drive-letter path in a raw command, so that
+ * {@link ExecuteBash.requiresAcceptance} asks for approval for the command on Windows. It matches a
+ * single drive letter followed by a colon at a token boundary, which also
+ * covers a forward-slash drive path (`C:/Users/...`) and a bare drive-relative path (`C:name`).
+ * Requiring a token boundary keeps a URI scheme such as `https:` from being read as a drive.
+ *
+ * The function is platform-independent so it can be unit-tested on any host; the caller applies it
+ * only on Windows.
+ */
+export function hasWindowsDrivePath(command: string): boolean {
+    return /(?:^|[\s"'=,;(){}<>|&])[a-zA-Z]:/.test(command)
+}
+
+/**
+ * Detects a Windows UNC path (`\\host\share`) or its forward-slash form (`//host/share`) in a raw
+ * command, so that requiresAcceptance asks for approval for the command on Windows.
+ *
+ * Matches a `\\` or `//` prefix at a token boundary. Requiring a token boundary keeps a URI
+ * authority such as `https://` from being read as a UNC path. The function is platform-independent
+ * so it can be unit-tested on any host; the caller applies it only on Windows.
+ */
+export function hasWindowsUncPath(command: string): boolean {
+    return /(?:^|[\s"'=,;(){}<>|&])(?:\\\\|\/\/)/.test(command)
+}
+
+/**
+ * Detects a Windows root-relative path that begins with a backslash, such as `\Users\alice\x`
+ * (and, as a superset, the UNC form `\\host\share`), so that requiresAcceptance asks for approval
+ * for the command on Windows.
+ *
+ * Only a leading backslash is matched. requiresAcceptance checks a path with a backslash inside a
+ * word (`sub\file`) as cmd.exe reads it (see {@link windowsCommandWords}). A `..\` traversal is
+ * left to the traversal checks: the `\..` pre-check catches `..\..\`, and the checks of the words
+ * that cmd.exe reads catch a single-hop `..\name`. The function is platform-independent so it can
+ * be unit-tested on any host; the caller applies it only on Windows.
+ */
+export function hasWindowsRootedPath(command: string): boolean {
+    return /(?:^|[\s"'=,;(){}<>|&])\\/.test(command)
+}
+
+/**
+ * Splits a command into the words that cmd.exe gives to a built-in command such as `type` or `dir`.
+ * A space, a tab, a comma, or an equals sign outside double quotes ends a word, and the double quotes
+ * are removed. A backslash stays in its word. cmd.exe also splits at a semicolon, but requiresAcceptance
+ * always asks for approval for a command that contains a semicolon.
+ *
+ * Returns undefined when a double quote is not closed, when another whitespace character or U+00FF is
+ * outside double quotes (cmd.exe may split a word there or not), or when a control character U+0000 to
+ * U+0008, U+000E to U+001F or U+007F is anywhere in the command, so the caller can ask for approval. (A
+ * line break makes requiresAcceptance ask, and a vertical tab or a form feed is whitespace.)
+ *
+ * requiresAcceptance uses these words only for a line that starts with the command name as written:
+ * cmd.exe /c can remove the first and the last quote of a line that starts with a quote.
+ *
+ * The function is platform-independent so it can be unit-tested on any host; the caller applies it
+ * only on Windows.
+ */
+export function windowsCommandWords(command: string): string[] | undefined {
+    const words: string[] = []
+    let word = ''
+    let isQuoted = false
+    for (const char of command) {
+        if (/[\u0000-\u0008\u000e-\u001f\u007f]/.test(char)) {
+            return undefined
+        } else if (char === '"') {
+            isQuoted = !isQuoted
+        } else if (!isQuoted && /[ \t,=]/.test(char)) {
+            if (word) {
+                words.push(word)
+            }
+            word = ''
+        } else if (!isQuoted && (/\s/.test(char) || char === '\u00ff')) {
+            return undefined
+        } else {
+            word += char
+        }
+    }
+    if (isQuoted) {
+        return undefined
+    }
+    if (word) {
+        words.push(word)
+    }
+    return words
+}
+
+/**
+ * The ReadOnly commands that are cmd.exe built-ins. requiresAcceptance checks their words as
+ * {@link windowsCommandWords} splits them. The other ReadOnly commands are programs that split their own
+ * command line: for example, the C runtime reads `\"` as a literal quote character in a word, and does not
+ * split at a comma or `=`.
+ */
+const windowsBuiltinReadOnlyCommands = new Set(['dir', 'type'])
+
+/**
+ * A plain command: only ASCII letters, digits, spaces, tabs, `.`, `_`, `-`, `/` and `\`. On Windows,
+ * requiresAcceptance asks for approval for a ReadOnly command other than a cmd.exe built-in that is not plain.
+ */
+const plainWindowsCommandPattern = /^[A-Za-z0-9 \t._\-/\\]*$/
+
+/**
+ * True when a Windows path has a `:` other than the colon of a leading drive letter, as in `.env::$DATA`
+ * or `notes.txt:x`. Windows can read the text after such a colon as a stream name, so the file that
+ * opens can differ from the name that was checked.
+ *
+ * The function is platform-independent so it can be unit-tested on any host; the caller applies it
+ * only on Windows.
+ */
+export function hasWindowsStreamName(windowsPath: string): boolean {
+    return (/^[a-zA-Z]:/.test(windowsPath) ? windowsPath.slice(2) : windowsPath).includes(':')
+}
+
+/**
+ * True when a segment of a Windows path, other than `.` and `..`, ends in a period or a space, as in
+ * `.env.`, `.env` followed by a space, or `app.\.env`. Windows can remove those characters when it
+ * opens the path, so the path that opens can differ from the path that was checked.
+ *
+ * The function is platform-independent so it can be unit-tested on any host; the caller applies it
+ * only on Windows.
+ */
+export function hasWindowsTrailingDotOrSpace(windowsPath: string): boolean {
+    return windowsPath.split(/[\\/]/).some(segment => segment !== '.' && segment !== '..' && /[. ]$/.test(segment))
+}
+
+/**
+ * True for a UNC or device path (`\\host\share`, `//host/share`, `\\?\C:\...`) that is not in a
+ * workspace folder. Such a path is not checked on disk. A file system call on a UNC path can make
+ * Windows connect to the host that it names. A path in a workspace folder on a share is on a host that the IDE
+ * already uses. A mapped network drive letter (`Z:\`) is not detected as a network path.
+ *
+ * The function uses Windows path rules on every host so it can be unit-tested anywhere; the caller
+ * applies it only on Windows.
+ */
+export function isRemoteWindowsPath(windowsPath: string, workspaceFolders: string[]): boolean {
+    const resolvedPath = win32.resolve(windowsPath)
+    if (!/^[\\/]{2}/.test(resolvedPath)) {
+        return false
+    }
+    return !workspaceFolders.some(folder => {
+        const relativePath = win32.relative(win32.resolve(folder), resolvedPath)
+        const isAbove = relativePath === '..' || /^\.\.[\\/]/.test(relativePath)
+        return !isAbove && !win32.isAbsolute(relativePath)
+    })
+}
+
+/** The most symbolic links that {@link linksToRemoteWindowsPath} reads for one path */
+const maxLinksToRead = 40
+
+/**
+ * True when a link in `inputPath`, or in the target of such a link, leads to a path that
+ * {@link isRemoteWindowsPath} reports, or has a target that starts with one or two separators and
+ * does not lead to a UNC or device path in a workspace folder. The path that is tested is the
+ * link target with the rest of `inputPath`, so a link to a share root above a workspace folder is not
+ * reported for a path in that folder. A mapped network drive letter is not detected as a network path.
+ *
+ * It walks the path one part at a time with lstat and readlink. On Windows, lstat reads a symbolic
+ * link, or a junction to a drive path, without opening its target, and follows other reparse points,
+ * such as a junction to a volume GUID path or a volume mount point. It returns false at the
+ * first part that gives ENOENT or ENOTDIR, rethrows other lstat errors and every readlink error, and
+ * throws ELOOP after {@link maxLinksToRead} links.
+ *
+ * The walk splits paths at `\` and `/` on every host, finds roots and joins and resolves paths with
+ * the host's path rules, and tests link targets with Windows path rules. It is meant for Windows; the
+ * caller applies it only on Windows.
+ */
+export async function linksToRemoteWindowsPath(inputPath: string, workspaceFolders: string[]): Promise<boolean> {
+    const pathParts = (absolutePath: string) => {
+        const root = parse(absolutePath).root
+        return { root, parts: absolutePath.slice(root.length).split(/[\\/]/).filter(Boolean) }
+    }
+    let { root: current, parts: remaining } = pathParts(resolve(inputPath))
+    let linksRead = 0
+    while (remaining.length > 0) {
+        const next = join(current, remaining.shift()!)
+        let stats: Stats
+        try {
+            stats = await fsPromises.lstat(next)
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code
+            if (code === 'ENOENT' || code === 'ENOTDIR') {
+                return false
+            }
+            throw error
+        }
+        if (!stats.isSymbolicLink()) {
+            current = next
+            continue
+        }
+        if (++linksRead > maxLinksToRead) {
+            throw Object.assign(new Error(`Too many levels of symbolic links: ${inputPath}`), { code: 'ELOOP' })
+        }
+        const rawTarget = await fsPromises.readlink(next)
+        // On Windows, readlink rewrites only `\??\X:` and `\??\UNC\` targets. Read another `\??\`
+        // target as the same path with the `\\?\` prefix, and another target with one leading
+        // separator, such as `\Device\Mup\host\share`, as a path below `\\?\GLOBALROOT`.
+        // This includes an ordinary link whose target is a rooted path such as `\x`.
+        const linkTarget = rawTarget.startsWith('\\??\\')
+            ? `\\\\?\\${rawTarget.slice(4)}`
+            : /^[\\/](?![\\/])/.test(rawTarget)
+              ? `\\\\?\\GLOBALROOT${rawTarget}`
+              : rawTarget
+        // Test the target with the rest of the path, so that a link to a share root above a workspace
+        // folder is not reported for a path in that folder
+        const fullPath = win32.resolve(current, linkTarget, ...remaining)
+        if (isRemoteWindowsPath(fullPath, workspaceFolders)) {
+            return true
+        }
+        // A target with two leading separators that resolves to a local path, such as `\\host`
+        if (/^[\\/]{2}/.test(linkTarget) && !/^[\\/]{2}/.test(fullPath)) {
+            return true
+        }
+        const target = pathParts(resolve(current, linkTarget))
+        current = target.root
+        remaining = [...target.parts, ...remaining]
+    }
+    return false
+}
+
+/** What the path checks of {@link ExecuteBash.requiresAcceptance} need to know about the command */
+interface PathCheckContext {
+    cwd?: string
+    canonicalWorkspaceFolders: string[]
+    isReadOnlyCommand: boolean
+    approvedPaths?: Map<string, Set<string>>
+}
 
 export class ExecuteBash {
     private childProcess?: ChildProcess
@@ -209,7 +437,15 @@ export class ExecuteBash {
             // Tokenization does not evaluate shell syntax. Retain the raw approval requirement,
             // including quoted or escaped markers, while collecting category and warning metadata.
             const expansionPattern = IS_WINDOWS_PLATFORM ? /[%!^*?[\]]/ : /[$`{}*?[\]]/
-            const requiresShellApproval = expansionPattern.test(params.command) || /[<>();&|\r\n]/.test(params.command)
+            const requiresShellApproval =
+                expansionPattern.test(params.command) ||
+                /[<>();&|\r\n]/.test(params.command) ||
+                // On Windows, ask for approval for a drive path, a UNC path, or a root-relative `\...`
+                // path in the raw command.
+                (IS_WINDOWS_PLATFORM &&
+                    (hasWindowsDrivePath(params.command) ||
+                        hasWindowsUncPath(params.command) ||
+                        hasWindowsRootedPath(params.command)))
 
             const args = split(params.command)
             if (!args || args.length === 0) {
@@ -246,6 +482,35 @@ export class ExecuteBash {
             const canonicalWorkspaceFolders = await canonicalizeWorkspaceFolders(
                 getWorkspaceFolderPaths(this.workspace)
             )
+            // The cwd returns below end before the loop and give the highest category of the commands and the warning
+            // of the first command with it: for mixed commands this can be above the loop's result (both ask), and
+            // for a ReadOnly command on a credential or binary file below it (the loop gives Mutate and the file's
+            // warning). For ReadOnly, the UNC return gives the out-of-workspace warning and the trailing-period
+            // return gives none.
+            const { category: commandCategory, warning: commandWarning } = ExecuteBash.highestCategory(
+                allCommands,
+                params.command
+            )
+            // On Windows, do not check a UNC or device cwd outside the workspace on disk (see
+            // isRemoteWindowsPath), or a cwd with a link that linksToRemoteWindowsPath reports: for a UNC path,
+            // the checks below can make Windows connect to its host.
+            if (
+                IS_WINDOWS_PLATFORM &&
+                params.cwd &&
+                (isRemoteWindowsPath(params.cwd, canonicalWorkspaceFolders) ||
+                    (await linksToRemoteWindowsPath(params.cwd, canonicalWorkspaceFolders)))
+            ) {
+                return {
+                    requiresAcceptance: true,
+                    warning: commandWarning ?? outOfWorkspaceWarningmessage,
+                    commandCategory,
+                }
+            }
+            // On Windows, ask about a cwd with a segment that ends in a period or a space (see
+            // hasWindowsTrailingDotOrSpace).
+            if (IS_WINDOWS_PLATFORM && params.cwd && hasWindowsTrailingDotOrSpace(params.cwd)) {
+                return { requiresAcceptance: true, commandCategory, ...(commandWarning && { warning: commandWarning }) }
+            }
             // The cwd, when running in it needs approval. An approval of an out-of-workspace prompt
             // allows the cwd for later commands only for a read-only command without shell syntax,
             // and only for a cwd that canAllowCwd accepts: the card does not show the cwd.
@@ -263,6 +528,13 @@ export class ExecuteBash {
                     ? { approvalPaths: [cwdNeedingApproval] }
                     : {}
 
+            const pathCheck: PathCheckContext = {
+                cwd: params.cwd,
+                canonicalWorkspaceFolders,
+                isReadOnlyCommand,
+                approvedPaths,
+            }
+
             for (const cmdArgs of allCommands) {
                 if (cmdArgs.length === 0) {
                     return { requiresAcceptance: true, commandCategory: highestCommandCategory }
@@ -270,96 +542,9 @@ export class ExecuteBash {
 
                 // For each command, validate arguments for path safety within workspace
                 for (const arg of cmdArgs) {
-                    // looksLikePath catches obvious paths (absolute, ./, ../, ".."
-                    // traversal, Windows drive letters, tilde, ...).
-                    // looksLikeRelativePath additionally catches bare relative
-                    // arguments such as "notes.txt" or "sub/notes.txt" that would
-                    // otherwise bypass the boundary and credential checks. Flags and
-                    // plain-text tokens are intentionally not treated as paths.
-                    if (!this.looksLikePath(arg) && !this.looksLikeRelativePath(arg, params.cwd)) {
-                        continue
-                    }
-
-                    // Special handling for tilde paths in Unix-like systems
-                    if (!IS_WINDOWS_PLATFORM && arg.startsWith('~')) {
-                        // Treat tilde paths as absolute paths (they will be expanded by the shell)
-                        return {
-                            requiresAcceptance: true,
-                            warning: destructiveCommandWarningMessage,
-                            commandCategory: CommandCategory.Destructive,
-                        }
-                    }
-
-                    // Resolve to an absolute path against cwd, then canonicalize it in
-                    // a symlink-aware way (eliminates ".." traversal AND follows a
-                    // symlink whose name is in-workspace but whose target is outside).
-                    let candidate: string
-                    if (!isAbsolute(arg) && params.cwd) {
-                        candidate = resolve(params.cwd, arg)
-                    } else {
-                        candidate = resolve(arg)
-                    }
-                    const fullPath = await resolveSymlinkAwarePath(candidate)
-
-                    // Check if this is a credential or binary file that needs
-                    // protection. The existence / regular-file guard stays on the
-                    // canonical fullPath (as before), but the sensitivity
-                    // heuristic considers BOTH the lexical spelling (candidate)
-                    // and the canonical target (fullPath). Otherwise a symlink
-                    // named ".env" or "tool.exe" whose target is an ordinary file
-                    // would hide a credential/binary name behind an innocuous
-                    // canonical name. This only widens the warning; approval
-                    // (isPathApproved) and the workspace boundary remain
-                    // canonical-only and are unchanged.
-                    try {
-                        if (existsSync(fullPath) && statSync(fullPath).isFile()) {
-                            // Check for credential files by lexical name OR canonical target.
-                            if (this.isLikelyCredentialFile(candidate) || this.isLikelyCredentialFile(fullPath)) {
-                                this.logging.info(`Detected credential file in command: ${fullPath}`)
-                                return {
-                                    requiresAcceptance: true,
-                                    warning: credentialFileWarningMessage,
-                                    commandCategory: CommandCategory.Mutate,
-                                }
-                            }
-
-                            // Check for binary files by lexical name OR canonical target.
-                            if (this.isLikelyBinaryFile(candidate) || this.isLikelyBinaryFile(fullPath)) {
-                                this.logging.info(`Detected binary file in command: ${fullPath}`)
-                                return {
-                                    requiresAcceptance: true,
-                                    warning: binaryFileWarningMessage,
-                                    commandCategory: CommandCategory.Mutate,
-                                }
-                            }
-                        }
-                    } catch (err) {
-                        // Ignore errors for files that don't exist or can't be accessed
-                        this.logging.debug(`Error checking file ${fullPath}: ${(err as Error).message}`)
-                    }
-
-                    // A file that shares its data with another name on disk, which may be outside the
-                    // workspace, needs approval wherever it is
-                    if (ExecuteBash.hasOtherNames(fullPath)) {
-                        return {
-                            requiresAcceptance: true,
-                            warning: multiplyLinkedFileWarning(isReadOnlyCommand ? 'read' : 'modify'),
-                            commandCategory: highestCommandCategory,
-                        }
-                    }
-
-                    // An approved path skips the workspace check, not the file checks above
-                    if (approvedPaths && this.isApprovedArgument(candidate, fullPath, approvedPaths)) {
-                        continue
-                    }
-
-                    const isInWorkspace = workspaceUtils.isInWorkspace(canonicalWorkspaceFolders, fullPath)
-                    if (!isInWorkspace) {
-                        return {
-                            requiresAcceptance: true,
-                            warning: outOfWorkspaceWarningmessage,
-                            commandCategory: highestCommandCategory,
-                        }
+                    const approval = await this.pathArgumentApproval(arg, pathCheck, highestCommandCategory)
+                    if (approval) {
+                        return approval
                     }
                 }
 
@@ -367,10 +552,10 @@ export class ExecuteBash {
                 const category = commandCategories.get(command)
 
                 // Special case: curl/wget with pipes should be treated as destructive (curl | bash pattern)
-                if ((command === 'curl' || command === 'wget') && params.command.includes('|')) {
+                if (ExecuteBash.isDownloadAndPipe(cmdArgs, params.command)) {
                     return {
                         requiresAcceptance: true,
-                        warning: 'WARNING: Downloading and piping to shell execution is dangerous:\n\n',
+                        warning: downloadAndPipeWarningMessage,
                         commandCategory: CommandCategory.Destructive,
                     }
                 }
@@ -407,6 +592,44 @@ export class ExecuteBash {
                         }
                 }
             }
+
+            if (IS_WINDOWS_PLATFORM) {
+                // When the cwd needs approval or is not set, a prompt from the checks below that has no warning of its
+                // own gets the out-of-workspace warning
+                const cwdWarning =
+                    cwdNeedingApproval || !params.cwd ? { warning: outOfWorkspaceWarningmessage } : undefined
+                // cmd.exe reads the command name as written. Ask unless the line, after spaces and tabs, starts with
+                // the name that shlex read, followed by a space, a tab, a comma, a semicolon, an equals sign or the
+                // end: with a quote or
+                // a backslash in or before the name (for example `"type"` or `ty\pe`), cmd.exe can read another
+                // name than shlex, and cmd.exe /c can remove the first and the last quote of a line that starts
+                // with one.
+                const line = params.command.replace(/^[ \t]+/, '')
+                const name = allCommands[0]?.[0] ?? ''
+                const startsWithName =
+                    !!name && line.startsWith(name) && /^(?:[ \t,;=]|$)/.test(line.slice(name.length))
+                // A program that is not a cmd.exe built-in splits its own command line and can read a quote, a
+                // comma, `=`, `~` or a non-ASCII character differently from these checks, so ask unless the command
+                // is plain (see plainWindowsCommandPattern).
+                const isPlainOrBuiltIn =
+                    plainWindowsCommandPattern.test(params.command) ||
+                    allCommands.every(cmdArgs => windowsBuiltinReadOnlyCommands.has(cmdArgs[0]))
+                if (!startsWithName || !isPlainOrBuiltIn) {
+                    return { requiresAcceptance: true, commandCategory: highestCommandCategory, ...cwdWarning }
+                }
+
+                // Also check the words that cmd.exe reads in the raw command (see windowsCommandWords)
+                const approval = await this.windowsWordsApproval(
+                    params.command,
+                    args,
+                    pathCheck,
+                    highestCommandCategory
+                )
+                if (approval) {
+                    return approval.warning === undefined ? { ...approval, ...cwdWarning } : approval
+                }
+            }
+
             // Finally, check the cwd. A command without one runs in the language server's working
             // directory, which the checks above cannot resolve arguments against.
             if (cwdNeedingApproval || !params.cwd) {
@@ -424,6 +647,195 @@ export class ExecuteBash {
             this.logging.warn(`Error while checking acceptance: ${(error as Error).message}`)
             return { requiresAcceptance: true, commandCategory: CommandCategory.ReadOnly }
         }
+    }
+
+    /** True for a curl or wget command when the raw command contains `|` */
+    private static isDownloadAndPipe(cmdArgs: string[], rawCommand: string): boolean {
+        return (cmdArgs[0] === 'curl' || cmdArgs[0] === 'wget') && rawCommand.includes('|')
+    }
+
+    /**
+     * The highest category of the commands and the warning of the first command with it (none for ReadOnly).
+     * A command that isDownloadAndPipe accepts is Destructive; one not in commandCategories is ReadOnly.
+     */
+    private static highestCategory(
+        commands: string[][],
+        rawCommand: string
+    ): { category: CommandCategory; warning?: string } {
+        let highest: { category: CommandCategory; warning?: string } = { category: CommandCategory.ReadOnly }
+        for (const cmdArgs of commands) {
+            const downloadAndPipe = ExecuteBash.isDownloadAndPipe(cmdArgs, rawCommand)
+            const category = downloadAndPipe
+                ? CommandCategory.Destructive
+                : (commandCategories.get(cmdArgs[0]) ?? CommandCategory.ReadOnly)
+            if (category > highest.category) {
+                const warning = downloadAndPipe
+                    ? downloadAndPipeWarningMessage
+                    : category === CommandCategory.Destructive
+                      ? destructiveCommandWarningMessage
+                      : mutateCommandWarningMessage
+                highest = { category, warning }
+            }
+        }
+        return highest
+    }
+
+    /**
+     * The approval that one argument of a command needs, or undefined when the argument is not a
+     * path or passes every check below. An approved path skips only the workspace check.
+     */
+    private async pathArgumentApproval(
+        arg: string,
+        context: PathCheckContext,
+        commandCategory: CommandCategory
+    ): Promise<CommandValidation | undefined> {
+        // looksLikePath catches obvious paths (absolute, ./, ../, ".."
+        // traversal, Windows drive letters, tilde, ...).
+        // looksLikeRelativePath additionally catches bare relative
+        // arguments such as "notes.txt" or "sub/notes.txt" that would
+        // otherwise bypass the boundary and credential checks. Flags and
+        // plain-text tokens are intentionally not treated as paths.
+        if (!this.looksLikePath(arg) && !this.looksLikeRelativePath(arg, context.cwd)) {
+            return undefined
+        }
+
+        // Special handling for tilde paths in Unix-like systems
+        if (!IS_WINDOWS_PLATFORM && arg.startsWith('~')) {
+            // Treat tilde paths as absolute paths (they will be expanded by the shell)
+            return {
+                requiresAcceptance: true,
+                warning: destructiveCommandWarningMessage,
+                commandCategory: CommandCategory.Destructive,
+            }
+        }
+
+        // Resolve to an absolute path against cwd, then canonicalize it in
+        // a symlink-aware way (eliminates ".." traversal AND follows a
+        // symlink whose name is in-workspace but whose target is outside).
+        let candidate: string
+        if (!isAbsolute(arg) && context.cwd) {
+            candidate = resolve(context.cwd, arg)
+        } else {
+            candidate = resolve(arg)
+        }
+
+        // On Windows, do not check a UNC or device path outside the workspace on disk (see
+        // isRemoteWindowsPath), or a path with a link that linksToRemoteWindowsPath reports: for a UNC path,
+        // the file system call can connect to its host before the user approves.
+        if (
+            IS_WINDOWS_PLATFORM &&
+            (isRemoteWindowsPath(candidate, context.canonicalWorkspaceFolders) ||
+                (await linksToRemoteWindowsPath(candidate, context.canonicalWorkspaceFolders)))
+        ) {
+            return { requiresAcceptance: true, warning: outOfWorkspaceWarningmessage, commandCategory }
+        }
+
+        const fullPath = await resolveSymlinkAwarePath(candidate)
+
+        // Check if this is a credential or binary file that needs
+        // protection. The existence / regular-file guard stays on the
+        // canonical fullPath (as before), but the sensitivity
+        // heuristic considers BOTH the lexical spelling (candidate)
+        // and the canonical target (fullPath). Otherwise a symlink
+        // named ".env" or "tool.exe" whose target is an ordinary file
+        // would hide a credential/binary name behind an innocuous
+        // canonical name. This only widens the warning; approval
+        // (isPathApproved) and the workspace boundary remain
+        // canonical-only and are unchanged.
+        try {
+            if (existsSync(fullPath) && statSync(fullPath).isFile()) {
+                // Check for credential files by lexical name OR canonical target.
+                if (this.isLikelyCredentialFile(candidate) || this.isLikelyCredentialFile(fullPath)) {
+                    this.logging.info(`Detected credential file in command: ${fullPath}`)
+                    return {
+                        requiresAcceptance: true,
+                        warning: credentialFileWarningMessage,
+                        commandCategory: CommandCategory.Mutate,
+                    }
+                }
+
+                // Check for binary files by lexical name OR canonical target.
+                if (this.isLikelyBinaryFile(candidate) || this.isLikelyBinaryFile(fullPath)) {
+                    this.logging.info(`Detected binary file in command: ${fullPath}`)
+                    return {
+                        requiresAcceptance: true,
+                        warning: binaryFileWarningMessage,
+                        commandCategory: CommandCategory.Mutate,
+                    }
+                }
+            }
+        } catch (err) {
+            // Ignore errors for files that don't exist or can't be accessed
+            this.logging.debug(`Error checking file ${fullPath}: ${(err as Error).message}`)
+        }
+
+        // A file that shares its data with another name on disk, which may be outside the
+        // workspace, needs approval wherever it is
+        if (ExecuteBash.hasOtherNames(fullPath)) {
+            return {
+                requiresAcceptance: true,
+                warning: multiplyLinkedFileWarning(context.isReadOnlyCommand ? 'read' : 'modify'),
+                commandCategory,
+            }
+        }
+
+        // An approved path skips the workspace check, not the file checks above
+        if (context.approvedPaths && this.isApprovedArgument(candidate, fullPath, context.approvedPaths)) {
+            return undefined
+        }
+
+        const isInWorkspace = workspaceUtils.isInWorkspace(context.canonicalWorkspaceFolders, fullPath)
+        if (!isInWorkspace) {
+            return {
+                requiresAcceptance: true,
+                warning: outOfWorkspaceWarningmessage,
+                commandCategory,
+            }
+        }
+        return undefined
+    }
+
+    /**
+     * On Windows, the approval that the words of the raw command need, or undefined when every word
+     * passes the path checks. For a line that starts with its name as written, cmd.exe gives a built-in
+     * such as `type` or `dir` the words that {@link windowsCommandWords} returns. Another program splits its
+     * own command line, and requiresAcceptance asks before this check for such a command that is not plain
+     * (see plainWindowsCommandPattern), and for a line that does not start with the name. Only a
+     * word that is not also a shlex token goes through the path checks, because the loop over the
+     * tokens already checked the others. A word with a segment that ends in a period or a space, or with a
+     * stream name, always needs approval (see {@link hasWindowsTrailingDotOrSpace} and
+     * {@link hasWindowsStreamName}), and so does a word after the name of `dir` or `type` that starts with `-`.
+     */
+    private async windowsWordsApproval(
+        command: string,
+        tokens: string[],
+        context: PathCheckContext,
+        commandCategory: CommandCategory
+    ): Promise<CommandValidation | undefined> {
+        const words = windowsCommandWords(command)
+        if (!words) {
+            return { requiresAcceptance: true, commandCategory }
+        }
+        const checkedTokens = new Set(tokens)
+        // `dir` and `type` take switches only after `/`, so for them a word that starts with `-` is a file name,
+        // which the path checks do not check (they skip a word that starts with `-` as a flag)
+        const isBuiltInLine = words.length > 0 && windowsBuiltinReadOnlyCommands.has(words[0])
+        for (const [index, word] of words.entries()) {
+            if (hasWindowsTrailingDotOrSpace(word) || hasWindowsStreamName(word)) {
+                return { requiresAcceptance: true, commandCategory }
+            }
+            if (isBuiltInLine && index > 0 && word.startsWith('-')) {
+                return { requiresAcceptance: true, commandCategory }
+            }
+            if (checkedTokens.has(word)) {
+                continue
+            }
+            const approval = await this.pathArgumentApproval(word, context, commandCategory)
+            if (approval) {
+                return approval
+            }
+        }
+        return undefined
     }
 
     /**
