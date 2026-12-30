@@ -1096,12 +1096,11 @@ export function sanitizeRequestInput(input: any): any {
 
 /**
  * Whether `url` is an absolute http or https URL with a host name, no user name or password, and no backslash before
- * the first `?` or `#`. The chat UI shows the source links of a response and the IDE opens them as written, so a
- * source link with any other URL is dropped. A user name or password can make a link show one host and open another,
- * and so can a backslash before the query or fragment, which this parser reads as a slash but the IDE's URL parser
- * may not. The host is not checked: any host is accepted, also a loopback or private address, as for the other web
- * links that chat opens (classifyChatLink in the chat client, which follows the same rule; webLinkCases.json there
- * tests both).
+ * the first `?` or `#`: a web link that chat opens. classifyChatLink in the chat client follows the same rule, and
+ * webLinkCases.json there tests both. A user name or password can make a link show one host and open another, and so
+ * can a backslash before the query or fragment, which this parser reads as a slash but another URL parser may not.
+ * Any host is accepted, also a loopback or private address. A source link of a response must also pass the stricter
+ * isSourceLinkUrl.
  */
 export function isWebUrl(url: string | undefined): boolean {
     if (!url) {
@@ -1120,4 +1119,46 @@ export function isWebUrl(url: string | undefined): boolean {
     } catch {
         return false
     }
+}
+
+/**
+ * A host in lower case whose last label is a decimal or 0x number. URL parses a host whose last label, after at most
+ * one final dot, is such a number as an IPv4 address, in any form such as 127.1 or 0x7f.1, and rejects the URL if
+ * that fails. Only with two or more final dots does it keep the text as a name. So a host that, without its final
+ * dots, ends in such a label is an IPv4 address in one of its forms, or a text that URL rejects as a host without
+ * those dots, such as a.1.
+ */
+const NUMERIC_LAST_LABEL = /(^|\.)(\d+|0x[0-9a-f]*)$/
+
+/** Whether a host name, in any case and with or without final dots, is `localhost` or a name under it (RFC 6761) */
+export function isLocalhostName(host: string): boolean {
+    const name = host.toLowerCase().replace(/\.+$/, '')
+    return name === 'localhost' || name.endsWith('.localhost')
+}
+
+/**
+ * Whether `url` is text and a link that chat shows as a source link of a response. Source links come from the service
+ * and point to web sites, so the rule is stricter than isWebUrl: the URL must be https, and its host, read without its
+ * final dots, must not be empty, `localhost` or a name under `.localhost`, must not be an IPv6 address in brackets,
+ * and must not end in a label that NUMERIC_LAST_LABEL matches (as an IPv4 address does). So an IP address is not
+ * accepted as the host, and neither is a name such as `a.1..`, and the host of a source link cannot be a loopback,
+ * private or link-local address. The host name is not resolved, so a name that resolves to such an address is
+ * accepted.
+ */
+export function isSourceLinkUrl(url: unknown): boolean {
+    // Stored data can hold a value that is not text, which URL would read as text
+    if (typeof url !== 'string' || !isWebUrl(url)) {
+        return false
+    }
+    // isWebUrl parsed the same text, so this does not throw. URL writes the host in lower case, and an IPv6 address
+    // in brackets. It keeps the final dots of a host name, also of a host of only dots.
+    const { protocol, hostname } = new URL(url)
+    const host = hostname.replace(/\.+$/, '')
+    return (
+        protocol === 'https:' &&
+        host !== '' &&
+        !hostname.startsWith('[') &&
+        !NUMERIC_LAST_LABEL.test(host) &&
+        !isLocalhostName(host)
+    )
 }

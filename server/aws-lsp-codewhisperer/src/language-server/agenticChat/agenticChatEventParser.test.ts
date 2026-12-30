@@ -407,7 +407,7 @@ describe('AgenticChatEventParser', () => {
             logging = new TestFeatures().logging
         })
 
-        it('keeps only http and https source links, in order and unchanged', () => {
+        it('keeps only https source links whose host is not an IP address or a localhost name, in order and unchanged', () => {
             const chatEventParser = new AgenticChatEventParser(mockMessageId, new Metric<AddMessageEvent>(), logging)
 
             chatEventParser.processPartialEvent({
@@ -415,7 +415,11 @@ describe('AgenticChatEventParser', () => {
                     supplementaryWebLinks: [
                         webLink('https://docs.example.com/guide?a=1#part', 'https link'),
                         webLink('javascript:x'),
-                        webLink('HTTP://Example.com/Page', 'http link'),
+                        webLink('HTTPS://Example.com/Page', 'upper-case link'),
+                        webLink('HTTP://Example.com/Page'),
+                        webLink('https://app.localhost/'),
+                        webLink('https://10.0.0.1/'),
+                        webLink('https://[fe80::1]/'),
                         webLink('data:text/html,hello'),
                         webLink('file:///etc/hosts'),
                         webLink('vscode://settings/x'),
@@ -434,25 +438,30 @@ describe('AgenticChatEventParser', () => {
             assert.deepStrictEqual(result.data?.chatResult.relatedContent, {
                 content: [
                     { title: 'https link', url: 'https://docs.example.com/guide?a=1#part', body: 'snippet' },
-                    { title: 'http link', url: 'HTTP://Example.com/Page', body: 'snippet' },
+                    { title: 'upper-case link', url: 'HTTPS://Example.com/Page', body: 'snippet' },
                 ],
             })
             assert.strictEqual(chatEventParser.totalEvents.supplementaryWebLinksEvent, 1)
-            assert.deepStrictEqual(loggedCalls(), [['log', 'Source links dropped: 11']])
+            assert.deepStrictEqual(loggedCalls(), [['log', 'Source links dropped: 15']])
         })
 
-        it('adds no related content when an event has no http or https link', () => {
+        it('adds no related content when the parser keeps none of the source links of an event', () => {
             const chatEventParser = new AgenticChatEventParser(mockMessageId, new Metric<AddMessageEvent>(), logging)
 
             chatEventParser.processPartialEvent({
                 supplementaryWebLinksEvent: {
-                    supplementaryWebLinks: [webLink('javascript:x'), webLink('file:///etc/hosts')],
+                    supplementaryWebLinks: [
+                        webLink('javascript:x'),
+                        webLink('file:///etc/hosts'),
+                        webLink('http://example.com/'),
+                        webLink('https://172.16.0.1/'),
+                    ],
                 },
             })
 
             assert.strictEqual(chatEventParser.getResult().data?.chatResult.relatedContent, undefined)
             assert.strictEqual(chatEventParser.totalEvents.supplementaryWebLinksEvent, 1)
-            assert.deepStrictEqual(loggedCalls(), [['log', 'Source links dropped: 2']])
+            assert.deepStrictEqual(loggedCalls(), [['log', 'Source links dropped: 4']])
         })
 
         it('keeps the links of earlier events when a later event has no web link', () => {
@@ -465,18 +474,18 @@ describe('AgenticChatEventParser', () => {
                 supplementaryWebLinksEvent: { supplementaryWebLinks: [webLink('vbscript:x')] },
             })
             chatEventParser.processPartialEvent({
-                supplementaryWebLinksEvent: { supplementaryWebLinks: [webLink('http://b.example.com/x')] },
+                supplementaryWebLinksEvent: { supplementaryWebLinks: [webLink('https://b.example.com/x')] },
             })
 
             assert.deepStrictEqual(
                 chatEventParser.getResult().data?.chatResult.relatedContent?.content.map(link => link.url),
-                ['https://a.example.com/', 'http://b.example.com/x']
+                ['https://a.example.com/', 'https://b.example.com/x']
             )
             assert.strictEqual(chatEventParser.totalEvents.supplementaryWebLinksEvent, 3)
             assert.deepStrictEqual(loggedCalls(), [['log', 'Source links dropped: 1']])
         })
 
-        for (const urls of [[], ['https://docs.example.com/guide', 'http://example.com/page']]) {
+        for (const urls of [[], ['https://docs.example.com/guide', 'https://example.com/page']]) {
             it(`does not log when a list of ${urls.length} source links is unchanged`, () => {
                 const chatEventParser = new AgenticChatEventParser(
                     mockMessageId,

@@ -300,7 +300,7 @@ export class TabBarController {
                 .flatMap((conv: Conversation) =>
                     conv.messages
                         .filter(msg => msg.shouldDisplayMessage != false)
-                        .flatMap(msg => messageToChatMessage(msg))
+                        .flatMap(msg => messageToChatMessage(msg, this.#features.logging))
                 )
                 .slice(-MaxRestoredHistoryMessages)
 

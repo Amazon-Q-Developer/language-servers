@@ -470,6 +470,39 @@ describe('TabBarController', () => {
             sinon.assert.calledWith(chatHistoryDb.setHistoryIdMapping as sinon.SinonStub, 'newTabId', historyId)
         })
 
+        it('shows only the stored source links that a new answer keeps, and logs how many it drops', async () => {
+            const mockTab = {
+                historyId: 'history1',
+                conversations: [
+                    {
+                        messages: [
+                            {
+                                body: 'Answer',
+                                type: 'answer',
+                                relatedContent: {
+                                    content: [
+                                        { title: 'http', url: 'http://example.com/' },
+                                        { title: 'https', url: 'https://example.com/' },
+                                    ],
+                                },
+                            },
+                        ],
+                    },
+                ],
+            } as unknown as Tab
+            const openTabStub = sinon.stub<[OpenTabParams], Promise<OpenTabResult>>().resolves({ tabId: 'newTabId' })
+            testFeatures.chat.openTab = openTabStub
+
+            await tabBarController.restoreTab(mockTab)
+
+            const messages = openTabStub.firstCall.args[0].newTabOptions?.data?.messages
+            assert.deepStrictEqual(
+                messages?.map(m => m.relatedContent),
+                [{ content: [{ title: 'https', url: 'https://example.com/' }] }]
+            )
+            sinon.assert.calledWith(testFeatures.logging.log, 'Source links dropped from a stored answer: 1')
+        })
+
         it('should do nothing when tab is null or undefined', async () => {
             const openTabStub = sinon.stub<[OpenTabParams], Promise<OpenTabResult>>()
             testFeatures.chat.openTab = openTabStub

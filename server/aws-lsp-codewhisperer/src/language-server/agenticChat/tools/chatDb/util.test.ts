@@ -6,6 +6,7 @@
 import * as assert from 'assert'
 import sinon from 'ts-sinon'
 import * as path from 'path'
+import { TestFeatures } from '@aws/language-server-runtimes/testing'
 import {
     FileSystemAdapter,
     Message,
@@ -93,15 +94,21 @@ describe('ChatDb Utilities', () => {
     })
 
     describe('messageToChatMessage', () => {
+        let logging: TestFeatures['logging']
+
+        beforeEach(() => {
+            logging = new TestFeatures().logging
+        })
+
         it('should convert Message to ChatMessage', () => {
             const message: Message = {
                 body: 'Hello',
                 type: 'prompt',
                 codeReference: [{ url: 'test.js', recommendationContentSpan: { start: 10, end: 15 }, information: '' }],
-                relatedContent: { content: [{ title: 'Sources', url: 'google.com' }] },
+                relatedContent: { content: [{ title: 'Sources', url: 'https://google.com' }] },
             }
 
-            const result = messageToChatMessage(message)
+            const result = messageToChatMessage(message, logging)
 
             assert.deepStrictEqual(result, [
                 {
@@ -110,9 +117,106 @@ describe('ChatDb Utilities', () => {
                     codeReference: [
                         { url: 'test.js', recommendationContentSpan: { start: 10, end: 15 }, information: '' },
                     ],
-                    relatedContent: { content: [{ title: 'Sources', url: 'google.com' }] },
+                    relatedContent: { content: [{ title: 'Sources', url: 'https://google.com' }] },
                 },
             ])
+        })
+
+        // An answer stored by an earlier version can hold source links that a new answer cannot
+        it('keeps only the stored source links that a new answer keeps, with the title and order', () => {
+            const message: Message = {
+                body: 'Hello',
+                type: 'answer',
+                relatedContent: {
+                    title: 'Sources',
+                    content: [
+                        { title: 'a', url: 'https://a.example.com/', body: 'snippet' },
+                        { title: 'http', url: 'http://example.com/' },
+                        { title: 'loopback', url: 'https://127.0.0.1:8080/' },
+                        { title: 'localhost', url: 'https://localhost/' },
+                        { title: 'scheme', url: 'command:workbench.action.reloadWindow' },
+                        { title: 'not a URL', url: 'google.com' },
+                        { title: 'b', url: 'https://b.example.com/x' },
+                    ],
+                },
+            }
+
+            assert.deepStrictEqual(messageToChatMessage(message, logging)[0].relatedContent, {
+                title: 'Sources',
+                content: [
+                    { title: 'a', url: 'https://a.example.com/', body: 'snippet' },
+                    { title: 'b', url: 'https://b.example.com/x' },
+                ],
+            })
+            // The count only
+            sinon.assert.calledOnceWithExactly(logging.log, 'Source links dropped from a stored answer: 5')
+        })
+
+        it('logs nothing when no stored source link is dropped', () => {
+            const message: Message = {
+                body: 'Hello',
+                type: 'answer',
+                relatedContent: { content: [{ title: 'a', url: 'https://a.example.com/' }] },
+            }
+
+            messageToChatMessage(message, logging)
+
+            sinon.assert.notCalled(logging.log)
+        })
+
+        for (const relatedContent of [undefined, null]) {
+            it(`logs nothing for an answer whose stored source links are ${relatedContent}`, () => {
+                const message = { body: 'Hello', type: 'answer', relatedContent } as unknown as Message
+
+                assert.strictEqual(messageToChatMessage(message, logging)[0].relatedContent, undefined)
+                sinon.assert.notCalled(logging.log)
+            })
+        }
+
+        it('omits relatedContent when no stored source link is kept', () => {
+            const message: Message = {
+                body: 'Hello',
+                type: 'answer',
+                relatedContent: { title: 'Sources', content: [{ title: 'http', url: 'http://example.com/' }] },
+            }
+
+            assert.strictEqual(messageToChatMessage(message, logging)[0].relatedContent, undefined)
+        })
+
+        // Stored data is read as written, so it can lack the list, hold another value or hold an entry that is not a link
+        for (const content of [undefined, { url: 'https://a.example.com/' }, 'https://a.example.com/']) {
+            it(`omits relatedContent for the stored list ${JSON.stringify(content)}, and logs that it is not a list`, () => {
+                const message = { body: 'Hello', type: 'answer', relatedContent: { title: 'Sources', content } }
+
+                assert.strictEqual(
+                    messageToChatMessage(message as unknown as Message, logging)[0].relatedContent,
+                    undefined
+                )
+                sinon.assert.calledOnceWithExactly(
+                    logging.log,
+                    'Stored source links of an answer are not a list; none are shown'
+                )
+            })
+        }
+
+        it('skips a stored entry that is not a link or has a URL that is not text', () => {
+            const message = {
+                body: 'Hello',
+                type: 'answer',
+                relatedContent: {
+                    content: [
+                        null,
+                        { title: 'number', url: 42 },
+                        { title: 'object', url: { href: 'https://a.example.com/' } },
+                        { title: 'list', url: ['https://a.example.com/'] },
+                        { title: 'a', url: 'https://a.example.com/' },
+                    ],
+                },
+            } as unknown as Message
+
+            assert.deepStrictEqual(messageToChatMessage(message, logging)[0].relatedContent, {
+                content: [{ title: 'a', url: 'https://a.example.com/' }],
+            })
         })
 
         it('should omit relatedContent when content array is empty', () => {
@@ -122,7 +226,7 @@ describe('ChatDb Utilities', () => {
                 relatedContent: { content: [] },
             }
 
-            const result = messageToChatMessage(message)
+            const result = messageToChatMessage(message, logging)
 
             assert.deepStrictEqual(result, [
                 {

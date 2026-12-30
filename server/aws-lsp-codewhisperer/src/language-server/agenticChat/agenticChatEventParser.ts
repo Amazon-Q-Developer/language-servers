@@ -16,7 +16,7 @@ import { AddMessageEvent } from '../../shared/telemetry/types'
 import { Metric } from '../../shared/telemetry/metric'
 import { Features } from '@aws/language-server-runtimes/server-interface/server'
 import { loggingUtils } from '@aws/lsp-core'
-import { isWebUrl } from '../../shared/utils'
+import { isSourceLinkUrl } from '../../shared/utils'
 
 export type ChatResultWithMetadata = {
     chatResult: ChatResult
@@ -182,7 +182,7 @@ export class AgenticChatEventParser implements ChatResult {
         ) {
             this.#totalEvents.supplementaryWebLinksEvent += 1
             const sourceLinks = supplementaryWebLinksEvent.supplementaryWebLinks
-                .filter(link => isWebUrl(link.url))
+                .filter(link => isSourceLinkUrl(link.url))
                 .map(AgenticChatEventParser.mapRelatedData)
             const droppedLinkCount = supplementaryWebLinksEvent.supplementaryWebLinks.length - sourceLinks.length
             if (droppedLinkCount > 0) {

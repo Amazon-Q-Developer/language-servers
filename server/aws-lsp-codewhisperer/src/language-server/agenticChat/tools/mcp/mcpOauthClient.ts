@@ -16,6 +16,7 @@ import * as zlib from 'zlib'
 import { Readable } from 'stream'
 import { Logger, Workspace, Lsp } from '@aws/language-server-runtimes/server-interface'
 import { checkResourceAllowed, resourceUrlFromServerUrl } from '@modelcontextprotocol/sdk/shared/auth-utils.js'
+import { isLocalhostName } from '../../../../shared/utils'
 
 interface Token {
     access_token: string
@@ -175,11 +176,6 @@ function bareHost(hostname: string): string {
         .replace(/^\[(.*)\]$/, '$1')
         .replace(/\.$/, '')
         .toLowerCase()
-}
-
-/** Whether a bare host is `localhost` or a name under `.localhost` */
-function isLocalhostName(host: string): boolean {
-    return host === 'localhost' || host.endsWith('.localhost')
 }
 
 /** The scope of a bare host that is an IP address or a localhost name, or undefined for another host name */

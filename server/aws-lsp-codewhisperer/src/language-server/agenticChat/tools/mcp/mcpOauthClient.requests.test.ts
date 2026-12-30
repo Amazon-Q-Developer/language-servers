@@ -778,6 +778,7 @@ describe('OAuthClient request connections', function () {
             ['app.localhost', ['127.0.0.1', '10.0.0.1']],
             ['localhost', ['10.0.0.1']],
             ['localhost', ['::1', '2606:4700::1111']],
+            ['localhost..', ['93.184.216.34']],
         ] as const) {
             it(`refuses the localhost name ${host} of the MCP server when it resolves to ${addresses.join(', ')}`, async () => {
                 resolveAs({ [host]: [[...addresses]] })
@@ -1000,6 +1001,11 @@ describe('OAuthClient scope of the MCP server', function () {
             'http://app.localhost:3000/mcp',
             'loopback',
             `the MCP server at http://app.localhost:3000 counts as loopback, ${inUrl}`,
+        ],
+        [
+            'http://localhost..:3000/mcp',
+            'loopback',
+            `the MCP server at http://localhost..:3000 counts as loopback, ${inUrl}`,
         ],
         ['https://[::1]:3000/mcp', 'loopback', `the MCP server at https://[::1]:3000 counts as loopback, ${inUrl}`],
         ['https://10.9.9.9/mcp', 'private', `the MCP server at https://10.9.9.9 counts as private, ${inUrl}`],
