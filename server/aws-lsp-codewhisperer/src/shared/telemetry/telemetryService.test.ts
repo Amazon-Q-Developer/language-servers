@@ -424,6 +424,42 @@ describe('TelemetryService', () => {
             })
         })
 
+        it('records a refused link click with the refusal as the reason, and the result of every interaction', () => {
+            const metric = {
+                cwsprChatMessageId: 'message123',
+                cwsprChatInteractionType: ChatInteractionType.ClickLink,
+            }
+            telemetryService.updateEnableTelemetryEventsToDestination(true)
+            telemetryService.emitChatInteractWithMessage(metric, { conversationId: 'conv123', refusal: 'credentials' })
+
+            sinon.assert.calledOnceWithExactly(telemetry.emitMetric as sinon.SinonStub, {
+                name: 'amazonq_interactWithMessage',
+                data: {
+                    cwsprChatMessageId: 'message123',
+                    cwsprChatInteractionType: 'clickLink',
+                    cwsprChatConversationId: 'conv123',
+                    credentialStartUrl: 'idc-start-url',
+                    result: 'Succeeded',
+                    reason: 'credentials',
+                },
+            })
+            sinon.assert.calledOnceWithExactly(codeWhisperServiceStub.sendTelemetryEvent, {
+                telemetryEvent: {
+                    chatInteractWithMessageEvent: {
+                        conversationId: 'conv123',
+                        messageId: 'message123',
+                        interactionType: 'CLICK_LINK',
+                        interactionTarget: undefined,
+                        acceptedCharacterCount: undefined,
+                        acceptedLineCount: undefined,
+                        acceptedSnippetHasReference: false,
+                        hasProjectLevelContext: false,
+                        programmingLanguage: undefined,
+                    },
+                },
+            })
+        })
+
         it('should not send InteractWithMessage event to destination when enableTelemetryEventsToDestination flag is disabled', () => {
             const metric = {
                 cwsprChatMessageId: 'message123',

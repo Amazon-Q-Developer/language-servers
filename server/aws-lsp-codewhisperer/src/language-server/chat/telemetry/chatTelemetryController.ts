@@ -27,6 +27,51 @@ import { CodewhispererLanguage } from '../../../shared/languageDetection'
 
 export const CONVERSATION_ID_METRIC_KEY = 'cwsprChatConversationId'
 
+/**
+ * The form of the category that the chat client sends with a link click that it did not open, such as
+ * 'unsupported-scheme'. A value of another form, which could hold a link, is recorded as UNKNOWN_LINK_REFUSAL.
+ */
+const LINK_REFUSAL_CATEGORY = /^[a-z][a-z-]{0,31}$/
+
+/** The reason that is recorded for a refused link click whose category does not have the form of one */
+const UNKNOWN_LINK_REFUSAL = 'unknown'
+
+/** The reason to record for the refusal category of a link click event */
+function linkRefusalReason(refusal: unknown): string {
+    return typeof refusal === 'string' && LINK_REFUSAL_CATEGORY.test(refusal) ? refusal : UNKNOWN_LINK_REFUSAL
+}
+
+/**
+ * A user name or a password before a host, as the text of a link can show it: two slashes or backslashes, then text
+ * without a slash, `?` or `#`, then `@`; or the name http, https, ftp, ws or wss (not after an ASCII letter, digit or
+ * `_`), a colon, any slashes or backslashes, then text without a slash, backslash, `?` or `#`, then `@`. The `@` may
+ * also be written `%40`, which vscode-uri decodes in the authority. The WHATWG URL parser (as in browsers and Node)
+ * reads these five schemes also without their slashes and reads a backslash after them as a slash, which ends the
+ * host; with another scheme a backslash is part of the user name or the password. Text such as `sftp:user:pw@host`,
+ * with another scheme and no two slashes, has no user name or password for URL parsers and is not matched.
+ */
+const USERINFO = /(?:[/\\]{2}[^/?#]*|\b(?:https?|ftp|wss?):[/\\]*[^/\\?#]*)(?:@|%40)/i
+
+/**
+ * The longest link that a click records as its interaction target. The time of the USERINFO check grows with the
+ * square of the length of the text, so a longer link is not checked and is recorded without a target.
+ */
+const MAX_LINK_TARGET_LENGTH = 2048
+
+/**
+ * The interaction target to record for a link click event: its link, or none for a refused click, for a value that is
+ * not text, for a link longer than MAX_LINK_TARGET_LENGTH, and for a link whose text, without tabs and line breaks
+ * (which the WHATWG URL parser removes), has the form of USERINFO anywhere: in its authority, path, query or
+ * fragment. The chat client sends no link for a click that it refused; the last two checks also hold for a client that
+ * sends one.
+ */
+function linkClickTarget(link: unknown, refused: boolean): string | undefined {
+    if (refused || typeof link !== 'string' || link.length > MAX_LINK_TARGET_LENGTH) {
+        return undefined
+    }
+    return USERINFO.test(link.replace(/[\t\n\r]/g, '')) ? undefined : link
+}
+
 export interface ChatMetricEvent<
     TName extends ChatTelemetryEventName,
     TData extends ChatTelemetryEventMap[TName] = ChatTelemetryEventMap[TName],
@@ -617,22 +662,27 @@ export class ChatTelemetryController {
                         break
                     case ChatUIEventName.LinkClick:
                     case ChatUIEventName.InfoLinkClick:
-                        const clickBodyLinkData: Omit<InteractWithMessageEvent, 'cwsprChatConversationId'> = {
-                            cwsprChatMessageId: params.messageId,
-                            cwsprChatInteractionType: ChatInteractionType.ClickBodyLink,
-                            cwsprChatInteractionTarget: params.link,
-                            codewhispererCustomizationArn: this.getCustomizationId(params.tabId, params.messageId),
-                        }
-                        await this.emitInteractWithMessageMetric(params.tabId, clickBodyLinkData)
-                        break
                     case ChatUIEventName.SourceLinkClick:
-                        const clickLinkData: Omit<InteractWithMessageEvent, 'cwsprChatConversationId'> = {
+                        // A click event with a refusal of any value, also null, is a refused click: it is recorded with
+                        // its category, or unknown for a value of another form, and no target
+                        const refused = params.refusal !== undefined
+                        const linkClickData: Omit<InteractWithMessageEvent, 'cwsprChatConversationId'> = {
                             cwsprChatMessageId: params.messageId,
-                            cwsprChatInteractionType: ChatInteractionType.ClickLink,
-                            cwsprChatInteractionTarget: params.link,
+                            cwsprChatInteractionType:
+                                params.name === ChatUIEventName.SourceLinkClick
+                                    ? ChatInteractionType.ClickLink
+                                    : ChatInteractionType.ClickBodyLink,
+                            cwsprChatInteractionTarget: linkClickTarget(params.link, refused),
                             codewhispererCustomizationArn: this.getCustomizationId(params.tabId, params.messageId),
                         }
-                        await this.emitInteractWithMessageMetric(params.tabId, clickLinkData)
+                        // As the vote and copy cases above, this calls the service directly, because
+                        // emitInteractWithMessageMetric takes no refusal. That helper only calls
+                        // emitChatInteractWithMessage(metric, { conversationId: conversationId ?? this.getConversationId(tabId),
+                        // acceptedLineCount }), and a link click has no accepted line count
+                        await this.#telemetryService.emitChatInteractWithMessage(linkClickData, {
+                            conversationId: this.getConversationId(params.tabId),
+                            refusal: refused ? linkRefusalReason(params.refusal) : undefined,
+                        })
                         break
                     case ChatUIEventName.HistoryButtonClick:
                         this.#telemetryService.emitUiClick({ elementId: 'amazonq_historyTabButton' })

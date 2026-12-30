@@ -52,7 +52,12 @@ import {
     CustomQuickActionCommand,
     ConfigTexts,
 } from '@aws/mynah-ui'
-import { VoteParams } from '../contracts/telemetry'
+import {
+    INFO_LINK_CLICK_TELEMETRY_EVENT,
+    LINK_CLICK_TELEMETRY_EVENT,
+    SOURCE_LINK_CLICK_TELEMETRY_EVENT,
+    VoteParams,
+} from '../contracts/telemetry'
 import { Messager } from './messager'
 import { McpMynahUi } from './mcpMynahUi'
 import { ExportTabBarButtonId, ShowLogsTabBarButtonId, McpServerTabButtonId, TabFactory } from './tabs/tabFactory'
@@ -520,22 +525,23 @@ export const createMynahUi = (
             mouseEvent?.stopPropagation()
             mouseEvent?.stopImmediatePropagation()
 
-            const payload: LinkClickParams = {
-                tabId,
-                messageId,
-                link,
-                eventId,
-            }
             const target = classifyChatLink(link)
             if (target.kind === 'link') {
+                // The IDE gets the URL that classifyChatLink checked
+                const payload: LinkClickParams = { tabId, messageId, link: target.href, eventId }
                 messager.onLinkClick(payload)
                 return
             }
-            messager.onLinkClickTelemetry(payload)
             if (target.kind === 'file') {
+                messager.onLinkClickTelemetry({ tabId, messageId, link, eventId })
                 // The answer's messageId is not a tool use id, so it is left out of the file click.
                 messager.onFileClick({ tabId, filePath: target.filePath, fullPath: target.fullPath })
             } else {
+                messager.onRefusedLinkClickTelemetry(
+                    LINK_CLICK_TELEMETRY_EVENT,
+                    { tabId, messageId, eventId },
+                    target.refusal
+                )
                 notifyUnsupportedLink()
             }
         },
@@ -544,18 +550,19 @@ export const createMynahUi = (
             mouseEvent?.stopPropagation()
             mouseEvent?.stopImmediatePropagation()
 
-            const payload: SourceLinkClickParams = {
-                tabId,
-                messageId,
-                link,
-                eventId,
-            }
-            // A source link comes from the service, so only an http or https URL goes to the IDE.
-            if (classifyChatLink(link).kind === 'link') {
+            // A source link comes from the service, so only an http or https URL goes to the IDE, as classifyChatLink
+            // read it.
+            const target = classifyChatLink(link)
+            if (target.kind === 'link') {
+                const payload: SourceLinkClickParams = { tabId, messageId, link: target.href, eventId }
                 messager.onSourceLinkClick(payload)
                 return
             }
-            messager.onSourceLinkClickTelemetry(payload)
+            messager.onRefusedLinkClickTelemetry(
+                SOURCE_LINK_CLICK_TELEMETRY_EVENT,
+                { tabId, messageId, eventId },
+                target.kind === 'none' ? target.refusal : 'local-path'
+            )
             notifyUnsupportedLink(
                 'Chat opens only web (http or https) source links. ' +
                     'It does not open a link with a user name, a password or a backslash before any ? or #.'
@@ -566,20 +573,21 @@ export const createMynahUi = (
             mouseEvent?.stopPropagation()
             mouseEvent?.stopImmediatePropagation()
 
-            const payload: InfoLinkClickParams = {
-                tabId,
-                link,
-                eventId,
-            }
             const target = classifyChatLink(link)
             if (target.kind === 'link') {
+                const payload: InfoLinkClickParams = { tabId, link: target.href, eventId }
                 messager.onInfoLinkClick(payload)
                 return
             }
-            messager.onInfoLinkClickTelemetry(payload)
             if (target.kind === 'file') {
+                messager.onInfoLinkClickTelemetry({ tabId, link, eventId })
                 messager.onFileClick({ tabId, filePath: target.filePath, fullPath: target.fullPath })
             } else {
+                messager.onRefusedLinkClickTelemetry(
+                    INFO_LINK_CLICK_TELEMETRY_EVENT,
+                    { tabId, eventId },
+                    target.refusal
+                )
                 notifyUnsupportedLink()
             }
         },

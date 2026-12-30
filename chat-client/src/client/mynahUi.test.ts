@@ -814,6 +814,12 @@ describe('MynahUI', () => {
         const props = () => (mynahUi as any).props
         const telemetryNamed = (name: string) =>
             (outboundChatApi.telemetry as sinon.SinonStub).getCalls().filter(c => c.args[0].name === name)
+        // The events of link clicks, in order; the set-up also records events of other names
+        const linkClickEvents = () =>
+            (outboundChatApi.telemetry as sinon.SinonStub)
+                .getCalls()
+                .map(c => c.args[0])
+                .filter(event => ['linkClick', 'infoLinkClick', 'sourceLinkClick'].includes(event.name))
 
         it('sends a relative link as a file click without the answer messageId', () => {
             props().onLinkClick('tab-1', 'answer-1', 'src/foo.ts#L10', undefined, 'event-1')
@@ -843,6 +849,20 @@ describe('MynahUI', () => {
             sinon.assert.notCalled(notifySpy)
         })
 
+        it('records a file click with the link as written, not with the file path that it opens', () => {
+            props().onLinkClick('tab-1', 'answer-1', 'src/foo.ts#L10', undefined, 'event-1')
+            props().onInfoLinkClick('tab-1', '/home/x/a.ts:3', undefined, 'event-2')
+
+            deepStrictEqual(
+                linkClickEvents().map(event => event.link),
+                ['src/foo.ts#L10', '/home/x/a.ts:3']
+            )
+            deepStrictEqual(
+                (outboundChatApi.fileClick as sinon.SinonStub).getCalls().map(c => c.args[0].filePath),
+                ['src/foo.ts', '/home/x/a.ts']
+            )
+        })
+
         it('sends an absolute Windows answer link as a file click with fullPath', () => {
             props().onLinkClick('tab-1', 'answer-1', 'C:\\work\\src\\a.ts#L10', undefined, 'event-1')
 
@@ -854,7 +874,7 @@ describe('MynahUI', () => {
             sinon.assert.notCalled(outboundChatApi.linkClick as sinon.SinonStub)
         })
 
-        it('sends an https link as a link click', () => {
+        it('sends an https link as a link click and records it with the link', () => {
             props().onLinkClick('tab-1', 'answer-1', 'https://example.com/doc', undefined, 'event-1')
 
             sinon.assert.calledOnceWithExactly(outboundChatApi.linkClick as sinon.SinonStub, {
@@ -864,12 +884,64 @@ describe('MynahUI', () => {
                 eventId: 'event-1',
             })
             sinon.assert.notCalled(outboundChatApi.fileClick as sinon.SinonStub)
+            deepStrictEqual(
+                telemetryNamed('linkClick').map(c => c.args[0]),
+                [
+                    {
+                        tabId: 'tab-1',
+                        messageId: 'answer-1',
+                        link: 'https://example.com/doc',
+                        eventId: 'event-1',
+                        name: 'linkClick',
+                    },
+                ]
+            )
         })
 
-        it('opens nothing for a network path, a non-http scheme or a web link with credentials or a backslash', () => {
+        // The IDE opens the link with its own URL parser, so it gets the URL that the check read
+        it('sends a web link to the IDE and to telemetry as classifyChatLink read it', () => {
+            const link = ' HTTPS://Example.COM:443/a/../doc b'
+            const checked = 'https://example.com/doc%20b'
+            props().onLinkClick('tab-1', 'answer-1', link, undefined, 'event-1')
+            props().onInfoLinkClick('tab-1', link, undefined, 'event-2')
+            props().onSourceLinkClick('tab-1', 'answer-1', link, undefined, 'event-3')
+
+            sinon.assert.calledOnceWithExactly(outboundChatApi.linkClick as sinon.SinonStub, {
+                tabId: 'tab-1',
+                messageId: 'answer-1',
+                link: checked,
+                eventId: 'event-1',
+            })
+            sinon.assert.calledOnceWithExactly(outboundChatApi.infoLinkClick as sinon.SinonStub, {
+                tabId: 'tab-1',
+                link: checked,
+                eventId: 'event-2',
+            })
+            sinon.assert.calledOnceWithExactly(outboundChatApi.sourceLinkClick as sinon.SinonStub, {
+                tabId: 'tab-1',
+                messageId: 'answer-1',
+                link: checked,
+                eventId: 'event-3',
+            })
+            deepStrictEqual(linkClickEvents(), [
+                { tabId: 'tab-1', messageId: 'answer-1', link: checked, eventId: 'event-1', name: 'linkClick' },
+                { tabId: 'tab-1', link: checked, eventId: 'event-2', name: 'infoLinkClick' },
+                {
+                    tabId: 'tab-1',
+                    messageId: 'answer-1',
+                    link: checked,
+                    eventId: 'event-3',
+                    name: 'sourceLinkClick',
+                },
+            ])
+            sinon.assert.notCalled(notifySpy)
+        })
+
+        // A refused link can hold a user name and a password, so its event has the reason in place of the link
+        it('opens nothing for a network path, another scheme, credentials or a backslash, and records the reason in place of the link', () => {
             props().onLinkClick('tab-1', 'answer-1', '\\\\host\\share\\x', undefined, 'event-1')
             props().onInfoLinkClick('tab-1', 'vscode://x', undefined, 'event-2')
-            props().onLinkClick('tab-1', 'answer-1', 'https://trusted.example@attacker.example/', undefined, 'event-3')
+            props().onLinkClick('tab-1', 'answer-1', 'https://user:secret@example.com/', undefined, 'event-3')
             props().onInfoLinkClick('tab-1', 'https://trusted.example\\@attacker.example/', undefined, 'event-4')
             // A backslash alone, with no user name or password
             props().onLinkClick('tab-1', 'answer-1', 'https://example.com\\path', undefined, 'event-5')
@@ -889,8 +961,15 @@ describe('MynahUI', () => {
                     },
                 ])
             }
-            strictEqual(telemetryNamed('linkClick').length, 3)
-            strictEqual(telemetryNamed('infoLinkClick').length, 2)
+            const answer = { tabId: 'tab-1', messageId: 'answer-1', name: 'linkClick' }
+            const info = { tabId: 'tab-1', name: 'infoLinkClick' }
+            deepStrictEqual(linkClickEvents(), [
+                { ...answer, eventId: 'event-1', refusal: 'network-path' },
+                { ...info, eventId: 'event-2', refusal: 'unsupported-scheme' },
+                { ...answer, eventId: 'event-3', refusal: 'credentials' },
+                { ...info, eventId: 'event-4', refusal: 'backslash' },
+                { ...answer, eventId: 'event-5', refusal: 'backslash' },
+            ])
         })
 
         it('sends a web link with a backslash after the first ? or # as a link click', () => {
@@ -923,7 +1002,7 @@ describe('MynahUI', () => {
         const sourceLinkTelemetry = () =>
             (outboundChatApi.telemetry as sinon.SinonStub).getCalls().filter(c => c.args[0].name === 'sourceLinkClick')
 
-        it('sends an https or http source link to the IDE and records telemetry', () => {
+        it('sends an https or http source link to the IDE and records telemetry with the link', () => {
             props().onSourceLinkClick('tab-1', 'answer-1', 'https://example.com/doc', undefined, 'event-1')
             props().onSourceLinkClick('tab-1', 'answer-1', 'http://example.com/page', undefined, 'event-2')
 
@@ -936,26 +1015,45 @@ describe('MynahUI', () => {
                 eventId: 'event-1',
             })
             strictEqual(sourceLinkClick.secondCall.args[0].link, 'http://example.com/page')
-            strictEqual(sourceLinkTelemetry().length, 2)
+            deepStrictEqual(
+                sourceLinkTelemetry().map(c => c.args[0]),
+                [
+                    {
+                        tabId: 'tab-1',
+                        messageId: 'answer-1',
+                        link: 'https://example.com/doc',
+                        eventId: 'event-1',
+                        name: 'sourceLinkClick',
+                    },
+                    {
+                        tabId: 'tab-1',
+                        messageId: 'answer-1',
+                        link: 'http://example.com/page',
+                        eventId: 'event-2',
+                        name: 'sourceLinkClick',
+                    },
+                ]
+            )
             sinon.assert.notCalled(notifySpy)
         })
 
-        it('does not send a source link with another scheme, a local path, credentials or a backslash', () => {
-            const links = [
-                'javascript:x',
-                'file:///etc/hosts',
-                'vscode://settings/x',
-                'command:workbench.action.reloadWindow',
-                'src/foo.ts',
-                '\\\\host\\share\\x',
-                '',
-                'https://user:pass@example.com/',
-                'https://trusted.example\\@attacker.example/',
+        it('sends no source link that chat does not open as a web link, and records the reason in place of the link', () => {
+            const links: [string, string][] = [
+                ['javascript:x', 'unsupported-scheme'],
+                ['file:///etc/hosts', 'unsupported-scheme'],
+                ['vscode://settings/x', 'unsupported-scheme'],
+                ['command:workbench.action.reloadWindow', 'unsupported-scheme'],
+                ['src/foo.ts', 'local-path'],
+                ['/home/x/a.ts', 'local-path'],
+                ['\\\\host\\share\\x', 'network-path'],
+                ['', 'empty'],
+                ['https://user:pass@example.com/', 'credentials'],
+                ['https://trusted.example\\@attacker.example/', 'backslash'],
                 // A backslash alone, with no user name or password, also in the path before a query
-                'https://example.com\\path',
-                'https://example.com/a\\b?q=x',
+                ['https://example.com\\path', 'backslash'],
+                ['https://example.com/a\\b?q=x', 'backslash'],
             ]
-            for (const link of links) {
+            for (const [link] of links) {
                 props().onSourceLinkClick('tab-1', 'answer-1', link, undefined, 'event-1')
             }
 
@@ -974,9 +1072,16 @@ describe('MynahUI', () => {
                     },
                 ])
             }
+            // Each refused click is recorded with the reason in place of the link
             deepStrictEqual(
-                sourceLinkTelemetry().map(c => c.args[0].link),
-                links
+                sourceLinkTelemetry().map(c => c.args[0]),
+                links.map(([, refusal]) => ({
+                    tabId: 'tab-1',
+                    messageId: 'answer-1',
+                    eventId: 'event-1',
+                    refusal,
+                    name: 'sourceLinkClick',
+                }))
             )
         })
 
