@@ -20,6 +20,13 @@ import { InvokeOutput } from '../toolShared'
 import { CancellationToken } from '@aws/language-server-runtimes/server-interface'
 import { CodeReviewMetric } from './codeReviewTypes'
 
+/** What one git child returned; stdout is a Buffer only when it was asked for as bytes */
+interface GitResult {
+    error: (Error & { code?: unknown }) | null
+    stdout: string | Buffer
+    stderr: string
+}
+
 /** Filter driver names and configured hook names found in the config git reads */
 interface ConfigNames {
     filters: string[]
@@ -139,7 +146,8 @@ export class CodeReviewUtils {
      * protocol.allow, so every git child also gets {@link GIT_ENV}:
      * GIT_ALLOW_PROTOCOL set to an empty string allows no protocol and makes git
      * ignore every protocol.* key, and GIT_NO_LAZY_FETCH=1 (git 2.45+) turns off
-     * fetching missing objects. The rest of the environment is passed on as is.
+     * fetching missing objects. GIT_CONFIG is removed (see {@link gitEnv}); the
+     * rest of the environment is passed on as is.
      */
     public static readonly GIT_FIXED_OPTIONS = [
         '-c',
@@ -169,13 +177,16 @@ export class CodeReviewUtils {
     private static readonly pendingConfigReads = new Map<string, Promise<ConfigNames | undefined>>()
 
     /**
-     * Filter driver and hook names that can be passed in a `-c` option: git
-     * splits `-c` at the first `=`, and git is started with no shell, so any
-     * other text, spaces and non-ASCII letters included, is kept as is. The
-     * empty name is a real name: `[filter ""]` is the driver that the attribute
-     * `filter=` (no value) selects, and `[hook ""]` is a hook.
+     * Filter driver and hook names that can be passed in a `-c` option. Git
+     * splits `-c` at the first `=`, and git is started with no shell, so other
+     * text, spaces and non-ASCII letters included, reaches git as the same
+     * UTF-8 bytes. The config listing is decoded as strict UTF-8 first (see
+     * {@link readConfigNames}), so a name git stores as other bytes is refused
+     * there; U+FFFD is refused here too. The empty name is a real name:
+     * `[filter ""]` is the driver that the attribute `filter=` (no value)
+     * selects, and `[hook ""]` is a hook.
      */
-    private static readonly SAFE_CONFIG_NAME = /^[^=\n\r\0]*$/
+    private static readonly SAFE_CONFIG_NAME = /^[^=\n\r\0\uFFFD]*$/
 
     /**
      * Find git on PATH the way a program lookup would, but only in absolute PATH
@@ -381,7 +392,9 @@ export class CodeReviewUtils {
      * `cwd` or a workspace folder. Filter drivers (clean and process programs)
      * from any config git reads, repository or global, are turned off for the
      * call (see {@link readConfigNames}); diff output is the same for every
-     * file that no filter applies to. No git hook runs either: see
+     * file that no filter applies to. When a name in config can't be passed
+     * back to git as the same bytes (it holds `=`, a line break, NUL, or bytes
+     * that are not UTF-8), the call returns no diff. No git hook runs either: see
      * {@link runGit} for hooks in a hooks folder, and each hook named in config
      * (`hook.<name>.*`, git 2.54+) is turned off with `hook.<name>.enabled=false`.
      * `git diff` can refresh the index, which would start the
@@ -461,7 +474,7 @@ export class CodeReviewUtils {
             logging.warn(`Git diff failed for ${type}: ${stderr || error.message}`)
             return ''
         }
-        return stdout.trim()
+        return String(stdout).trim()
     }
 
     /**
@@ -470,6 +483,10 @@ export class CodeReviewUtils {
      * can turn each one off with `-c` options, which take precedence over every
      * config file. Reading config starts no program.
      *
+     * The listing is read as bytes and decoded as strict UTF-8: a name with
+     * other bytes would come back changed, and a `-c` option built from it
+     * would name a different key.
+     *
      * @returns The names, empty lists when there are none, or undefined when the
      *   config could not be read or a name can't be passed safely
      */
@@ -477,7 +494,8 @@ export class CodeReviewUtils {
         const result = await CodeReviewUtils.startGit(
             ['config', '-z', '--name-only', '--get-regexp', '^(filter|hook)\\.'],
             cwd,
-            workspaceFolders
+            workspaceFolders,
+            'buffer'
         )
         if (result === undefined) {
             return undefined
@@ -487,8 +505,16 @@ export class CodeReviewUtils {
             // Exit status 1 means no key matched
             return error.code === 1 ? { filters: [], hooks: [] } : undefined
         }
+        let listing: string
+        try {
+            listing = new TextDecoder('utf-8', { fatal: true }).decode(
+                Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout)
+            )
+        } catch {
+            return undefined
+        }
         const found: Record<'filter' | 'hook', Set<string>> = { filter: new Set(), hook: new Set() }
-        for (const key of stdout.split('\0')) {
+        for (const key of listing.split('\0')) {
             const section = key.slice(0, key.indexOf('.'))
             if (section !== 'filter' && section !== 'hook') {
                 continue
@@ -518,18 +544,38 @@ export class CodeReviewUtils {
     private static async startGit(
         args: string[],
         cwd: string,
-        workspaceFolders: string[]
-    ): Promise<{ error: (Error & { code?: unknown }) | null; stdout: string; stderr: string } | undefined> {
+        workspaceFolders: string[],
+        encoding: 'utf8' | 'buffer' = 'utf8'
+    ): Promise<GitResult | undefined> {
         let gitPath = await CodeReviewUtils.resolveGitPath(cwd, workspaceFolders)
         if (gitPath === undefined) {
             return undefined
         }
-        const result = await CodeReviewUtils.runGit(gitPath, args, cwd)
+        const result = await CodeReviewUtils.runGit(gitPath, args, cwd, encoding)
         if (result.error?.code !== 'ENOENT') {
             return result
         }
         gitPath = await CodeReviewUtils.resolveGitPath(cwd, workspaceFolders, true)
-        return gitPath === undefined ? undefined : CodeReviewUtils.runGit(gitPath, args, cwd)
+        return gitPath === undefined ? undefined : CodeReviewUtils.runGit(gitPath, args, cwd, encoding)
+    }
+
+    /**
+     * The environment for a git child: this process's environment with
+     * {@link GIT_ENV} added, and without GIT_CONFIG. GIT_CONFIG makes `git config`
+     * read only that one file, while `git diff` ignores it and reads the usual
+     * files, so the config read would miss the names to turn off. Names are
+     * matched without case, as Windows does; this also drops other spellings of
+     * the {@link GIT_ENV} names before they are set.
+     */
+    private static gitEnv(): NodeJS.ProcessEnv {
+        const dropped = new Set(['GIT_CONFIG', ...Object.keys(CodeReviewUtils.GIT_ENV)])
+        const env: NodeJS.ProcessEnv = {}
+        for (const [key, value] of Object.entries(process.env)) {
+            if (!dropped.has(key.toUpperCase())) {
+                env[key] = value
+            }
+        }
+        return { ...env, ...CodeReviewUtils.GIT_ENV }
     }
 
     /**
@@ -547,19 +593,25 @@ export class CodeReviewUtils {
     private static runGit(
         gitPath: string,
         args: string[],
-        cwd: string
-    ): Promise<{ error: (Error & { code?: unknown }) | null; stdout: string; stderr: string }> {
+        cwd: string,
+        encoding: 'utf8' | 'buffer' = 'utf8'
+    ): Promise<GitResult> {
         return new Promise(resolve => {
             const child = execFile(
                 gitPath,
                 [...CodeReviewUtils.GIT_FIXED_OPTIONS, '-c', `core.hooksPath=${gitPath}`, ...args],
                 {
                     cwd,
+                    encoding,
                     timeout: CodeReviewUtils.GIT_TIMEOUT_MS,
-                    env: { ...process.env, ...CodeReviewUtils.GIT_ENV },
+                    env: CodeReviewUtils.gitEnv(),
                 },
-                (error: any, stdout: string, stderr: string) => {
-                    resolve({ error, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
+                (error: any, stdout: string | Buffer, stderr: string | Buffer) => {
+                    resolve({
+                        error,
+                        stdout: encoding === 'buffer' && Buffer.isBuffer(stdout) ? stdout : String(stdout ?? ''),
+                        stderr: String(stderr ?? ''),
+                    })
                 }
             )
             // git diff reads no input. Closing stdin gives EOF to any program git

@@ -123,8 +123,20 @@ describe('CodeReviewUtils git diff with programs from the project or from config
     let globalConfig: string
     let realGit: string
     const saved: Record<string, string | undefined> = {}
-    // GIT_SSH_COMMAND and GIT_SSH outrank core.sshCommand, so they are unset while these tests run
-    const envKeys = ['PATH', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_SSH_COMMAND', 'GIT_SSH']
+    // GIT_SSH_COMMAND and GIT_SSH outrank core.sshCommand, and the other git variables would
+    // change what the tests see, so they are unset while these tests run
+    const envKeys = [
+        'PATH',
+        'GIT_CONFIG_GLOBAL',
+        'GIT_CONFIG_NOSYSTEM',
+        'GIT_SSH_COMMAND',
+        'GIT_SSH',
+        'GIT_CONFIG',
+        'GIT_ALLOW_PROTOCOL',
+        'GIT_NO_LAZY_FETCH',
+    ]
+    // Programs named in config run through git's own sh, also on Windows; give it forward slashes
+    const shPath = (file: string): string => file.replace(/\\/g, '/')
 
     const git = (args: string[], cwd: string): string =>
         execFileSync(realGit, args, {
@@ -149,23 +161,23 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         fs.writeFileSync(path.join(dir, 'src', 'app.py'), 'print(2)\n')
         return path.join(dir, 'src', 'app.py')
     }
-    const markerProgram = (marker: string): string => `sh -c 'touch "${marker}" && cat'`
+    const markerProgram = (marker: string): string => `sh -c 'touch "${shPath(marker)}" && cat'`
 
     before(function () {
-        // Saved before the skip: mocha still runs after() for a skipped suite
         for (const key of envKeys) {
             saved[key] = process.env[key]
         }
-        if (process.platform === 'win32') {
-            this.skip()
-        }
-        realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+        realGit =
+            process.platform === 'win32'
+                ? execFileSync('where', ['git'], { encoding: 'utf8' }).split(/\r?\n/)[0].trim()
+                : execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
         root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cr-git-path-'))
         globalConfig = path.join(root, 'global.gitconfig')
         process.env.GIT_CONFIG_GLOBAL = globalConfig
         process.env.GIT_CONFIG_NOSYSTEM = '1'
-        delete process.env.GIT_SSH_COMMAND
-        delete process.env.GIT_SSH
+        for (const key of ['GIT_SSH_COMMAND', 'GIT_SSH', 'GIT_CONFIG', 'GIT_ALLOW_PROTOCOL', 'GIT_NO_LAZY_FETCH']) {
+            delete process.env[key]
+        }
     })
 
     beforeEach(() => {
@@ -187,7 +199,11 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         }
     })
 
-    it('does not start a git placed in a project folder on PATH or in the folder of the file', async () => {
+    it('does not start a git placed in a project folder on PATH or in the folder of the file', async function () {
+        if (process.platform === 'win32') {
+            // The stand-in git is a shell script, which Windows can't start as a program
+            this.skip()
+        }
         const project = path.join(root, 'project-git')
         const file = makeRepo(project)
         const marker = path.join(root, 'project-git-ran')
@@ -205,7 +221,11 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         expect(diff).to.include('+print(2)')
     })
 
-    it('does not start a git from the folder of the file on PATH even with no workspace folders given', async () => {
+    it('does not start a git from the folder of the file on PATH even with no workspace folders given', async function () {
+        if (process.platform === 'win32') {
+            // The stand-in git is a shell script, which Windows can't start as a program
+            this.skip()
+        }
         const project = path.join(root, 'no-folders')
         const file = makeRepo(project)
         const marker = path.join(root, 'no-folders-git-ran')
@@ -264,8 +284,40 @@ describe('CodeReviewUtils git diff with programs from the project or from config
     }
     const failingProgram = (marker: string): string => {
         const script = `${marker}.sh`
-        fs.writeFileSync(script, `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, { mode: 0o755 })
-        return script
+        fs.writeFileSync(script, `#!/bin/sh\ntouch "${shPath(marker)}"\nexit 1\n`, { mode: 0o755 })
+        return shPath(script)
+    }
+    // Run getGitDiff with only GIT_ALLOW_PROTOCOL set, so the test shows that it alone keeps
+    // git from fetching, on every git version (git 2.45+ also stops at GIT_NO_LAZY_FETCH)
+    const diffWithOnlyAllowProtocol = async (file: string): Promise<string | null> => {
+        const savedEnv = CodeReviewUtils.GIT_ENV
+        ;(CodeReviewUtils as any).GIT_ENV = { GIT_ALLOW_PROTOCOL: '' }
+        try {
+            return await CodeReviewUtils.getGitDiff(file, logging, [path.dirname(path.dirname(file))])
+        } finally {
+            ;(CodeReviewUtils as any).GIT_ENV = savedEnv
+        }
+    }
+    // Plain git with the fixed options only, and nothing in its environment that stops a fetch
+    const plainDiffRuns = (file: string, marker: string): boolean => {
+        try {
+            git(
+                [
+                    ...CodeReviewUtils.GIT_FIXED_OPTIONS,
+                    'diff',
+                    '--no-ext-diff',
+                    '--no-textconv',
+                    '--',
+                    `:(literal)${file}`,
+                ],
+                path.dirname(file)
+            )
+        } catch {
+            // The program fails on purpose
+        }
+        const ran = fs.existsSync(marker)
+        fs.rmSync(marker, { force: true })
+        return ran
     }
 
     it('does not start the upload-pack program of a partial clone remote to fetch a missing object', async () => {
@@ -301,9 +353,9 @@ describe('CodeReviewUtils git diff with programs from the project or from config
             'core.sshCommand': failingProgram(marker),
             'protocol.ssh.allow': 'always',
         })
+        expect(plainDiffRuns(file, marker), 'plain git diff starts the ssh program').to.equal(true)
 
-        await CodeReviewUtils.getGitDiff(file, logging, [path.dirname(path.dirname(file))])
-
+        expect(await diffWithOnlyAllowProtocol(file)).to.equal(null)
         expect(fs.existsSync(marker), 'the ssh program ran').to.equal(false)
     })
 
@@ -316,9 +368,9 @@ describe('CodeReviewUtils git diff with programs from the project or from config
             'remote.origin.url': server,
             'remote.origin.uploadpack': failingProgram(marker),
         })
+        expect(plainDiffRuns(file, marker), 'plain git diff starts the upload-pack program').to.equal(true)
 
-        await CodeReviewUtils.getGitDiff(file, logging, [path.dirname(path.dirname(file))])
-
+        expect(await diffWithOnlyAllowProtocol(file)).to.equal(null)
         expect(fs.existsSync(marker), 'the upload-pack program ran').to.equal(false)
     })
 
@@ -426,6 +478,67 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         expect(diff).to.include('+print(2)')
     })
 
+    it('returns no diff when a filter driver name in config is not valid UTF-8', async () => {
+        const project = path.join(root, 'bytes-filter')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'bytes-filter-ran')
+        // A driver name with the byte 0xff, written as bytes: it has no UTF-8 spelling
+        const name = Buffer.from([0x62, 0xff, 0x6e])
+        fs.appendFileSync(
+            path.join(project, '.git', 'config'),
+            Buffer.concat([
+                Buffer.from('[filter "'),
+                name,
+                Buffer.from(`"]\n\tclean = "${markerProgram(marker).replace(/"/g, '\\"')}"\n`),
+            ])
+        )
+        fs.writeFileSync(
+            path.join(project, '.git', 'info', 'attributes'),
+            Buffer.concat([Buffer.from('* filter='), name, Buffer.from('\n')])
+        )
+        expect(plainDiffRunsFilter(file, marker), 'plain git diff runs the filter').to.equal(true)
+
+        const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+        const names = await CodeReviewUtils.getGitDiffNames(file, logging, [project])
+
+        expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+        expect(diff).to.equal(null)
+        expect([...names]).to.deep.equal([])
+        sinon.assert.calledWith(
+            logging.warn,
+            sinon.match((s: string) => s.includes('filter and hook settings'))
+        )
+    })
+
+    it('does not run a clean filter when GIT_CONFIG names another config file', async () => {
+        const project = path.join(root, 'git-config-env')
+        const file = makeRepo(project)
+        const marker = path.join(root, 'git-config-env-ran')
+        git(['config', 'filter.z.clean', markerProgram(marker)], project)
+        fs.writeFileSync(path.join(project, '.gitattributes'), '*.py filter=z\n')
+        const other = path.join(root, 'git-config-env.cfg')
+        fs.writeFileSync(other, '')
+        process.env.GIT_CONFIG = other
+        try {
+            // With GIT_CONFIG set, plain git config lists no driver while plain git diff runs it
+            let listed = ''
+            try {
+                listed = git(['config', '-z', '--name-only', '--get-regexp', '^filter\\.'], project)
+            } catch {
+                // Exit status 1: no key matched
+            }
+            expect(listed, 'plain git config reads only GIT_CONFIG').to.equal('')
+            expect(plainDiffRunsFilter(file, marker), 'plain git diff runs the filter').to.equal(true)
+
+            const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
+
+            expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+            expect(diff).to.include('+print(2)')
+        } finally {
+            delete process.env.GIT_CONFIG
+        }
+    })
+
     it('returns no diff when a filter driver name cannot be passed as an option', async () => {
         const project = path.join(root, 'odd-name')
         const file = makeRepo(project)
@@ -505,7 +618,7 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         }
         return { project, same, markIndexStale }
     }
-    const markerHook = (marker: string): string => `#!/bin/sh\necho "$@" >> "${marker}"\n`
+    const markerHook = (marker: string): string => `#!/bin/sh\necho "$@" >> "${shPath(marker)}"\n`
     // Plain git with the fixed options and no hook options: proves the hook would run
     const plainDiffRunsHook = (same: string, marker: string, markIndexStale: () => void): boolean => {
         markIndexStale()
@@ -575,9 +688,9 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         const script = path.join(root, 'hook-config.sh')
         fs.writeFileSync(script, markerHook(marker), { mode: 0o755 })
         git(['config', 'hook.mark.event', 'post-index-change'], project)
-        git(['config', 'hook.mark.command', script], project)
+        git(['config', 'hook.mark.command', shPath(script)], project)
         git(['config', '--file', globalConfig, 'hook.Other.Name.event', 'post-index-change'], root)
-        git(['config', '--file', globalConfig, 'hook.Other.Name.command', script], root)
+        git(['config', '--file', globalConfig, 'hook.Other.Name.command', shPath(script)], root)
         if (!plainDiffRunsHook(same, marker, markIndexStale)) {
             // Older git has no hooks defined in config
             this.skip()
@@ -598,7 +711,7 @@ describe('CodeReviewUtils git diff with programs from the project or from config
             const script = path.join(root, `hook-${name}.sh`)
             fs.writeFileSync(script, markerHook(marker), { mode: 0o755 })
             git(['config', '--file', globalConfig, `${keyPrefix}.event`, 'post-index-change'], root)
-            git(['config', '--file', globalConfig, `${keyPrefix}.command`, script], root)
+            git(['config', '--file', globalConfig, `${keyPrefix}.command`, shPath(script)], root)
             if (!plainDiffRunsHook(same, marker, markIndexStale)) {
                 // Older git has no hooks defined in config
                 this.skip()
@@ -634,7 +747,7 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         const script = path.join(root, 'submodule-hook.sh')
         fs.writeFileSync(script, markerHook(marker), { mode: 0o755 })
         git(['config', 'hook.sub.event', 'post-index-change'], sub)
-        git(['config', 'hook.sub.command', script], sub)
+        git(['config', 'hook.sub.command', shPath(script)], sub)
         fs.mkdirSync(path.join(subGitDir, 'hooks'), { recursive: true })
         fs.writeFileSync(path.join(subGitDir, 'hooks', 'post-index-change'), markerHook(marker), { mode: 0o755 })
         git(['config', 'filter.sf.clean', markerProgram(marker)], sub)
@@ -694,7 +807,7 @@ describe('CodeReviewUtils git diff with programs from the project or from config
             const marker = path.join(root, `submodule-${attribute}-ran`)
             const { project, src, sub, subGitDir } = makeSubmoduleRepo(`submodule-${attribute}`)
             git(['config', 'diff.submodule', 'diff'], project)
-            git(['config', key, value.replace('MARKER', marker)], sub)
+            git(['config', key, value.replace('MARKER', shPath(marker))], sub)
             fs.writeFileSync(path.join(subGitDir, 'info', 'attributes'), `lib.py ${attribute}\n`)
             fs.writeFileSync(path.join(sub, 'lib.py'), 'y = 2\n')
             git(['commit', '-q', '-a', '-m', 'next'], sub)

@@ -190,8 +190,25 @@ describe('CodeReviewUtils', () => {
                 '--',
                 ':(literal)/repo/file.ts',
             ])
-            // The config read gets the same hooks path
-            expect(execFileStub.firstCall.args[1]).to.include(`core.hooksPath=${file}`)
+            // The config read: the exact query, read as bytes, with the same options first
+            expect(execFileStub.firstCall.args[0]).to.equal(file)
+            expect(execFileStub.firstCall.args[1]).to.deep.equal([
+                '-c',
+                'safe.bareRepository=explicit',
+                '-c',
+                'core.fsmonitor=',
+                '-c',
+                'protocol.allow=never',
+                '-c',
+                `core.hooksPath=${file}`,
+                'config',
+                '-z',
+                '--name-only',
+                '--get-regexp',
+                '^(filter|hook)\\.',
+            ])
+            expect((execFileStub.firstCall.args[2] as any).encoding).to.equal('buffer')
+            expect(options.encoding).to.equal('utf8')
             expect(options.cwd).to.equal('/repo')
             expect(options.shell).to.be.undefined
             expect(options.timeout).to.equal(CodeReviewUtils.GIT_TIMEOUT_MS)
@@ -300,6 +317,98 @@ describe('CodeReviewUtils', () => {
 
             expect(await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)).to.equal('')
             expect(execFileStub.callCount).to.equal(2)
+        })
+
+        for (const [label, listing] of [
+            ['bytes that are not UTF-8', Buffer.from([...Buffer.from('filter.b'), 0xff, ...Buffer.from('n.clean\0')])],
+            ['U+FFFD', Buffer.from('filter.b\uFFFDn.clean\0')],
+            [
+                'a hook name with bytes that are not UTF-8',
+                Buffer.from([...Buffer.from('hook.h'), 0xfe, ...Buffer.from('.event\0')]),
+            ],
+        ] as const) {
+            it(`does not run the command when a config name holds ${label}`, async () => {
+                const execFileStub = sandbox
+                    .stub(childProcess, 'execFile')
+                    .callsFake((file: any, args: any, options: any, callback: any) => {
+                        callback(null, args.includes('config') ? listing : 'ok', '')
+                        return {} as childProcess.ChildProcess
+                    })
+
+                expect(await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)).to.equal('')
+                expect(execFileStub.callCount).to.equal(1)
+                sinon.assert.calledWith(
+                    mockLogging.warn,
+                    sinon.match(str => str.includes('filter and hook settings of /repo could not be read'))
+                )
+            })
+        }
+
+        it('passes no GIT_CONFIG to git, in any letter case, and keeps the other git variables', async () => {
+            const keys = ['GIT_CONFIG', 'Git_Config', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_COUNT']
+            const savedEnv: Record<string, string | undefined> = {}
+            for (const key of keys) {
+                savedEnv[key] = process.env[key]
+            }
+            process.env.GIT_CONFIG = '/elsewhere/a.cfg'
+            process.env.Git_Config = '/elsewhere/b.cfg'
+            process.env.GIT_CONFIG_GLOBAL = '/elsewhere/global.cfg'
+            process.env.GIT_CONFIG_COUNT = '0'
+            try {
+                const execFileStub = sandbox
+                    .stub(childProcess, 'execFile')
+                    .callsFake((file: any, args: any, options: any, callback: any) => {
+                        callback(null, 'ok', '')
+                        return {} as childProcess.ChildProcess
+                    })
+
+                await CodeReviewUtils.executeGitCommand(['diff'], '/repo', 'unstaged', mockLogging)
+
+                expect(execFileStub.callCount).to.equal(2)
+                for (const call of execFileStub.getCalls()) {
+                    const env = (call.args[2] as any).env
+                    expect(Object.keys(env).filter(key => key.toUpperCase() === 'GIT_CONFIG')).to.deep.equal([])
+                    expect(env.GIT_CONFIG_GLOBAL).to.equal('/elsewhere/global.cfg')
+                    expect(env.GIT_CONFIG_COUNT).to.equal('0')
+                }
+            } finally {
+                for (const key of keys) {
+                    if (savedEnv[key] === undefined) {
+                        delete process.env[key]
+                    } else {
+                        process.env[key] = savedEnv[key]
+                    }
+                }
+            }
+        })
+
+        it('starts no git and warns when no git is found on PATH outside the workspace folders', async () => {
+            const savedPath = process.env.PATH
+            const execFileStub = sandbox
+                .stub(childProcess, 'execFile')
+                .callsFake((file: any, args: any, options: any, callback: any) => {
+                    callback(null, 'ok', '')
+                    return {} as childProcess.ChildProcess
+                })
+            // An empty folder, a relative entry and the folder git would run in: none holds a usable git
+            const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-no-git-'))
+            const work = path.join(empty, 'work')
+            fs.mkdirSync(work)
+            process.env.PATH = ['', '.', empty, work].join(path.delimiter)
+            try {
+                expect(
+                    await CodeReviewUtils.executeGitCommand(['diff'], work, 'unstaged', mockLogging, [work])
+                ).to.equal('')
+                expect(await CodeReviewUtils.getGitDiff(path.join(work, 'app.py'), mockLogging, [work])).to.equal(null)
+            } finally {
+                process.env.PATH = savedPath
+                fs.rmSync(empty, { recursive: true, force: true })
+            }
+            sinon.assert.notCalled(execFileStub)
+            sinon.assert.calledWith(
+                mockLogging.warn,
+                sinon.match(str => str.includes('git was not found on PATH outside the workspace folders'))
+            )
         })
 
         it('does not run the command when a filter driver name cannot be passed as an option', async () => {
