@@ -322,6 +322,13 @@ export class TelemetryService {
         options?: {
             conversationId?: string
             acceptedLineCount?: number
+            /**
+             * The category of the refusal of a link click that the chat client did not open, which the metric records
+             * as its reason. The result stays 'Succeeded', as for every interaction, so a refused click is the one
+             * with a reason. The service event has no field for it. The caller leaves the interaction target of such
+             * a click out of `metric`.
+             */
+            refusal?: string
         }
     ) {
         if (options?.conversationId === undefined) {
@@ -335,6 +342,7 @@ export class TelemetryService {
                     [CONVERSATION_ID_METRIC_KEY]: options.conversationId,
                     credentialStartUrl: this.credentialsProvider.getConnectionMetadata()?.sso?.startUrl,
                     result: 'Succeeded',
+                    ...(options.refusal === undefined ? {} : { reason: options.refusal }),
                 },
             })
         }

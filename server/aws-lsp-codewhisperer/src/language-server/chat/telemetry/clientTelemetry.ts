@@ -64,17 +64,26 @@ export type SendToPromptParams = ChatClientType.SendToPromptParams &
         messageId: string
     }
 
-export type InfoLinkClickParams = ServerInterface.InfoLinkClickParams &
+/**
+ * The link of a link click event. A click that the chat client did not open has the category of the refusal (such as
+ * 'credentials') in `refusal`, in place of the link.
+ */
+type LinkClickTarget = { link?: string; refusal?: string }
+
+export type InfoLinkClickParams = Omit<ServerInterface.InfoLinkClickParams, 'link'> &
+    LinkClickTarget &
     BaseClientTelemetryParams<ChatUIEventName.InfoLinkClick> & {
         messageId: string
     }
 
-export type LinkClickParams = ServerInterface.LinkClickParams &
+export type LinkClickParams = Omit<ServerInterface.LinkClickParams, 'link'> &
+    LinkClickTarget &
     BaseClientTelemetryParams<ChatUIEventName.LinkClick> & {
         messageId: string
     }
 
-export type SourceLinkClickParams = ServerInterface.SourceLinkClickParams &
+export type SourceLinkClickParams = Omit<ServerInterface.SourceLinkClickParams, 'link'> &
+    LinkClickTarget &
     BaseClientTelemetryParams<ChatUIEventName.SourceLinkClick>
 
 export type InsertToCursorPositionParams = ServerInterface.InsertToCursorPositionParams &

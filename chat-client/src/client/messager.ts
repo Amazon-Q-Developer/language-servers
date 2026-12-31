@@ -71,6 +71,16 @@ import {
     VOTE_TELEMETRY_EVENT,
     VoteParams,
 } from '../contracts/telemetry'
+import { ChatLinkRefusal } from './utils'
+
+/** The telemetry events of clicks on answer links, source links and info links */
+export type LinkClickTelemetryEventName =
+    | typeof LINK_CLICK_TELEMETRY_EVENT
+    | typeof SOURCE_LINK_CLICK_TELEMETRY_EVENT
+    | typeof INFO_LINK_CLICK_TELEMETRY_EVENT
+
+/** The fields of a link click that chat did not open: the fields of the click without the link */
+export type RefusedLinkClickParams = Omit<InfoLinkClickParams, 'link'> & { messageId?: string }
 
 /**
  * OutboundChatApi defines the interface for sending messages from the chat client
@@ -217,7 +227,7 @@ export class Messager {
         this.onLinkClickTelemetry(params)
     }
 
-    /** Records an answer-link click that chat handled itself (a file link or an unsupported link). */
+    /** Records an answer-link click that chat opened: a web link that it sent to the IDE, or a file link. */
     onLinkClickTelemetry = (params: LinkClickParams): void => {
         this.chatApi.telemetry({ ...params, name: LINK_CLICK_TELEMETRY_EVENT })
     }
@@ -228,9 +238,9 @@ export class Messager {
     }
 
     /**
-     * Records the telemetry of every source link click: the clicks that chat sends to the IDE (onSourceLinkClick)
-     * and the clicks that it does not send because classifyChatLink does not accept the link as a web link. The event
-     * carries the link, and the server records it as the interaction target.
+     * Records a source link click that chat sent to the IDE. The server records the link as the interaction target,
+     * except a link that its checks leave out, such as one whose text has the form of a user name or a password
+     * before a host.
      */
     onSourceLinkClickTelemetry = (params: SourceLinkClickParams): void => {
         this.chatApi.telemetry({ ...params, name: SOURCE_LINK_CLICK_TELEMETRY_EVENT })
@@ -241,9 +251,22 @@ export class Messager {
         this.onInfoLinkClickTelemetry(params)
     }
 
-    /** Records an info-link click that chat handled itself (a file link or an unsupported link). */
+    /** Records an info-link click that chat opened: a web link that it sent to the IDE, or a file link. */
     onInfoLinkClickTelemetry = (params: InfoLinkClickParams): void => {
         this.chatApi.telemetry({ ...params, name: INFO_LINK_CLICK_TELEMETRY_EVENT })
+    }
+
+    /**
+     * Records a click on an answer link, a source link or an info link (`name`) that chat did not open. The event
+     * carries the category of the refusal in place of the link, which can hold a user name and a password. The server
+     * records the category as the reason of the click and no target; the result stays 'Succeeded', as for every click.
+     */
+    onRefusedLinkClickTelemetry = (
+        name: LinkClickTelemetryEventName,
+        params: RefusedLinkClickParams,
+        refusal: ChatLinkRefusal
+    ): void => {
+        this.chatApi.telemetry({ ...params, refusal, name })
     }
 
     onError = (params: ErrorParams): void => {

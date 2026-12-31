@@ -1854,6 +1854,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             ['https://[::ffff:127.0.0.1]/', 'loopback'],
             ['https://localhost/', 'loopback'],
             ['https://app.localhost./', 'loopback'],
+            ['https://localhost../', 'loopback'],
             ['https://169.254.169.254/', 'blocked'],
             ['https://0.0.0.0/', 'blocked'],
             ['https://224.0.0.1/', 'blocked'],
@@ -1888,6 +1889,7 @@ describe('OAuthClient check of the addresses that an MCP server sends the client
             await (OAuthClient as any).hostScopes('[::1]')
             await (OAuthClient as any).hostScopes('localhost')
             await (OAuthClient as any).hostScopes('app.localhost')
+            await (OAuthClient as any).hostScopes('localhost..')
             expect(lookup.called).to.be.false
         })
     })

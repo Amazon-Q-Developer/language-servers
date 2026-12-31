@@ -36,6 +36,8 @@ import {
     getBearerTokenFromProviderWithType,
     sanitizeLogInput,
     isWebUrl,
+    isSourceLinkUrl,
+    isLocalhostName,
 } from './utils'
 import { promises as fsPromises, readFileSync } from 'fs'
 
@@ -1922,17 +1924,168 @@ describe('isWebUrl', () => {
     }
 
     // The same table tests classifyChatLink in the chat client, so the two rules cannot drift apart.
-    // The table is read in the test, so that a moved or missing table fails only this test.
     it('judges every link of the shared table as the chat client does', () => {
-        const { cases } = JSON.parse(
-            readFileSync(
-                path.join(__dirname, '..', '..', '..', '..', 'chat-client', 'src', 'client', 'webLinkCases.json'),
-                'utf8'
-            )
-        ) as { cases: { url: string; web: boolean }[] }
+        const cases = readWebLinkCases()
         assert.ok(cases.length > 0)
         assert.deepStrictEqual(
             cases.filter(({ url, web }) => isWebUrl(url) !== web),
+            []
+        )
+    })
+})
+
+/**
+ * The links of the table that the chat client tests also read. The table is read in the test, so that a moved or
+ * missing table fails only the tests that read it.
+ */
+function readWebLinkCases(): { url: string; web: boolean; source: boolean }[] {
+    return JSON.parse(
+        readFileSync(
+            path.join(__dirname, '..', '..', '..', '..', 'chat-client', 'src', 'client', 'webLinkCases.json'),
+            'utf8'
+        )
+    ).cases
+}
+
+describe('isLocalhostName', () => {
+    for (const host of ['localhost', 'app.localhost', 'a.b.localhost', 'LOCALHOST', 'localhost.', 'app.LOCALHOST..']) {
+        it(`accepts ${host}`, () => {
+            assert.strictEqual(isLocalhostName(host), true)
+        })
+    }
+    for (const host of ['localhost.com', 'localhost.example.com', 'notlocalhost', 'example.com', '', '.']) {
+        it(`rejects ${JSON.stringify(host)}`, () => {
+            assert.strictEqual(isLocalhostName(host), false)
+        })
+    }
+
+    // A host from an MCP server's metadata can hold a long run of dots, so removing the final dots takes linear time
+    it('reads a host with a long run of dots in a short time', () => {
+        const start = Date.now()
+
+        assert.strictEqual(isLocalhostName('.'.repeat(100_000) + 'a'), false)
+        assert.strictEqual(isLocalhostName('localhost' + '.'.repeat(100_000)), true)
+
+        assert.ok(Date.now() - start < 1000)
+    })
+})
+
+describe('isSourceLinkUrl', () => {
+    for (const url of [
+        'https://example.com',
+        'https://docs.example.com/guide?a=1#part',
+        'HTTPS://EXAMPLE.COM/',
+        'https://example.com:8443/x',
+        // Host names that contain localhost or an IP address as a part
+        'https://localhost.example.com/',
+        'https://localhost.com/',
+        'https://1.2.3.4.example.com/',
+        'https://xn--bcher-kva.example/',
+        'https://b\u00fccher.example/',
+        // Last labels with digits that are not numbers
+        'https://a.b12/',
+        'https://example.0x7g/',
+        // A host name with final dots
+        'https://example.com../',
+    ]) {
+        it(`keeps ${JSON.stringify(url)}`, () => {
+            assert.strictEqual(isSourceLinkUrl(url), true)
+        })
+    }
+
+    for (const url of [
+        undefined,
+        '',
+        'http://example.com/',
+        'HTTP://EXAMPLE.COM/',
+        'javascript:x',
+        'https://user:pass@example.com/',
+        'https://trusted.example\\@attacker.example/',
+        'https://localhost/',
+        'https://localhost:3000/',
+        'https://LOCALHOST./',
+        // URL keeps all final dots of a host name, and reads an IPv4 address in another form as a name when two or
+        // more final dots follow it
+        'https://localhost../',
+        'https://127.0.0.1../',
+        'https://127.1../',
+        'https://0x7f.1../',
+        'https://2130706433../',
+        'https://0x7f000001.../',
+        // Without its final dots, URL would read the host 0x as the number 0
+        'https://0x../',
+        // A host of only dots
+        'https://./',
+        'https://../',
+        'https://app.localhost/',
+        'https://a.b.localhost.../x',
+        'https://loc%61lhost/',
+        // Full-width letters, which URL maps to localhost
+        'https://\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54/',
+        'https://127.0.0.1/',
+        'https://127.0.0.1./',
+        // Forms that URL reads as 127.0.0.1
+        'https://127.1/',
+        'https://0x7f.1/',
+        'https://2130706433/',
+        'https://0177.0.0.1/',
+        'https://%31%32%37.0.0.1/',
+        'https://\uff11\uff12\uff17.0.0.1/',
+        'https://127\u30020\u30020\u30021/',
+        // URL reads this as 0.0.0.0
+        'https://0/',
+        'https://10.1.2.3/',
+        'https://172.16.0.1/',
+        'https://192.168.1.1/',
+        'https://169.254.1.1/',
+        // A public address too: a source link points to a web site by its name
+        'https://8.8.8.8/',
+        'https://[::1]/',
+        'https://[0:0:0:0:0:0:0:1]/',
+        'https://[::ffff:127.0.0.1]/',
+        'https://[fe80::1]/',
+        'https://[fd00::1]/',
+        'https://[2001:4860:4860::8888]/',
+    ]) {
+        it(`drops ${JSON.stringify(url)}`, () => {
+            assert.strictEqual(isSourceLinkUrl(url), false)
+        })
+    }
+
+    // Stored data can hold a value that is not text; URL would read a list or an object as the text of a link
+    for (const [what, url] of [
+        ['a number', 42],
+        ['null', null],
+        ['a list', ['https://a.example.com/']],
+        ['an object', { toString: () => 'https://a.example.com/' }],
+    ]) {
+        it(`drops ${what}`, () => {
+            assert.strictEqual(isSourceLinkUrl(url), false)
+        })
+    }
+
+    // URL accepts a host with a long run of dots, so removing the final dots takes linear time
+    it('reads a source link whose host has a long run of dots in a short time', () => {
+        const start = Date.now()
+
+        assert.strictEqual(isSourceLinkUrl('https://' + '.'.repeat(100_000) + 'a/'), true)
+        assert.strictEqual(isSourceLinkUrl('https://a' + '.'.repeat(100_000) + '/'), true)
+        assert.strictEqual(isSourceLinkUrl('https://localhost' + '.'.repeat(100_000) + '/'), false)
+
+        assert.ok(Date.now() - start < 1000)
+    })
+
+    it('judges every link of the shared table as its source column says', () => {
+        const cases = readWebLinkCases()
+        assert.ok(cases.some(({ source }) => source))
+        assert.ok(cases.some(({ web, source }) => web && !source))
+        assert.deepStrictEqual(
+            cases.filter(({ url, source }) => isSourceLinkUrl(url) !== source),
+            []
+        )
+        // The chat client opens every source link that the language server keeps
+        assert.deepStrictEqual(
+            cases.filter(({ web, source }) => source && !web),
             []
         )
     })

@@ -12,6 +12,7 @@ import {
     toDetailsWithoutIcon,
     toMynahContextCommand,
     classifyChatLink,
+    ChatLinkRefusal,
 } from './utils'
 
 describe('utils', () => {
@@ -253,9 +254,20 @@ describe('utils', () => {
     })
 
     describe('classifyChatLink', () => {
-        for (const href of ['https://example.com/a', 'http://example.com']) {
-            it(`opens ${href} as a link`, () => {
-                assert.deepEqual(classifyChatLink(href), { kind: 'link' })
+        // The IDE gets the URL that the check read, in the form of URL.href
+        const web: [string, string][] = [
+            ['https://example.com/a', 'https://example.com/a'],
+            ['http://example.com', 'http://example.com/'],
+            [' \u0001https://example.com/ ', 'https://example.com/'],
+            ['https://exa\tmple.com/a\nb', 'https://example.com/ab'],
+            ['HTTPS://EXAMPLE.COM:443/A/./b/../C', 'https://example.com/A/C'],
+            ['https://example.com/a b"c<d>', 'https://example.com/a%20b%22c%3Cd%3E'],
+            ['https://b\u00fccher.example/', 'https://xn--bcher-kva.example/'],
+            ['http://0x7f.1/', 'http://127.0.0.1/'],
+        ]
+        for (const [href, normalized] of web) {
+            it(`opens ${JSON.stringify(href)} as the link ${normalized}`, () => {
+                assert.deepEqual(classifyChatLink(href), { kind: 'link', href: normalized })
             })
         }
 
@@ -273,34 +285,44 @@ describe('utils', () => {
         })
 
         // A user name or password before the host can make a link show one host and open another
-        for (const href of ['https://user:pass@example.com/', 'https://trusted.example@attacker.example/']) {
+        for (const href of [
+            'https://user:pass@example.com/',
+            'https://trusted.example@attacker.example/',
+            'https://:pass@example.com/',
+        ]) {
             it(`sends nothing for the web link with credentials ${href}`, () => {
-                assert.deepEqual(classifyChatLink(href), { kind: 'none' })
+                assert.deepEqual(classifyChatLink(href), { kind: 'none', refusal: 'credentials' })
             })
         }
 
         it('sends nothing when there is no link', () => {
-            assert.deepEqual(classifyChatLink(undefined), { kind: 'none' })
+            assert.deepEqual(classifyChatLink(undefined), { kind: 'none', refusal: 'empty' })
         })
 
-        // A browser reads a backslash before the first ? or # as a slash, but the IDE's URL parser may read the part
+        // A browser reads a backslash before the first ? or # as a slash, but another URL parser may read the part
         // before @ as a user name
         it('sends nothing for a web link with a backslash before the first ? or #', () => {
-            assert.deepEqual(classifyChatLink('https://trusted.example\\@attacker.example/'), { kind: 'none' })
-            assert.deepEqual(classifyChatLink('https://trusted.example\\?@attacker.example/'), { kind: 'none' })
+            assert.deepEqual(classifyChatLink('https://trusted.example\\@attacker.example/'), {
+                kind: 'none',
+                refusal: 'backslash',
+            })
+            assert.deepEqual(classifyChatLink('https://trusted.example\\?@attacker.example/'), {
+                kind: 'none',
+                refusal: 'backslash',
+            })
         })
 
-        // A backslash after the first ? or # is in the query or fragment
+        // A backslash after the first ? or # is in the query or fragment, and URL keeps it there
         for (const href of ['https://example.com/search?q=C:\\Users\\x', 'https://example.com/a#C:\\Users\\x']) {
             it(`opens ${JSON.stringify(href)} as a link`, () => {
-                assert.deepEqual(classifyChatLink(href), { kind: 'link' })
+                assert.deepEqual(classifyChatLink(href), { kind: 'link', href })
             })
         }
 
         // A browser skips only leading C0 control characters and spaces, so these are not web links
         for (const href of ['\u00a0https://example.com/', '\u007fhttps://example.com/']) {
             it(`sends nothing for ${JSON.stringify(href)}, and still opens the path after other leading spaces`, () => {
-                assert.deepEqual(classifyChatLink(href), { kind: 'none' })
+                assert.deepEqual(classifyChatLink(href), { kind: 'none', refusal: 'malformed' })
                 assert.deepEqual(classifyChatLink(href.replace('https://example.com/', 'src/foo.ts')), {
                     kind: 'file',
                     filePath: 'src/foo.ts',
@@ -345,40 +367,57 @@ describe('utils', () => {
             })
         }
 
-        const ignored = [
-            '//host/x',
-            '\\\\host\\share\\x',
-            '\\/host',
-            '/\\host',
-            '%2F%2Fhost%2Fx',
-            '\\\\?\\UNC\\h\\s',
-            '\\\\.\\pipe\\x',
-            'file:///etc/passwd',
-            'vscode://x',
-            'command:x',
-            'mailto:a@b',
-            'javascript:x',
-            'C:relative.txt',
-            '#only-fragment',
-            '?only-query',
-            '%2F%2Fhost#x',
-            'command:foo.bar:1',
-            'vscode://x:10',
-            'javascript:10',
-            'C:10',
+        const ignored: [string, ChatLinkRefusal][] = [
+            ['//host/x', 'network-path'],
+            ['\\\\host\\share\\x', 'network-path'],
+            ['\\/host', 'network-path'],
+            ['/\\host', 'network-path'],
+            ['%2F%2Fhost%2Fx', 'network-path'],
+            ['\\\\?\\UNC\\h\\s', 'network-path'],
+            ['\\\\.\\pipe\\x', 'network-path'],
+            ['///etc/passwd', 'network-path'],
+            ['file:///etc/passwd', 'unsupported-scheme'],
+            ['vscode://x', 'unsupported-scheme'],
+            ['command:x', 'unsupported-scheme'],
+            ['mailto:a@b', 'unsupported-scheme'],
+            ['javascript:x', 'unsupported-scheme'],
+            ['C:relative.txt', 'unsupported-scheme'],
+            ['httpx://example.com/', 'unsupported-scheme'],
+            ['mailto%3Asomeone@example.com', 'unsupported-scheme'],
+            // http and https links that URL cannot read, also links that read as http or https once decoded
+            ['https://', 'malformed'],
+            ['HTTP:', 'malformed'],
+            ['https://exa mple.com/', 'malformed'],
+            ['https://example.com:99999/', 'malformed'],
+            ['http%3A//example.com/', 'malformed'],
+            ['%68ttps://example.com/', 'malformed'],
+            // A link whose part before ? or # cannot be decoded, also with a scheme
+            ['mailto:%', 'malformed'],
+
+            // Only a fragment or a query, a network path once decoded, and a scheme before a line number
+            ['#only-fragment', 'empty'],
+            ['?only-query', 'empty'],
+            ['%2F%2Fhost#x', 'network-path'],
+            ['command:foo.bar:1', 'unsupported-scheme'],
+            ['vscode://x:10', 'unsupported-scheme'],
+            ['javascript:10', 'unsupported-scheme'],
+            ['C:10', 'unsupported-scheme'],
             // A bare name with a line suffix stays ambiguous with a URI scheme, so it is not opened.
-            'Makefile:3',
-            '',
-            '%E0%A4%A',
+            ['Makefile:3', 'unsupported-scheme'],
+
+            // Nothing left once trimmed, and a percent escape that cannot be decoded
+            ['', 'empty'],
+            [' \t\u0001', 'empty'],
+            ['%E0%A4%A', 'malformed'],
             // Leading spaces and control characters, and tabs and line breaks anywhere, don't hide a scheme or host.
-            ' javascript:x',
-            '\u0001\tjavascript:x',
-            'java\nscript:x',
-            ' //host/x',
+            [' javascript:x', 'unsupported-scheme'],
+            ['\u0001\tjavascript:x', 'unsupported-scheme'],
+            ['java\nscript:x', 'unsupported-scheme'],
+            [' //host/x', 'network-path'],
         ]
-        for (const href of ignored) {
-            it(`sends nothing for ${JSON.stringify(href)}`, () => {
-                assert.deepEqual(classifyChatLink(href), { kind: 'none' })
+        for (const [href, refusal] of ignored) {
+            it(`sends nothing for ${JSON.stringify(href)}, for the reason ${refusal}`, () => {
+                assert.deepEqual(classifyChatLink(href), { kind: 'none', refusal })
             })
         }
     })

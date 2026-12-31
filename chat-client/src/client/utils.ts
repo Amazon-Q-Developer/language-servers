@@ -283,7 +283,33 @@ export function chatMessageToChatItem(message: ChatMessage, isPairProgrammingMod
     }
 }
 
-export type ChatLinkTarget = { kind: 'link' } | { kind: 'file'; filePath: string; fullPath?: string } | { kind: 'none' }
+/**
+ * Why chat does not open a link. Telemetry records this category of a refused link in place of the link.
+ * - `empty`: no link, a link of only spaces or control characters, or a link with nothing before its first `?` or `#`
+ * - `credentials`: a web link with a user name or password
+ * - `backslash`: a web link with no user name or password and a backslash before its first `?` or `#`
+ * - `network-path`: a path that starts with two slashes or backslashes once decoded, such as `//host`, `\\host` or
+ *   `\\.\pipe\x`
+ * - `malformed`: a link that reads as http or https, also once decoded or without its leading spaces and control
+ *   characters, but that URL cannot read, or a link other than an http or https URL that URL reads, whose part before
+ *   its first `?` or `#` cannot be decoded
+ * - `unsupported-scheme`: a link with a scheme other than http or https, also once decoded, whose part before its
+ *   first `?` or `#` can be decoded
+ * - `local-path`: a local path where only a web link opens, as for a source link (classifyChatLink does not give it)
+ */
+export type ChatLinkRefusal =
+    | 'empty'
+    | 'credentials'
+    | 'backslash'
+    | 'network-path'
+    | 'malformed'
+    | 'unsupported-scheme'
+    | 'local-path'
+
+export type ChatLinkTarget =
+    | { kind: 'link'; href: string }
+    | { kind: 'file'; filePath: string; fullPath?: string }
+    | { kind: 'none'; refusal: ChatLinkRefusal }
 
 /** `href` without its leading characters up to U+0020, which a browser skips before it reads a URL */
 function withoutLeadingC0ControlsAndSpaces(href: string): string {
@@ -297,9 +323,13 @@ function withoutLeadingC0ControlsAndSpaces(href: string): string {
 /**
  * Decides where a link clicked in a chat answer goes: http(s) URLs open as links, local paths
  * go to the file-click handler, and everything else (other schemes, `//host` paths, and http(s)
- * URLs that can show one host and open another) is dropped. The IDE gets the link as written,
- * so an http(s) URL with a user name, a password or a backslash before the first `?` or `#` is
- * dropped: a browser reads such a backslash as a slash, but the IDE's URL parser may not.
+ * URLs that can show one host and open another) is dropped, with the reason. A web link goes to
+ * the IDE as `href`: the URL that this check read, in the form of URL.href. An http(s) URL with a
+ * user name, a password or a backslash before the first `?` or `#` is dropped: its text can show
+ * one host while the URL opens another. Any host is accepted, also localhost and IP addresses, so
+ * that an answer can link to an address that the user works with, such as a local server. Source
+ * links come from the service, and the language server keeps only those that also pass its
+ * stricter isSourceLinkUrl.
  */
 export function classifyChatLink(href: string | undefined): ChatLinkTarget {
     href = href?.replace(/[\t\n\r]/g, '')
@@ -308,16 +338,20 @@ export function classifyChatLink(href: string | undefined): ChatLinkTarget {
     // Paths and schemes are also read without other leading control characters and spaces
     href = href?.replace(/^[\p{Cc}\s]+/u, '')
     if (!href || !webHref) {
-        return { kind: 'none' }
+        return { kind: 'none', refusal: 'empty' }
     }
 
     try {
         const url = new URL(webHref)
         if ((url.protocol === 'http:' || url.protocol === 'https:') && url.hostname) {
+            if (url.username || url.password) {
+                return { kind: 'none', refusal: 'credentials' }
+            }
             // URL parsers end the host at the first ? or #, so a backslash after it cannot change the host
-            return url.username || url.password || webHref.split(/[?#]/, 1)[0].includes('\\')
-                ? { kind: 'none' }
-                : { kind: 'link' }
+            if (webHref.split(/[?#]/, 1)[0].includes('\\')) {
+                return { kind: 'none', refusal: 'backslash' }
+            }
+            return { kind: 'link', href: url.href }
         }
     } catch {
         // Not an absolute URL; check below whether it is a local path.
@@ -328,12 +362,15 @@ export function classifyChatLink(href: string | undefined): ChatLinkTarget {
     try {
         decoded = decodeURIComponent(href.split(/[?#]/)[0])
     } catch {
-        return { kind: 'none' }
+        return { kind: 'none', refusal: 'malformed' }
     }
 
+    if (!decoded) {
+        return { kind: 'none', refusal: 'empty' }
+    }
     // `\\host\share`, `\/host` and `%2F%2Fhost` all reach a remote host or device once normalized.
-    if (!decoded || decoded.replace(/\\/g, '/').startsWith('//')) {
-        return { kind: 'none' }
+    if (decoded.replace(/\\/g, '/').startsWith('//')) {
+        return { kind: 'none', refusal: 'network-path' }
     }
 
     // `src/foo.ts:10` and `foo.ts:10:5` name a file and a line. Requiring a `.` or separator before the line keeps
@@ -347,7 +384,8 @@ export function classifyChatLink(href: string | undefined): ChatLinkTarget {
         return { kind: 'file', filePath, fullPath: filePath }
     }
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(normalizedFilePath)) {
-        return { kind: 'none' }
+        // An http or https link reaches this check only when URL could not read it
+        return { kind: 'none', refusal: /^https?:/i.test(normalizedFilePath) ? 'malformed' : 'unsupported-scheme' }
     }
 
     return normalizedFilePath.startsWith('/')

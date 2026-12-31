@@ -24,7 +24,8 @@ import {
     AssistantResponseMessage,
     ImageBlock,
 } from '@amzn/codewhisperer-streaming'
-import { Workspace } from '@aws/language-server-runtimes/server-interface'
+import { Logging, Workspace } from '@aws/language-server-runtimes/server-interface'
+import { isSourceLinkUrl } from '../../../../shared/utils'
 import { activeFileCmd } from '../../context/additionalContextProvider'
 import { shellCommandBlock } from '../../textFormatting'
 import { PriorityQueue } from 'typescript-collections'
@@ -205,16 +206,45 @@ function restoreImageBytes(images: ImageBlock[]): ImageBlock[] {
 }
 
 /**
- * Converts Message to LSP Protocol ChatMessage
+ * The source links to show for a stored answer: the links that isSourceLinkUrl accepts, as for a new answer. An answer
+ * stored by an earlier version can hold links that the current rule drops; when it drops any, their number goes to the
+ * log, as the event parsers log it for a new answer. When `relatedContent` is stored but its `content` is not a list, a
+ * fixed line goes to the log, without the value. Undefined when no link is left.
  */
-export function messageToChatMessage(msg: Message): ChatMessage[] {
+function restoredRelatedContent(
+    relatedContent: Message['relatedContent'],
+    logging: Logging
+): ChatMessage['relatedContent'] {
+    if (relatedContent == null) {
+        return undefined
+    }
+    // Stored data is read as written, so a value that is not a list is skipped, and so is an entry that is not a link
+    // or has a URL that is not text (isSourceLinkUrl returns false for it)
+    if (!Array.isArray(relatedContent.content)) {
+        logging.log('Stored source links of an answer are not a list; none are shown')
+        return undefined
+    }
+    const stored = relatedContent.content
+    const content = stored.filter(link => isSourceLinkUrl(link?.url))
+    if (content.length < stored.length) {
+        // The count only, so that the log holds no link
+        logging.log(`Source links dropped from a stored answer: ${stored.length - content.length}`)
+    }
+    return content.length > 0 ? { ...relatedContent, content } : undefined
+}
+
+/**
+ * Converts Message to LSP Protocol ChatMessage. `logging` gets the number of stored source links that are dropped,
+ * when there are any, and a fixed line, without the value, when `relatedContent` is stored but its `content` is not a
+ * list.
+ */
+export function messageToChatMessage(msg: Message, logging: Logging): ChatMessage[] {
     const chatMessages: ChatMessage[] = [
         {
             body: msg.body,
             type: msg.type,
             codeReference: msg.codeReference,
-            relatedContent:
-                msg.relatedContent && msg.relatedContent?.content.length > 0 ? msg.relatedContent : undefined,
+            relatedContent: restoredRelatedContent(msg.relatedContent, logging),
         },
     ]
 
