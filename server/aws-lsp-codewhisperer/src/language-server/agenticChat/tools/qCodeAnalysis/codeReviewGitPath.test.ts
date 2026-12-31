@@ -809,11 +809,13 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         fs.rmSync(marker, { force: true })
         return ran
     }
-    // Hooks defined in config (hook.<name>.*) start in git 2.54
-    const gitHasConfigHooks = (): boolean => {
+    // The git version as major * 1000 + minor, e.g. 2054 for 2.54.x
+    const gitVersion = (): number => {
         const version = git(['--version'], root).match(/(\d+)\.(\d+)/)
-        return !!version && Number(version[1]) * 1000 + Number(version[2]) >= 2054
+        return version ? Number(version[1]) * 1000 + Number(version[2]) : 0
     }
+    // Hooks defined in config (hook.<name>.*) start in git 2.54
+    const gitHasConfigHooks = (): boolean => gitVersion() >= 2054
     const expectNoHookRuns = async (project: string, same: string, marker: string, markIndexStale: () => void) => {
         const src = path.dirname(same)
         markIndexStale()
@@ -883,7 +885,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         await expectNoHookRuns(project, same, marker, markIndexStale)
     })
 
-    // hook.event (no name part) and [hook ""] both define the hook named ""; a name may hold spaces
+    // [hook ""] defines the hook named "", and so does hook.event (no name part) on git 2.54.x;
+    // a name may hold spaces
     for (const [label, name, keyPrefix] of [
         ['with no name part', 'noname', 'hook'],
         ['with an empty name', 'emptyname', 'hook.'],
@@ -899,7 +902,13 @@ describe('CodeReviewUtils git diff with programs from the project or from config
             fs.writeFileSync(script, markerHook(marker), { mode: 0o755 })
             git(['config', '--file', globalConfig, `${keyPrefix}.event`, 'post-index-change'], root)
             git(['config', '--file', globalConfig, `${keyPrefix}.command`, shPath(script)], root)
-            expect(plainDiffRunsHook(same, marker, markIndexStale), 'plain git diff runs the hook').to.equal(true)
+            // Only git 2.54.x reads hook.event (no name part) as a hook; git 2.55 skips
+            // hook.<key> keys with no name part (git/git commit b9a4c9ad247a)
+            const plainRuns = keyPrefix !== 'hook' || gitVersion() < 2055
+            expect(
+                plainDiffRunsHook(same, marker, markIndexStale),
+                plainRuns ? 'plain git diff runs the hook' : 'plain git diff ignores hook.event'
+            ).to.equal(plainRuns)
 
             await expectNoHookRuns(project, same, marker, markIndexStale)
         })
