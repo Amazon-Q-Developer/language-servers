@@ -27,10 +27,11 @@ interface GitResult {
     stderr: string
 }
 
-/** Filter driver names and configured hook names found in the config git reads */
+/** Filter driver, configured hook and protocol names found in the config git reads */
 interface ConfigNames {
     filters: string[]
     hooks: string[]
+    protocols: string[]
 }
 
 /**
@@ -143,11 +144,11 @@ export class CodeReviewUtils {
      * repository's own config.
      *
      * A per-protocol `protocol.<name>.allow` key in any config still wins over
-     * protocol.allow, so every git child also gets {@link GIT_ENV}:
-     * GIT_ALLOW_PROTOCOL set to an empty string allows no protocol and makes git
-     * ignore every protocol.* key, and GIT_NO_LAZY_FETCH=1 (git 2.45+) turns off
-     * fetching missing objects. GIT_CONFIG is removed (see {@link gitEnv}); the
-     * rest of the environment is passed on as is.
+     * protocol.allow, so each such name in config is also set to never (see
+     * {@link readConfigNames}). GIT_ALLOW_PROTOCOL is never set, and one in this
+     * process's environment is removed (see {@link gitEnv}): while it is set git
+     * ignores every protocol.* key, and its empty value allows the transport
+     * named "". The environment entries added are {@link GIT_ENV}.
      */
     public static readonly GIT_FIXED_OPTIONS = [
         '-c',
@@ -158,11 +159,17 @@ export class CodeReviewUtils {
         'protocol.allow=never',
     ]
 
-    /** Environment entries added for every git child; see {@link GIT_FIXED_OPTIONS}. */
+    /**
+     * Environment entries added for every git child (see {@link gitEnv}).
+     * GIT_NO_LAZY_FETCH=1 (git 2.45+) turns off fetching missing objects in a
+     * partial clone, on top of the protocol options in {@link GIT_FIXED_OPTIONS}.
+     */
     public static readonly GIT_ENV: Readonly<Record<string, string>> = Object.freeze({
-        GIT_ALLOW_PROTOCOL: '',
         GIT_NO_LAZY_FETCH: '1',
     })
+
+    /** Environment entries never passed on to git; see {@link gitEnv}. */
+    private static readonly GIT_ENV_REMOVED = ['GIT_CONFIG', 'GIT_ALLOW_PROTOCOL']
 
     /** Upper bound for one git call; a call that runs longer is stopped and yields no diff. */
     public static readonly GIT_TIMEOUT_MS = 30_000
@@ -177,7 +184,7 @@ export class CodeReviewUtils {
     private static readonly pendingConfigReads = new Map<string, Promise<ConfigNames | undefined>>()
 
     /**
-     * Filter driver and hook names that can be passed in a `-c` option. Git
+     * Filter driver, hook and protocol names that can be passed in a `-c` option. Git
      * splits `-c` at the first `=`, and git is started with no shell, so other
      * text, spaces and non-ASCII letters included, reaches git as the same
      * UTF-8 bytes. The config listing is decoded as strict UTF-8 first (see
@@ -392,9 +399,13 @@ export class CodeReviewUtils {
      * `cwd` or a workspace folder. Filter drivers (clean and process programs)
      * from any config git reads, repository or global, are turned off for the
      * call (see {@link readConfigNames}); diff output is the same for every
-     * file that no filter applies to. When a name in config can't be passed
-     * back to git as the same bytes (it holds `=`, a line break, NUL, or bytes
-     * that are not UTF-8), the call returns no diff. No git hook runs either: see
+     * file that no filter applies to. A working-tree diff of a file a filter
+     * applies to would compare the file's raw bytes with the stored blob, so
+     * with `workingTreePathspec` such files are left out (see
+     * {@link filteredPathExcludes}). When a name in config can't be passed
+     * back to git as the same bytes (it holds `=`, a line break, NUL, U+FFFD,
+     * or bytes that are not UTF-8), the call returns no diff. Each protocol
+     * named in config is set to never (see {@link GIT_FIXED_OPTIONS}). No git hook runs either: see
      * {@link runGit} for hooks in a hooks folder, and each hook named in config
      * (`hook.<name>.*`, git 2.54+) is turned off with `hook.<name>.enabled=false`.
      * `git diff` can refresh the index, which would start the
@@ -406,13 +417,15 @@ export class CodeReviewUtils {
      *
      * Calls for the same cwd that overlap share one folder check and one config
      * read, so git starts in the order the calls were made (getGitDiff:
-     * unstaged, then staged).
+     * unstaged, then staged) unless filtered files are looked up first.
      *
      * @param args Argument vector passed to git (e.g. ['diff', '--', ':(literal)/repo/file.ts'])
      * @param cwd Working directory to run git in
      * @param type Type of command for logging
      * @param logging Logging interface
      * @param workspaceFolders Workspace folders, never searched for git
+     * @param workingTreePathspec When `args` is a working-tree diff ending in `--` and
+     *   this pathspec, the pathspec whose filtered files are left out
      * @returns Promise resolving to command output, or '' on failure
      */
     public static async executeGitCommand(
@@ -420,7 +433,8 @@ export class CodeReviewUtils {
         cwd: string,
         type: string,
         logging: Features['logging'],
-        workspaceFolders: string[] = []
+        workspaceFolders: string[] = [],
+        workingTreePathspec?: string
     ): Promise<string> {
         let folderCheck = CodeReviewUtils.pendingFolderChecks.get(cwd)
         if (!folderCheck) {
@@ -460,11 +474,25 @@ export class CodeReviewUtils {
             `filter.${driver}.required=false`,
         ])
         const hookOptions = names.hooks.flatMap(hook => ['-c', `hook.${hook}.enabled=false`])
-        const result = await CodeReviewUtils.startGit(
-            [...filterOptions, ...hookOptions, ...args],
-            cwd,
-            workspaceFolders
-        )
+        // protocol.allow (no name part) maps to "", so protocol..allow=never also covers the transport ""
+        const protocolOptions = names.protocols.flatMap(protocol => ['-c', `protocol.${protocol}.allow=never`])
+        const options = [...filterOptions, ...hookOptions, ...protocolOptions]
+        let excludes: string[] = []
+        if (workingTreePathspec !== undefined && names.filters.length > 0) {
+            const found = await CodeReviewUtils.filteredPathExcludes(
+                workingTreePathspec,
+                names.filters,
+                options,
+                cwd,
+                workspaceFolders
+            )
+            if (found === undefined) {
+                logging.warn(`Git diff failed for ${type}: the filter attributes of ${cwd} could not be read`)
+                return ''
+            }
+            excludes = found
+        }
+        const result = await CodeReviewUtils.startGit([...options, ...args, ...excludes], cwd, workspaceFolders)
         if (result === undefined) {
             logging.warn(notFound)
             return ''
@@ -478,10 +506,10 @@ export class CodeReviewUtils {
     }
 
     /**
-     * The names of the filter drivers (`filter.<name>.*`) and configured hooks
-     * (`hook.<name>.*`) that any config git reads in `cwd` defines, so a call
-     * can turn each one off with `-c` options, which take precedence over every
-     * config file. Reading config starts no program.
+     * The names of the filter drivers (`filter.<name>.*`), configured hooks
+     * (`hook.<name>.*`) and protocols (`protocol.<name>.*`) that any config git
+     * reads in `cwd` defines, so a call can turn each one off with `-c` options,
+     * which take precedence over every config file. Reading config starts no program.
      *
      * The listing is read as bytes and decoded as strict UTF-8: a name with
      * other bytes would come back changed, and a `-c` option built from it
@@ -492,7 +520,7 @@ export class CodeReviewUtils {
      */
     private static async readConfigNames(cwd: string, workspaceFolders: string[]): Promise<ConfigNames | undefined> {
         const result = await CodeReviewUtils.startGit(
-            ['config', '-z', '--name-only', '--get-regexp', '^(filter|hook)\\.'],
+            ['config', '-z', '--name-only', '--get-regexp', '^(filter|hook|protocol)\\.'],
             cwd,
             workspaceFolders,
             'buffer'
@@ -503,7 +531,7 @@ export class CodeReviewUtils {
         const { error, stdout } = result
         if (error) {
             // Exit status 1 means no key matched
-            return error.code === 1 ? { filters: [], hooks: [] } : undefined
+            return error.code === 1 ? { filters: [], hooks: [], protocols: [] } : undefined
         }
         let listing: string
         try {
@@ -513,24 +541,118 @@ export class CodeReviewUtils {
         } catch {
             return undefined
         }
-        const found: Record<'filter' | 'hook', Set<string>> = { filter: new Set(), hook: new Set() }
+        const found: Record<'filter' | 'hook' | 'protocol', Set<string>> = {
+            filter: new Set(),
+            hook: new Set(),
+            protocol: new Set(),
+        }
         for (const key of listing.split('\0')) {
             const section = key.slice(0, key.indexOf('.'))
-            if (section !== 'filter' && section !== 'hook') {
+            if (section !== 'filter' && section !== 'hook' && section !== 'protocol') {
                 continue
             }
             const lastDot = key.lastIndexOf('.')
+            // Git reads no filter driver from a key with no name part (filter.clean), and
+            // a driver here also leaves files out of working-tree diffs, so skip it
+            if (section === 'filter' && lastDot === section.length) {
+                continue
+            }
             // `[filter ""]` (filter..clean) and `[hook ""]` (hook..event) name the driver
             // or hook "", and git 2.54 also reads hook.event as the hook "". Turning off
-            // "" when git ignores the key (filter.clean, hook.jobs) changes nothing.
+            // "" when git ignores the key (hook.jobs, protocol.version) changes nothing;
+            // protocol.allow gives "" too, and protocol..allow=never is wanted then.
             const name = lastDot > section.length ? key.slice(section.length + 1, lastDot) : ''
             found[section].add(name)
         }
         const filters = [...found.filter]
         const hooks = [...found.hook]
-        return [...filters, ...hooks].every(name => CodeReviewUtils.SAFE_CONFIG_NAME.test(name))
-            ? { filters, hooks }
+        const protocols = [...found.protocol]
+        return [...filters, ...hooks, ...protocols].every(name => CodeReviewUtils.SAFE_CONFIG_NAME.test(name))
+            ? { filters, hooks, protocols }
             : undefined
+    }
+
+    /**
+     * Exclude pathspecs for the files under `pathspec` that a working-tree diff
+     * would show and that one of the configured filter drivers `filters`
+     * applies to. With the drivers turned off, git would compare such a file's
+     * raw bytes with the stored blob: a file with only new times would show as
+     * changed, and an edited one would show the bytes the filter removes.
+     * Staged diffs compare stored blobs only and need no such step.
+     *
+     * The changed files come from a name-only diff with the same `options`, and
+     * their filter attribute from `git check-attr`, which reads attributes
+     * (`.gitattributes`, `$GIT_DIR/info/attributes`, core.attributesFile, macros)
+     * and starts no program. A file is left out when its attribute value names
+     * one of `filters`; a value such as `unset` or `unspecified` is left out only
+     * when a driver has that name.
+     * A changed file name or attribute value that is not UTF-8 can't be passed
+     * back to git as an argument, so the call then gives no working-tree diff.
+     * shortcut: one argument per left-out file, so a very large number of them
+     * can pass the command line limit (the call then fails and gives no diff);
+     * pass them through a pathspec file if that is ever seen.
+     *
+     * @returns The exclude pathspecs, or undefined when they could not be read
+     */
+    private static async filteredPathExcludes(
+        pathspec: string,
+        filters: string[],
+        options: string[],
+        cwd: string,
+        workspaceFolders: string[]
+    ): Promise<string[] | undefined> {
+        const decode = (stdout: string | Buffer): string[] | undefined => {
+            try {
+                return new TextDecoder('utf-8', { fatal: true })
+                    .decode(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout))
+                    .split('\0')
+            } catch {
+                return undefined
+            }
+        }
+        const listed = await CodeReviewUtils.startGit(
+            [
+                ...options,
+                'diff',
+                '--relative',
+                '--name-only',
+                '-z',
+                '--ignore-submodules=dirty',
+                '--submodule=short',
+                '--',
+                pathspec,
+            ],
+            cwd,
+            workspaceFolders,
+            'buffer'
+        )
+        const files = listed && !listed.error ? decode(listed.stdout)?.filter(file => file !== '') : undefined
+        if (files === undefined || files.length === 0) {
+            return files
+        }
+        const checked = await CodeReviewUtils.startGit(
+            [...options, 'check-attr', '-z', '--stdin', 'filter'],
+            cwd,
+            workspaceFolders,
+            'buffer',
+            files.map(file => `${file}\0`).join('')
+        )
+        const fields = checked && !checked.error ? decode(checked.stdout) : undefined
+        // `<path> NUL filter NUL <value> NUL` for each path, in input order
+        if (fields === undefined || fields.length !== files.length * 3 + 1) {
+            return undefined
+        }
+        const excludes: string[] = []
+        for (let i = 0; i < files.length; i++) {
+            const [file, attribute, value] = fields.slice(i * 3, i * 3 + 3)
+            if (file !== files[i] || attribute !== 'filter') {
+                return undefined
+            }
+            if (filters.includes(value)) {
+                excludes.push(`:(exclude,literal)${file}`)
+            }
+        }
+        return excludes
     }
 
     /**
@@ -545,30 +667,33 @@ export class CodeReviewUtils {
         args: string[],
         cwd: string,
         workspaceFolders: string[],
-        encoding: 'utf8' | 'buffer' = 'utf8'
+        encoding: 'utf8' | 'buffer' = 'utf8',
+        input = ''
     ): Promise<GitResult | undefined> {
         let gitPath = await CodeReviewUtils.resolveGitPath(cwd, workspaceFolders)
         if (gitPath === undefined) {
             return undefined
         }
-        const result = await CodeReviewUtils.runGit(gitPath, args, cwd, encoding)
+        const result = await CodeReviewUtils.runGit(gitPath, args, cwd, encoding, input)
         if (result.error?.code !== 'ENOENT') {
             return result
         }
         gitPath = await CodeReviewUtils.resolveGitPath(cwd, workspaceFolders, true)
-        return gitPath === undefined ? undefined : CodeReviewUtils.runGit(gitPath, args, cwd, encoding)
+        return gitPath === undefined ? undefined : CodeReviewUtils.runGit(gitPath, args, cwd, encoding, input)
     }
 
     /**
      * The environment for a git child: this process's environment with
-     * {@link GIT_ENV} added, and without GIT_CONFIG. GIT_CONFIG makes `git config`
-     * read only that one file, while `git diff` ignores it and reads the usual
-     * files, so the config read would miss the names to turn off. Names are
-     * matched without case, as Windows does; this also drops other spellings of
-     * the {@link GIT_ENV} names before they are set.
+     * {@link GIT_ENV} added, and without the {@link GIT_ENV_REMOVED} entries.
+     * GIT_CONFIG makes `git config` read only that one file, while `git diff`
+     * ignores it and reads the usual files, so the config read would miss the
+     * names to turn off. GIT_ALLOW_PROTOCOL would make git ignore the protocol
+     * options (see {@link GIT_FIXED_OPTIONS}). Names are matched without case,
+     * as Windows does; this also drops other spellings of the {@link GIT_ENV}
+     * names before they are set.
      */
     private static gitEnv(): NodeJS.ProcessEnv {
-        const dropped = new Set(['GIT_CONFIG', ...Object.keys(CodeReviewUtils.GIT_ENV)])
+        const dropped = new Set([...CodeReviewUtils.GIT_ENV_REMOVED, ...Object.keys(CodeReviewUtils.GIT_ENV)])
         const env: NodeJS.ProcessEnv = {}
         for (const [key, value] of Object.entries(process.env)) {
             if (!dropped.has(key.toUpperCase())) {
@@ -579,7 +704,8 @@ export class CodeReviewUtils {
     }
 
     /**
-     * Run git with {@link GIT_FIXED_OPTIONS} first, no shell, the timeout, and closed stdin.
+     * Run git with {@link GIT_FIXED_OPTIONS} first, no shell, the timeout, and a
+     * stdin that holds `input` and is then closed.
      *
      * Every call also sets core.hooksPath to a path below the git program file,
      * `<gitPath>/`, so git looks for hooks in a folder that cannot exist while
@@ -594,7 +720,8 @@ export class CodeReviewUtils {
         gitPath: string,
         args: string[],
         cwd: string,
-        encoding: 'utf8' | 'buffer' = 'utf8'
+        encoding: 'utf8' | 'buffer' = 'utf8',
+        input = ''
     ): Promise<GitResult> {
         return new Promise(resolve => {
             const child = execFile(
@@ -619,7 +746,10 @@ export class CodeReviewUtils {
             // shortcut: the timeout stops git itself, not a program git started that
             // keeps stdout open; the callback then waits for that program to exit.
             // Stop the whole process group instead if that case is ever seen.
-            child.stdin?.end()
+            // A git that exits before reading its input fails the write; the
+            // callback already reports how git ended.
+            child.stdin?.on('error', () => {})
+            child.stdin?.end(input)
         })
     }
 
@@ -657,7 +787,8 @@ export class CodeReviewUtils {
                     directoryPath,
                     'unstaged',
                     logging,
-                    workspaceFolders
+                    workspaceFolders,
+                    pathspec
                 ),
                 CodeReviewUtils.executeGitCommand(
                     [
@@ -713,7 +844,8 @@ export class CodeReviewUtils {
                     directoryPath,
                     'unstaged name only',
                     logging,
-                    workspaceFolders
+                    workspaceFolders,
+                    pathspec
                 )
             ).split('\n')
             const stagedDiff = (

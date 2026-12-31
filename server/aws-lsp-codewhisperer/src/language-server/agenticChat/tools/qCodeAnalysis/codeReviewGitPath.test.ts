@@ -138,12 +138,13 @@ describe('CodeReviewUtils git diff with programs from the project or from config
     // Programs named in config run through git's own sh, also on Windows; give it forward slashes
     const shPath = (file: string): string => file.replace(/\\/g, '/')
 
-    const git = (args: string[], cwd: string): string =>
+    const git = (args: string[], cwd: string, extraEnv: Record<string, string> = {}): string =>
         execFileSync(realGit, args, {
             cwd,
             encoding: 'utf8',
             env: {
                 ...process.env,
+                ...extraEnv,
                 GIT_AUTHOR_NAME: 'CR Git Path Test',
                 GIT_AUTHOR_EMAIL: 'cr-git-path@example.invalid',
                 GIT_COMMITTER_NAME: 'CR Git Path Test',
@@ -250,7 +251,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
 
         expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
-        expect(diff).to.include('+print(2)')
+        // The filter applies to the changed file, so it gets no working-tree diff
+        expect(diff).to.equal(null)
     })
 
     it('does not start a process filter named in the repository config', async () => {
@@ -264,7 +266,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
 
         expect(fs.existsSync(marker), 'the process filter ran').to.equal(false)
-        expect(diff).to.include('+print(2)')
+        // The filter applies to the changed file, so it gets no working-tree diff
+        expect(diff).to.equal(null)
     })
 
     // A repository set up as a partial clone whose committed blob of app.py is missing, so a
@@ -287,11 +290,13 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         fs.writeFileSync(script, `#!/bin/sh\ntouch "${shPath(marker)}"\nexit 1\n`, { mode: 0o755 })
         return shPath(script)
     }
-    // Run getGitDiff with only GIT_ALLOW_PROTOCOL set, so the test shows that it alone keeps
-    // git from fetching, on every git version (git 2.45+ also stops at GIT_NO_LAZY_FETCH)
-    const diffWithOnlyAllowProtocol = async (file: string): Promise<string | null> => {
+    // Run getGitDiff without GIT_NO_LAZY_FETCH, so the test shows that the protocol options
+    // alone keep git from fetching, as on git older than 2.45, which ignores that variable
+    const diffWithLazyFetch = async (file: string): Promise<string | null> => {
         const savedEnv = CodeReviewUtils.GIT_ENV
-        ;(CodeReviewUtils as any).GIT_ENV = { GIT_ALLOW_PROTOCOL: '' }
+        ;(CodeReviewUtils as any).GIT_ENV = Object.fromEntries(
+            Object.entries(savedEnv).filter(([key]) => key !== 'GIT_NO_LAZY_FETCH')
+        )
         try {
             return await CodeReviewUtils.getGitDiff(file, logging, [path.dirname(path.dirname(file))])
         } finally {
@@ -299,7 +304,7 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         }
     }
     // Plain git with the fixed options only, and nothing in its environment that stops a fetch
-    const plainDiffRuns = (file: string, marker: string): boolean => {
+    const plainDiffRuns = (file: string, marker: string, extraEnv: Record<string, string> = {}): boolean => {
         try {
             git(
                 [
@@ -310,7 +315,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
                     '--',
                     `:(literal)${file}`,
                 ],
-                path.dirname(file)
+                path.dirname(file),
+                extraEnv
             )
         } catch {
             // The program fails on purpose
@@ -355,7 +361,7 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         })
         expect(plainDiffRuns(file, marker), 'plain git diff starts the ssh program').to.equal(true)
 
-        expect(await diffWithOnlyAllowProtocol(file)).to.equal(null)
+        expect(await diffWithLazyFetch(file)).to.equal(null)
         expect(fs.existsSync(marker), 'the ssh program ran').to.equal(false)
     })
 
@@ -370,9 +376,59 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         })
         expect(plainDiffRuns(file, marker), 'plain git diff starts the upload-pack program').to.equal(true)
 
-        expect(await diffWithOnlyAllowProtocol(file)).to.equal(null)
+        expect(await diffWithLazyFetch(file)).to.equal(null)
         expect(fs.existsSync(marker), 'the upload-pack program ran').to.equal(false)
     })
+
+    // A remote with an empty vcs uses the transport "": git starts `git remote-`, which is
+    // no command, so git runs the alias `remote-` from config, here a shell command
+    const makeEmptyVcsClone = (name: string, marker: string): string =>
+        makePartialClone(name, {
+            'remote.origin.url': 'x',
+            'remote.origin.vcs': '',
+            'alias.remote-': `!touch "${shPath(marker)}"`,
+        })
+
+    it('does not run the remote helper alias of a partial clone remote with an empty vcs', async () => {
+        const marker = path.join(root, 'fetch-empty-vcs-ran')
+        const file = makeEmptyVcsClone('fetch-empty-vcs', marker)
+        // An empty GIT_ALLOW_PROTOCOL allows the transport "" and makes git ignore protocol.allow
+        expect(plainDiffRuns(file, marker, { GIT_ALLOW_PROTOCOL: '' }), 'plain git runs the alias').to.equal(true)
+        expect(plainDiffRuns(file, marker), 'plain git with the fixed options runs the alias').to.equal(false)
+
+        expect(await diffWithLazyFetch(file)).to.equal(null)
+        expect(fs.existsSync(marker), 'the alias ran').to.equal(false)
+
+        process.env.GIT_ALLOW_PROTOCOL = ''
+        try {
+            expect(await diffWithLazyFetch(file)).to.equal(null)
+        } finally {
+            delete process.env.GIT_ALLOW_PROTOCOL
+        }
+        expect(fs.existsSync(marker), 'the alias ran with GIT_ALLOW_PROTOCOL set for this process').to.equal(false)
+    })
+
+    for (const where of ['repository', 'global', 'included']) {
+        it(`does not run the remote helper alias when the ${where} config allows the transport "" by name`, async () => {
+            const marker = path.join(root, `fetch-empty-vcs-${where}-ran`)
+            const file = makeEmptyVcsClone(`fetch-empty-vcs-${where}`, marker)
+            const project = path.dirname(path.dirname(file))
+            const included = path.join(root, `fetch-empty-vcs-${where}.gitconfig`)
+            const configFile = {
+                repository: path.join(project, '.git', 'config'),
+                global: globalConfig,
+                included,
+            }[where]!
+            if (where === 'included') {
+                git(['config', 'include.path', included], project)
+            }
+            git(['config', '--file', configFile, 'protocol..allow', 'always'], root)
+            expect(plainDiffRuns(file, marker), 'plain git with the fixed options runs the alias').to.equal(true)
+
+            expect(await diffWithLazyFetch(file)).to.equal(null)
+            expect(fs.existsSync(marker), 'the alias ran').to.equal(false)
+        })
+    }
 
     it('does not run a clean filter from the Git directory that a .git file names', async () => {
         const project = path.join(root, 'gitfile')
@@ -386,7 +442,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
 
         expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
-        expect(diff).to.include('+print(2)')
+        // The filter applies to the changed file, so it gets no working-tree diff
+        expect(diff).to.equal(null)
     })
 
     it('does not run a clean filter from the global config and its attributes file', async () => {
@@ -402,8 +459,9 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         const names = await CodeReviewUtils.getGitDiffNames(file, logging, [project])
 
         expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
-        expect(diff).to.include('+print(2)')
-        expect([...names]).to.deep.equal(['src/app.py'])
+        // The filter applies to the changed file, so it gets no working-tree diff
+        expect(diff).to.equal(null)
+        expect([...names]).to.deep.equal([])
     })
 
     it('getGitDiffNames does not run a clean filter named in the repository config', async () => {
@@ -416,7 +474,7 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         const names = await CodeReviewUtils.getGitDiffNames(file, logging, [project])
 
         expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
-        expect([...names]).to.deep.equal(['src/app.py'])
+        expect([...names]).to.deep.equal([])
     })
 
     // Plain git diff with the fixed options only: proves the filter would run
@@ -445,8 +503,9 @@ describe('CodeReviewUtils git diff with programs from the project or from config
             const names = await CodeReviewUtils.getGitDiffNames(file, logging, [project])
 
             expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
-            expect(diff).to.include('+print(2)')
-            expect([...names]).to.deep.equal(['src/app.py'])
+            // The filter applies to the changed file, so it gets no working-tree diff
+            expect(diff).to.equal(null)
+            expect([...names]).to.deep.equal([])
         })
     }
 
@@ -461,7 +520,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
 
         expect(fs.existsSync(marker), 'the process filter ran').to.equal(false)
-        expect(diff).to.include('+print(2)')
+        // The filter applies to the changed file, so it gets no working-tree diff
+        expect(diff).to.equal(null)
     })
 
     it('does not run a clean filter whose name has letters outside ASCII', async () => {
@@ -475,7 +535,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
 
         expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
-        expect(diff).to.include('+print(2)')
+        // The filter applies to the changed file, so it gets no working-tree diff
+        expect(diff).to.equal(null)
     })
 
     it('returns no diff when a filter driver name in config is not valid UTF-8', async () => {
@@ -533,7 +594,8 @@ describe('CodeReviewUtils git diff with programs from the project or from config
             const diff = await CodeReviewUtils.getGitDiff(file, logging, [project])
 
             expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
-            expect(diff).to.include('+print(2)')
+            // The filter applies to the changed file, so it gets no working-tree diff
+            expect(diff).to.equal(null)
         } finally {
             delete process.env.GIT_CONFIG
         }
@@ -600,6 +662,123 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         expect(await CodeReviewUtils.getGitDiff(file, logging, [project])).to.equal(plainDiff(file))
     })
 
+    it('returns the same diff as plain git when the config has a filter key with no driver name', async () => {
+        const project = path.join(root, 'filter-no-name')
+        const file = makeRepo(project)
+        // Git reads no driver from filter.clean, so `filter=` selects no filter here
+        git(['config', 'filter.clean', 'cat'], project)
+        fs.writeFileSync(path.join(project, '.gitattributes'), '*.py filter=\n')
+
+        const expected = plainDiff(file)
+        expect(expected).to.include('+print(2)')
+        expect(await CodeReviewUtils.getGitDiff(file, logging, [project])).to.equal(expected)
+        expect([...(await CodeReviewUtils.getGitDiffNames(file, logging, [project]))]).to.deep.equal(['src/app.py'])
+    })
+
+    // A clean filter that drops the lines starting with DROP and marks that it ran. In src:
+    // same.k unchanged but with new times, edit.k edited, staged.k changed in the index,
+    // plain.py edited (no filter), nofilter.k edited with the filter attribute unset
+    // `markStale` gives same.k new times again; a plain git diff with the filter running refreshes them
+    const makeFilteredRepo = (
+        name: string,
+        where: string
+    ): { project: string; src: string; marker: string; markStale: () => void } => {
+        const project = path.join(root, name)
+        const src = path.join(project, 'src')
+        const marker = path.join(root, `${name}-ran`)
+        fs.mkdirSync(src, { recursive: true })
+        git(['init', '-q', '.'], project)
+        git(['config', 'filter.k.clean', `sh -c 'touch "${shPath(marker)}"; sed "/^DROP/d"'`], project)
+        const lines = where === 'macro' ? '[attr]keep filter=k\n*.k keep\n' : '*.k filter=k\n'
+        const attributes = `${lines}nofilter.k -filter\n`
+        if (where === 'repository') {
+            fs.writeFileSync(path.join(project, '.gitattributes'), attributes)
+        } else if (where === 'macro') {
+            fs.writeFileSync(path.join(project, '.git', 'info', 'attributes'), attributes)
+        } else {
+            const file = path.join(root, `${name}.gitattributes`)
+            fs.writeFileSync(file, attributes)
+            git(['config', '--file', globalConfig, 'core.attributesFile', file], root)
+        }
+        for (const file of ['same.k', 'edit.k', 'staged.k', 'nofilter.k']) {
+            fs.writeFileSync(path.join(src, file), 'a\nDROP 1\nb\n')
+        }
+        fs.writeFileSync(path.join(src, 'plain.py'), 'x = 1\n')
+        git(['add', '-A'], project)
+        git(['commit', '-q', '-m', 'init'], project)
+        let year = 2001
+        const markStale = () => {
+            const time = new Date(`${year++}-01-01T00:00:00Z`)
+            fs.utimesSync(path.join(src, 'same.k'), time, time)
+        }
+        fs.writeFileSync(path.join(src, 'edit.k'), 'a\nDROP 1\nb\nc\n')
+        fs.writeFileSync(path.join(src, 'staged.k'), 'a\nb\nstaged\n')
+        git(['add', 'src/staged.k'], project)
+        fs.writeFileSync(path.join(src, 'nofilter.k'), 'a\nDROP 1\nb\nd\n')
+        fs.writeFileSync(path.join(src, 'plain.py'), 'x = 2\n')
+        fs.rmSync(marker, { force: true })
+        return { project, src, marker, markStale }
+    }
+    const plainNames = (src: string, extra: string[]): string[] =>
+        git(['diff', '--name-only', ...extra, '--', `:(literal)${src}`], src)
+            .split('\n')
+            .filter(Boolean)
+
+    for (const [where, label] of [
+        ['repository', 'the .gitattributes file'],
+        ['macro', 'a macro attribute in the info/attributes file'],
+        ['global', 'the global attributes file'],
+    ]) {
+        it(`gives no working-tree diff for files a clean filter applies to through ${label}`, async () => {
+            const { project, src, marker, markStale } = makeFilteredRepo(`filtered-${where}`, where)
+            // Plain git, filter running: only the real changes, and edit.k without its DROP line
+            markStale()
+            expect(plainNames(src, [])).to.deep.equal(['src/edit.k', 'src/nofilter.k', 'src/plain.py'])
+            expect(git(['diff', '--', 'src/edit.k'], project)).to.not.include('DROP')
+            // The same unstaged diff with the filter turned off shows same.k, and edit.k's DROP line
+            const off = ['-c', 'filter.k.clean=', '-c', 'filter.k.required=false']
+            markStale()
+            expect(
+                git([...off, 'diff', '--name-only'], project)
+                    .split('\n')
+                    .filter(Boolean)
+            ).to.deep.equal(['src/edit.k', 'src/nofilter.k', 'src/plain.py', 'src/same.k'])
+            expect(git([...off, 'diff', '--', 'src/edit.k'], project)).to.include('+DROP 1')
+            const plainUnstaged = git(
+                [
+                    ...CodeReviewUtils.GIT_FIXED_OPTIONS,
+                    ...['diff', '--no-ext-diff', '--no-textconv', '--'],
+                    `:(literal)${path.join(src, 'nofilter.k')}`,
+                    `:(literal)${path.join(src, 'plain.py')}`,
+                ],
+                src
+            ).trim()
+            const plainStaged = git(
+                [
+                    ...CodeReviewUtils.GIT_FIXED_OPTIONS,
+                    ...['diff', '--staged', '--no-ext-diff', '--no-textconv', '--', `:(literal)${src}`],
+                ],
+                src
+            ).trim()
+            fs.rmSync(marker, { force: true })
+
+            markStale()
+            const folderDiff = await CodeReviewUtils.getGitDiff(src, logging, [project])
+            const names = await CodeReviewUtils.getGitDiffNames(src, logging, [project])
+            const editDiff = await CodeReviewUtils.getGitDiff(path.join(src, 'edit.k'), logging, [project])
+            const sameDiff = await CodeReviewUtils.getGitDiff(path.join(src, 'same.k'), logging, [project])
+            const stagedDiff = await CodeReviewUtils.getGitDiff(path.join(src, 'staged.k'), logging, [project])
+
+            expect(fs.existsSync(marker), 'the clean filter ran').to.equal(false)
+            expect(plainStaged).to.include('+staged')
+            expect(folderDiff).to.equal(`${plainUnstaged}\n\n${plainStaged}`)
+            expect([...names].sort()).to.deep.equal(['src/nofilter.k', 'src/plain.py', 'src/staged.k'])
+            expect(editDiff).to.equal(null)
+            expect(sameDiff).to.equal(null)
+            expect(stagedDiff).to.equal(plainStaged)
+        })
+    }
+
     // git diff writes the index when a file it compares has new times but the same
     // content, and writing the index starts the post-index-change hook. `markIndexStale`
     // gives the unchanged committed file src/same.py a new modified time, so the next
@@ -630,6 +809,13 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         fs.rmSync(marker, { force: true })
         return ran
     }
+    // The git version as major * 1000 + minor, e.g. 2054 for 2.54.x
+    const gitVersion = (): number => {
+        const version = git(['--version'], root).match(/(\d+)\.(\d+)/)
+        return version ? Number(version[1]) * 1000 + Number(version[2]) : 0
+    }
+    // Hooks defined in config (hook.<name>.*) start in git 2.54
+    const gitHasConfigHooks = (): boolean => gitVersion() >= 2054
     const expectNoHookRuns = async (project: string, same: string, marker: string, markIndexStale: () => void) => {
         const src = path.dirname(same)
         markIndexStale()
@@ -683,6 +869,9 @@ describe('CodeReviewUtils git diff with programs from the project or from config
     })
 
     it('runs no post-index-change hook that the repository or global config defines by name (git 2.54+)', async function () {
+        if (!gitHasConfigHooks()) {
+            this.skip()
+        }
         const { project, same, markIndexStale } = makeHookRepo('hook-config')
         const marker = path.join(root, 'hook-config-ran')
         const script = path.join(root, 'hook-config.sh')
@@ -691,31 +880,35 @@ describe('CodeReviewUtils git diff with programs from the project or from config
         git(['config', 'hook.mark.command', shPath(script)], project)
         git(['config', '--file', globalConfig, 'hook.Other.Name.event', 'post-index-change'], root)
         git(['config', '--file', globalConfig, 'hook.Other.Name.command', shPath(script)], root)
-        if (!plainDiffRunsHook(same, marker, markIndexStale)) {
-            // Older git has no hooks defined in config
-            this.skip()
-        }
+        expect(plainDiffRunsHook(same, marker, markIndexStale), 'plain git diff runs the hook').to.equal(true)
 
         await expectNoHookRuns(project, same, marker, markIndexStale)
     })
 
-    // hook.event (no name part) and [hook ""] both define the hook named ""; a name may hold spaces
+    // [hook ""] defines the hook named "", and so does hook.event (no name part) on git 2.54.x;
+    // a name may hold spaces
     for (const [label, name, keyPrefix] of [
         ['with no name part', 'noname', 'hook'],
         ['with an empty name', 'emptyname', 'hook.'],
         ['with spaces in its name', 'spaced', 'hook.my linter'],
     ]) {
         it(`runs no post-index-change hook that the config defines ${label} (git 2.54+)`, async function () {
+            if (!gitHasConfigHooks()) {
+                this.skip()
+            }
             const { project, same, markIndexStale } = makeHookRepo(`hook-${name}`)
             const marker = path.join(root, `hook-${name}-ran`)
             const script = path.join(root, `hook-${name}.sh`)
             fs.writeFileSync(script, markerHook(marker), { mode: 0o755 })
             git(['config', '--file', globalConfig, `${keyPrefix}.event`, 'post-index-change'], root)
             git(['config', '--file', globalConfig, `${keyPrefix}.command`, shPath(script)], root)
-            if (!plainDiffRunsHook(same, marker, markIndexStale)) {
-                // Older git has no hooks defined in config
-                this.skip()
-            }
+            // Only git 2.54.x reads hook.event (no name part) as a hook; git 2.55 skips
+            // hook.<key> keys with no name part (git/git commit b9a4c9ad247a)
+            const plainRuns = keyPrefix !== 'hook' || gitVersion() < 2055
+            expect(
+                plainDiffRunsHook(same, marker, markIndexStale),
+                plainRuns ? 'plain git diff runs the hook' : 'plain git diff ignores hook.event'
+            ).to.equal(plainRuns)
 
             await expectNoHookRuns(project, same, marker, markIndexStale)
         })
