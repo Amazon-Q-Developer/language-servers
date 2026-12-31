@@ -205,7 +205,7 @@ describe('CodeReviewUtils', () => {
                 '-z',
                 '--name-only',
                 '--get-regexp',
-                '^(filter|hook)\\.',
+                '^(filter|hook|protocol)\\.',
             ])
             expect((execFileStub.firstCall.args[2] as any).encoding).to.equal('buffer')
             expect(options.encoding).to.equal('utf8')
@@ -216,7 +216,8 @@ describe('CodeReviewUtils', () => {
             // this process's environment; this runs on every platform.
             for (const call of execFileStub.getCalls()) {
                 const env = (call.args[2] as any).env
-                expect(env.GIT_ALLOW_PROTOCOL).to.equal('')
+                // GIT_ALLOW_PROTOCOL would make git ignore the protocol.* options
+                expect(Object.keys(env).filter(key => key.toUpperCase() === 'GIT_ALLOW_PROTOCOL')).to.deep.equal([])
                 expect(env.GIT_NO_LAZY_FETCH).to.equal('1')
                 // Windows keeps the name as `Path`
                 const pathKey = Object.keys(env).find(key => key.toUpperCase() === 'PATH')
@@ -255,7 +256,9 @@ describe('CodeReviewUtils', () => {
                             ? 'filter.lfs.clean\0filter.lfs.process\0filter.a.b.smudge\0' +
                                   'filter..clean\0filter.clean\0filter.my filtré.clean\0' +
                                   'hook.jobs\0hook.event\0hook..command\0hook.mark.event\0hook.mark.command\0' +
-                                  'hook.Up.Date.event\0hook.my linter.event\0'
+                                  'hook.Up.Date.event\0hook.my linter.event\0' +
+                                  'protocol.allow\0protocol.ssh.allow\0protocol.My Helper.allow\0' +
+                                  'protocol..allow\0protocol.version\0'
                             : 'ok',
                         ''
                     )
@@ -271,7 +274,7 @@ describe('CodeReviewUtils', () => {
                 ...['-c', `core.hooksPath=${file}`],
                 ...['-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false'],
                 ...['-c', 'filter.a.b.clean=', '-c', 'filter.a.b.process=', '-c', 'filter.a.b.required=false'],
-                // filter..clean and filter.clean both name the driver ""
+                // filter..clean names the driver ""; git reads no driver from filter.clean
                 ...['-c', 'filter..clean=', '-c', 'filter..process=', '-c', 'filter..required=false'],
                 ...[
                     '-c',
@@ -284,9 +287,149 @@ describe('CodeReviewUtils', () => {
                 // hook.jobs, hook.event and hook..command all name the hook ""
                 ...['-c', 'hook..enabled=false', '-c', 'hook.mark.enabled=false'],
                 ...['-c', 'hook.Up.Date.enabled=false', '-c', 'hook.my linter.enabled=false'],
+                // protocol.allow, protocol..allow and protocol.version all name the protocol ""
+                ...['-c', 'protocol..allow=never', '-c', 'protocol.ssh.allow=never'],
+                ...['-c', 'protocol.My Helper.allow=never'],
                 'diff',
             ])
         })
+
+        // A git stand-in: answers the config read, the name-only diff and check-attr
+        // from `replies`, records each call's arguments and stdin, and returns `reply`
+        // for the command itself
+        const stubFilteredRepo = (replies: { config: string; names: string; attributes: string | Buffer | Error }) => {
+            const inputs: string[] = []
+            const stub = sandbox
+                .stub(childProcess, 'execFile')
+                .callsFake((file: any, args: any, options: any, callback: any) => {
+                    if (args.includes('config')) {
+                        callback(null, Buffer.from(replies.config), '')
+                    } else if (args.includes('-z') && args.includes('diff')) {
+                        callback(null, Buffer.from(replies.names), '')
+                    } else if (args.includes('check-attr')) {
+                        const { attributes } = replies
+                        if (attributes instanceof Error) {
+                            callback(attributes, Buffer.alloc(0), '')
+                        } else {
+                            callback(null, Buffer.from(attributes), '')
+                        }
+                    } else {
+                        callback(null, 'command output', '')
+                    }
+                    return { stdin: { on: () => {}, end: (input: string) => inputs.push(input) } } as any
+                })
+            return { stub, inputs }
+        }
+        const lit = ':(literal)/repo/src'
+        const command = ['diff', '--no-ext-diff', '--', lit]
+
+        it('leaves out of a working-tree diff the files that a configured filter driver applies to', async () => {
+            const { stub, inputs } = stubFilteredRepo({
+                config: 'filter.lfs.clean\0filter.lfs.smudge\0filter.unset.clean\0',
+                names: 'a.bin\0b.py\0sub dir/c.bin\0d.txt\0e.py\0',
+                attributes:
+                    'a.bin\0filter\0lfs\0b.py\0filter\0unspecified\0sub dir/c.bin\0filter\0lfs\0' +
+                    'd.txt\0filter\0unset\0e.py\0filter\0other\0',
+            })
+
+            const result = await CodeReviewUtils.executeGitCommand(
+                command,
+                '/repo/src',
+                'unstaged',
+                mockLogging,
+                [],
+                lit
+            )
+
+            expect(result).to.equal('command output')
+            expect(stub.callCount).to.equal(4)
+            const offOptions = [
+                ...['-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false'],
+                ...['-c', 'filter.unset.clean=', '-c', 'filter.unset.process=', '-c', 'filter.unset.required=false'],
+            ]
+            const fixed = (call: sinon.SinonSpyCall) => [
+                ...CodeReviewUtils.GIT_FIXED_OPTIONS,
+                '-c',
+                `core.hooksPath=${call.args[0]}`,
+            ]
+            const [listCall, attrCall, commandCall] = [stub.getCall(1), stub.getCall(2), stub.getCall(3)]
+            expect(listCall.args[1]).to.deep.equal([
+                ...fixed(listCall),
+                ...offOptions,
+                ...['diff', '--relative', '--name-only', '-z', '--ignore-submodules=dirty', '--submodule=short'],
+                ...['--', lit],
+            ])
+            expect(attrCall.args[1]).to.deep.equal([
+                ...fixed(attrCall),
+                ...offOptions,
+                ...['check-attr', '-z', '--stdin', 'filter'],
+            ])
+            expect(inputs[2]).to.equal('a.bin\0b.py\0sub dir/c.bin\0d.txt\0e.py\0')
+            // `unset` names a configured driver here, so d.txt is left out too; `other` names none
+            expect(commandCall.args[1]).to.deep.equal([
+                ...fixed(commandCall),
+                ...offOptions,
+                ...command,
+                ':(exclude,literal)a.bin',
+                ':(exclude,literal)sub dir/c.bin',
+                ':(exclude,literal)d.txt',
+            ])
+            for (const call of [listCall, attrCall]) {
+                expect((call.args[2] as any).cwd).to.equal('/repo/src')
+            }
+        })
+
+        it('reads no filter driver from filter keys with no name part, as git does', async () => {
+            const { stub } = stubFilteredRepo({ config: 'filter.clean\0filter.smudge\0', names: '', attributes: '' })
+
+            await CodeReviewUtils.executeGitCommand(command, '/repo/src', 'unstaged', mockLogging, [], lit)
+
+            // config read, then the command with no filter options and nothing looked up
+            expect(stub.callCount).to.equal(2)
+            const file = stub.secondCall.args[0] as unknown as string
+            expect(stub.secondCall.args[1]).to.deep.equal([
+                ...CodeReviewUtils.GIT_FIXED_OPTIONS,
+                ...['-c', `core.hooksPath=${file}`],
+                ...command,
+            ])
+        })
+
+        it('runs the working-tree diff unchanged when no filtered file changed', async () => {
+            const { stub } = stubFilteredRepo({ config: 'filter.lfs.clean\0', names: '', attributes: '' })
+
+            await CodeReviewUtils.executeGitCommand(command, '/repo/src', 'unstaged', mockLogging, [], lit)
+
+            // config read, name-only diff, then the command with nothing left out
+            expect(stub.callCount).to.equal(3)
+            expect((stub.thirdCall.args[1] as unknown as string[]).slice(-command.length)).to.deep.equal(command)
+        })
+
+        for (const [label, attributes] of [
+            ['git check-attr fails', Object.assign(new Error('check-attr failed'), { code: 128 })],
+            ['the attribute listing has fewer entries than files', 'a.bin\0filter\0lfs\0'],
+            ['the attribute listing names another file', 'a.bin\0filter\0lfs\0x.py\0filter\0lfs\0'],
+            [
+                'the attribute listing is not UTF-8',
+                Buffer.from([...Buffer.from('a.bin\0filter\0lfs\0b'), 0xff, ...Buffer.from('.py\0filter\0x\0')]),
+            ],
+        ] as const) {
+            it(`gives no working-tree diff when ${label}`, async () => {
+                const { stub } = stubFilteredRepo({
+                    config: 'filter.lfs.clean\0',
+                    names: 'a.bin\0b.py\0',
+                    attributes,
+                })
+
+                expect(
+                    await CodeReviewUtils.executeGitCommand(command, '/repo/src', 'unstaged', mockLogging, [], lit)
+                ).to.equal('')
+                expect(stub.callCount).to.equal(3)
+                sinon.assert.calledWith(
+                    mockLogging.warn,
+                    sinon.match(str => str.includes('filter attributes of /repo/src could not be read'))
+                )
+            })
+        }
 
         it('starts git again after looking it up once more when the git found before is gone', async () => {
             let starts = 0
@@ -344,8 +487,15 @@ describe('CodeReviewUtils', () => {
             })
         }
 
-        it('passes no GIT_CONFIG to git, in any letter case, and keeps the other git variables', async () => {
-            const keys = ['GIT_CONFIG', 'Git_Config', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_COUNT']
+        it('passes no GIT_CONFIG or GIT_ALLOW_PROTOCOL to git, in any letter case, and keeps the other git variables', async () => {
+            const keys = [
+                'GIT_CONFIG',
+                'Git_Config',
+                'GIT_CONFIG_GLOBAL',
+                'GIT_CONFIG_COUNT',
+                'GIT_ALLOW_PROTOCOL',
+                'Git_Allow_Protocol',
+            ]
             const savedEnv: Record<string, string | undefined> = {}
             for (const key of keys) {
                 savedEnv[key] = process.env[key]
@@ -354,6 +504,8 @@ describe('CodeReviewUtils', () => {
             process.env.Git_Config = '/elsewhere/b.cfg'
             process.env.GIT_CONFIG_GLOBAL = '/elsewhere/global.cfg'
             process.env.GIT_CONFIG_COUNT = '0'
+            process.env.GIT_ALLOW_PROTOCOL = ''
+            process.env.Git_Allow_Protocol = 'file'
             try {
                 const execFileStub = sandbox
                     .stub(childProcess, 'execFile')
@@ -367,7 +519,9 @@ describe('CodeReviewUtils', () => {
                 expect(execFileStub.callCount).to.equal(2)
                 for (const call of execFileStub.getCalls()) {
                     const env = (call.args[2] as any).env
-                    expect(Object.keys(env).filter(key => key.toUpperCase() === 'GIT_CONFIG')).to.deep.equal([])
+                    expect(
+                        Object.keys(env).filter(key => ['GIT_CONFIG', 'GIT_ALLOW_PROTOCOL'].includes(key.toUpperCase()))
+                    ).to.deep.equal([])
                     expect(env.GIT_CONFIG_GLOBAL).to.equal('/elsewhere/global.cfg')
                     expect(env.GIT_CONFIG_COUNT).to.equal('0')
                 }
@@ -476,7 +630,8 @@ describe('CodeReviewUtils', () => {
                 '/repo/src',
                 'unstaged',
                 mockLogging,
-                []
+                [],
+                ':(literal)/repo/src/app.ts'
             )
             sinon.assert.calledWithExactly(
                 executeGitCommandStub,
@@ -513,7 +668,8 @@ describe('CodeReviewUtils', () => {
                 '/repo/src',
                 'unstaged name only',
                 mockLogging,
-                []
+                [],
+                ':(literal)/repo/src/app.ts'
             )
             sinon.assert.calledWithExactly(
                 executeGitCommandStub,
