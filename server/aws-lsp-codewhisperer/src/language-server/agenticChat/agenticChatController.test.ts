@@ -5247,6 +5247,33 @@ ${' '.repeat(8)}}
                 sinon.assert.notCalled(mockSession.addApprovedPath)
             })
 
+            it('describes a folder inside the workspace that asks without the outside-the-workspace wording', async () => {
+                ;(ListDirectory.prototype.requiresAcceptance as sinon.SinonStub).resolves({
+                    requiresAcceptance: true,
+                    acceptanceReason: 'exactApprovalPath',
+                    canonicalPaths: [tmpDir],
+                    checkedTargets: [{ path: tmpDir, state: 'unverified' }],
+                })
+                ;(testFeatures.agent.getBuiltInToolNames as sinon.SinonStub).returns(['listDirectory'])
+                runToolStub.resolves('')
+                const chatResultStream = createChatResultStream()
+
+                await chatController.processToolUses(
+                    [{ toolUseId: 'list-id', name: 'listDirectory', input: { path: tmpDir }, stop: true }],
+                    chatResultStream as any,
+                    mockSession,
+                    'tabId',
+                    mockCancellationToken
+                )
+
+                const prompt = chatResultStream.writeResultBlock
+                    .getCalls()
+                    .map(call => call.args[0])
+                    .find(result => result.header?.body?.startsWith('#### Allow read-only tools'))
+                assert.strictEqual(prompt.header.body, '#### Allow read-only tools')
+                assert.ok(prompt.body.startsWith('I need permission to list directories.\n'), prompt.body)
+            })
+
             describe('executeBash', () => {
                 const processExecuteBash = (cwd: string) =>
                     chatController.processToolUses(

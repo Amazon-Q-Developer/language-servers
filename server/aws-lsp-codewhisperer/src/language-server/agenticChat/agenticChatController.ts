@@ -3631,9 +3631,10 @@ export class AgenticChatController implements ChatHandlers {
                     validatePathExists(readFilePath)
 
                     this.#debug(`Processing ${toolUse.name} for path: ${readFilePath}`)
-                    body = builtInPermission
-                        ? `I need permission to list directories.\n\`${readFilePath}\``
-                        : `I need permission to list directories outside the workspace.\n\`${readFilePath}\``
+                    body =
+                        builtInPermission || isInWorkspacePath
+                            ? `I need permission to list directories.\n\`${readFilePath}\``
+                            : `I need permission to list directories outside the workspace.\n\`${readFilePath}\``
                 }
                 break
             }

@@ -81,11 +81,11 @@ export class FsRead {
             checkedTargets.push(target)
             if (validation.requiresAcceptance) required.push(validation)
         }
-        // One prompt covers every path, so it shows each distinct warning. The shared-file
-        // wording applies only when that is why every path needs approval.
+        // One prompt covers every path, so it shows each distinct warning. The inside-the-workspace
+        // wording applies only when every path that needs approval is inside the workspace.
         const warnings = [...new Set(required.map(validation => validation.warning).filter(Boolean))]
         const acceptanceReason =
-            required.length > 0 && required.every(validation => validation.acceptanceReason === 'multiplyLinkedFile')
+            required.length > 0 && required.every(validation => validation.acceptanceReason !== undefined)
                 ? required[0].acceptanceReason
                 : undefined
         return {

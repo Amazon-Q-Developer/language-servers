@@ -7,6 +7,7 @@ import {
     hasAdditionalHardLinks,
     isPathApproved,
     isRegularFile,
+    needsExactApproval,
     requiresPathAcceptance,
     resolveSymlinkAwarePath,
 } from './toolShared'
@@ -16,6 +17,8 @@ import * as workspaceUtilsModule from '@aws/lsp-core/out/util/workspaceUtils'
 import { TestFeatures, createCheckedFileOperations } from '@aws/language-server-runtimes/testing'
 import { ChatSessionService } from '../../chat/chatSessionService'
 import { Context } from 'mocha'
+import { URI } from 'vscode-uri'
+import { withCheckedFileOperations } from './checkedFileFixtures.test'
 
 // Re-export isSensitivePath for testing via the module's internal function
 // We test it indirectly through requiresPathAcceptance
@@ -880,37 +883,22 @@ describe('toolShared', () => {
             )
         })
 
-        it('should NOT block in-workspace .env file', async () => {
-            const filePath = '/workspace/folder1/.env'
-            isInWorkspaceStub.returns(true)
+        // .env files ask inside the workspace too, unless that exact file is approved
+        for (const filePath of ['/workspace/folder1/.env', '/workspace/folder1/.env.local']) {
+            it(`asks for in-workspace ${path.basename(filePath)}, with the inside-the-workspace wording`, async () => {
+                isInWorkspaceStub.returns(true)
 
-            const result = await requiresPathAcceptance(
-                filePath,
-                'testTool',
-                mockWorkspace,
-                mockLogging as unknown as Features['logging']
-            )
+                const result = await requiresPathAcceptance(
+                    filePath,
+                    'testTool',
+                    mockWorkspace,
+                    mockLogging as unknown as Features['logging']
+                )
 
-            assert.strictEqual(result.requiresAcceptance, false, 'In-workspace .env file should not require acceptance')
-        })
-
-        it('should NOT block in-workspace .env.local file', async () => {
-            const filePath = '/workspace/folder1/.env.local'
-            isInWorkspaceStub.returns(true)
-
-            const result = await requiresPathAcceptance(
-                filePath,
-                'testTool',
-                mockWorkspace,
-                mockLogging as unknown as Features['logging']
-            )
-
-            assert.strictEqual(
-                result.requiresAcceptance,
-                false,
-                'In-workspace .env.local file should not require acceptance'
-            )
-        })
+                assert.strictEqual(result.requiresAcceptance, true)
+                assert.strictEqual(result.acceptanceReason, 'exactApprovalPath')
+            })
+        }
 
         // ====================================================================
         // Path canonicalization through the filesystem: when a workspace path
@@ -1348,5 +1336,403 @@ describe('resolveSymlinkAwarePath applies ".." where the file system does (real 
             await resolveSymlinkAwarePath(`${root}/ws/missing/../new.txt`),
             path.join(root, 'ws', 'new.txt')
         )
+    })
+})
+
+describe('account, shell and hook setup files inside the workspace (real filesystem)', function () {
+    let root: string
+    let ws: string
+
+    const logging = {
+        info: () => {},
+        warn: () => {},
+        error: () => {},
+        log: () => {},
+        debug: () => {},
+    } as unknown as Features['logging']
+
+    const workspaceOf = (folder: string): Features['workspace'] =>
+        ({
+            getAllWorkspaceFolders: () => [{ uri: URI.file(folder).toString(), name: 'ws' }],
+            fs: withCheckedFileOperations({} as Features['workspace']['fs']),
+        }) as unknown as Features['workspace']
+
+    // The options fsRead and fsWrite pass
+    const checkRead = (filePath: string, approvedPaths?: Map<string, Set<string>>) =>
+        requiresPathAcceptance(filePath, 'fsRead', workspaceOf(ws), logging, approvedPaths, {
+            flagMultiplyLinkedFiles: 'read',
+        })
+    const checkWrite = (filePath: string, approvedPaths?: Map<string, Set<string>>) =>
+        requiresPathAcceptance(filePath, 'fsWrite', workspaceOf(ws), logging, approvedPaths, {
+            flagMultiplyLinkedFiles: 'modify',
+            flagConfigFiles: true,
+        })
+    const checkList = (folderPath: string) =>
+        requiresPathAcceptance(folderPath, 'listDirectory', workspaceOf(ws), logging)
+
+    const inWs = (relativePath: string) => path.join(ws, ...relativePath.split('/'))
+    const make = (relativePath: string, text = 'synthetic fixture only\n') => {
+        const filePath = inWs(relativePath)
+        fs.mkdirSync(path.dirname(filePath), { recursive: true })
+        fs.writeFileSync(filePath, text)
+        return filePath
+    }
+
+    beforeEach(function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+        root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ts-setup-')))
+        // The workspace folder plays the user's home folder opened as a workspace
+        ws = path.join(root, 'home')
+        fs.mkdirSync(ws)
+    })
+
+    afterEach(() => {
+        if (root) {
+            fs.rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    for (const relativePath of [
+        '.ssh/id_ed25519',
+        '.ssh/config',
+        '.aws/credentials',
+        '.aws/config',
+        '.git-credentials',
+        '.netrc',
+        '.env',
+        '.env.local',
+        'services/api/.env',
+        '.kube/config',
+        '.docker/config.json',
+        '.config/gcloud/credentials.db',
+        '.config/gh/hosts.yml',
+    ]) {
+        it(`asks to read ${relativePath} inside the workspace`, async () => {
+            const filePath = make(relativePath)
+
+            const result = await checkRead(filePath)
+
+            assert.strictEqual(result.requiresAcceptance, true)
+            assert.strictEqual(result.acceptanceReason, 'exactApprovalPath')
+            assert.deepStrictEqual(result.canonicalPaths, [filePath])
+        })
+    }
+
+    it('needs an approval of the exact path for the GitHub CLI login file', () => {
+        for (const filePath of [
+            '/home/me/.config/gh/hosts.yml',
+            'C:\\Users\\me\\.config\\gh\\hosts.yml',
+            'C:\\Users\\me\\AppData\\Roaming\\GitHub CLI\\hosts.yml',
+            '/Users/me/.CONFIG/GH/HOSTS.YML',
+        ]) {
+            assert.strictEqual(needsExactApproval(filePath), true, filePath)
+        }
+        for (const filePath of ['/home/me/.config/gh/config.yml', '/home/me/docs/gh/hosts.yml']) {
+            assert.strictEqual(needsExactApproval(filePath), false, filePath)
+        }
+    })
+
+    it('reads such a file with no prompt once that exact file is approved', async () => {
+        const filePath = make('.aws/credentials')
+
+        const result = await checkRead(filePath, new Map([['fsRead', new Set([filePath])]]))
+
+        assert.strictEqual(result.requiresAcceptance, false)
+    })
+
+    it('still asks to read such a file when only a folder above it is approved', async () => {
+        const filePath = make('.aws/credentials')
+
+        for (const approved of [ws, path.join(ws, '.aws')]) {
+            const result = await checkRead(filePath, new Map([['fsRead', new Set([approved])]]))
+            assert.strictEqual(result.requiresAcceptance, true, approved)
+        }
+    })
+
+    it('asks to read such a file through a link in the workspace', async () => {
+        make('.ssh/id_ed25519')
+        const link = inWs('notes/key.txt')
+        fs.mkdirSync(path.dirname(link))
+        fs.symlinkSync(inWs('.ssh/id_ed25519'), link)
+
+        const result = await checkRead(link)
+
+        assert.strictEqual(result.requiresAcceptance, true)
+        assert.deepStrictEqual(result.canonicalPaths, [inWs('.ssh/id_ed25519')])
+    })
+
+    it('asks to list such a folder inside the workspace', async () => {
+        make('.ssh/id_ed25519')
+
+        const result = await checkList(inWs('.ssh'))
+
+        assert.strictEqual(result.requiresAcceptance, true)
+        assert.strictEqual(result.acceptanceReason, 'exactApprovalPath')
+    })
+
+    for (const relativePath of [
+        '.gitconfig',
+        '.config/git/config',
+        '.config/git/attributes',
+        '.config/git/ignore',
+        '.bashrc',
+        '.bash_profile',
+        '.bash_login',
+        '.profile',
+        '.zshrc',
+        '.zshenv',
+        '.zprofile',
+        '.zlogin',
+        '.ssh/authorized_keys',
+        '.ssh/rc',
+        '.gitconfig.local',
+        '.gitconfig-work',
+        '.bash_logout',
+        '.zlogout',
+        '.config/fish/config.fish',
+        '.config/fish/conf.d/path.fish',
+        '.config/powershell/Microsoft.PowerShell_profile.ps1',
+        'Documents/PowerShell/Microsoft.PowerShell_profile.ps1',
+        'Documents/PowerShell/profile.ps1',
+        'Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1',
+        'OneDrive/Documents/PowerShell/Microsoft.VSCode_profile.ps1',
+        '.husky/pre-commit',
+        '.husky/_/h',
+        'packages/web/.husky/pre-push',
+    ]) {
+        it(`asks to modify ${relativePath} inside the workspace`, async () => {
+            const result = await checkWrite(inWs(relativePath))
+
+            assert.strictEqual(result.requiresAcceptance, true)
+            assert.ok(result.acceptanceReason !== undefined, 'the prompt describes a file inside the workspace')
+        })
+    }
+
+    it('describes a shell startup file as shell configuration', async () => {
+        const result = await checkWrite(inWs('.bashrc'))
+
+        assert.strictEqual(result.warning, 'This file is part of the Amazon Q, editor, Git, or shell configuration.')
+    })
+
+    it('modifies such a file with no prompt once that exact file is approved', async () => {
+        const filePath = inWs('.bashrc')
+
+        const result = await checkWrite(filePath, new Map([['fsWrite', new Set([filePath])]]))
+
+        assert.strictEqual(result.requiresAcceptance, false)
+    })
+
+    describe('the hooks folder that core.hooksPath names', () => {
+        const gitConfig = (text: string, gitDir = '.git') => make(`${gitDir}/config`, text)
+
+        for (const [label, config] of [
+            ['a relative folder', () => '[core]\n\thooksPath = tools/hooks\n'],
+            ['a quoted value in any case', () => '[CORE]\n\tHooksPath = "tools/hooks" ; set up by the team\n'],
+            ['an entry on the section line', () => '[core] hookspath=tools/hooks\n'],
+            ['a value with a line continuation', () => '[core]\n\thooksPath = tools/\\\nhooks\n'],
+            ['the last of several values', () => '[core]\n\thooksPath = other\n[core]\n\thooksPath = tools/hooks\n'],
+            ['Windows line endings', () => '[core]\r\n\thooksPath = tools/hooks\r\n'],
+            ['an absolute folder', () => `[core]\n\thooksPath = ${inWs('tools/hooks')}\n`],
+        ] as const) {
+            it(`asks to modify a hook in ${label}`, async () => {
+                gitConfig(config())
+
+                const result = await checkWrite(inWs('tools/hooks/pre-commit'))
+
+                assert.strictEqual(result.requiresAcceptance, true)
+                assert.strictEqual(result.acceptanceReason, 'configFile')
+            })
+        }
+
+        it('asks to modify a hook in a quoted folder name that holds # and ;', async () => {
+            gitConfig('[core]\n\thooksPath = "#hooks;x" # set up by the team\n')
+
+            const result = await checkWrite(inWs('#hooks;x/pre-commit'))
+
+            assert.strictEqual(result.requiresAcceptance, true)
+        })
+
+        it('asks to modify a hook in a folder named from the home folder', async () => {
+            const home = path.join(root, 'user-home')
+            const homeStub = sinon.stub(os, 'homedir').returns(home)
+            try {
+                ws = home
+                fs.mkdirSync(ws)
+                gitConfig('[core]\n\thooksPath = ~/hooks\n')
+
+                const result = await checkWrite(inWs('hooks/pre-commit'))
+
+                assert.strictEqual(result.requiresAcceptance, true)
+            } finally {
+                homeStub.restore()
+            }
+        })
+
+        describe("the user's own Git config files", () => {
+            let homeStub: sinon.SinonStub
+            beforeEach(() => {
+                // The workspace folder is the home folder
+                homeStub = sinon.stub(os, 'homedir').returns(ws)
+            })
+            afterEach(() => homeStub.restore())
+
+            for (const configFile of ['.gitconfig', '.config/git/config']) {
+                it(`asks to modify a hook in the folder that ${configFile} names`, async () => {
+                    make(configFile, '[core]\n\thooksPath = ~/.hooks\n')
+
+                    const result = await checkWrite(inWs('.hooks/pre-commit'))
+
+                    assert.strictEqual(result.requiresAcceptance, true)
+                    assert.strictEqual(result.acceptanceReason, 'configFile')
+                })
+            }
+
+            it('takes the value of .gitconfig over the one in .config/git/config', async () => {
+                make('.config/git/config', '[core]\n\thooksPath = ~/old-hooks\n')
+                make('.gitconfig', '[core]\n\thooksPath = ~/.hooks\n')
+
+                assert.strictEqual((await checkWrite(inWs('.hooks/pre-commit'))).requiresAcceptance, true)
+                assert.strictEqual((await checkWrite(inWs('old-hooks/pre-commit'))).requiresAcceptance, false)
+            })
+
+            it('asks for that folder next to a repository with its own hooks folder', async () => {
+                make('.gitconfig', '[core]\n\thooksPath = ~/.hooks\n')
+                gitConfig('[core]\n\thooksPath = tools/hooks\n')
+
+                assert.strictEqual((await checkWrite(inWs('.hooks/pre-commit'))).requiresAcceptance, true)
+                assert.strictEqual((await checkWrite(inWs('tools/hooks/pre-commit'))).requiresAcceptance, true)
+            })
+
+            it('reads them only when they are inside the workspace', async () => {
+                const home = path.join(root, 'outside-home')
+                homeStub.returns(home)
+                fs.mkdirSync(home)
+                fs.writeFileSync(path.join(home, '.gitconfig'), `[core]\n\thooksPath = ${inWs('hooks')}\n`)
+
+                assert.strictEqual((await checkWrite(inWs('hooks/pre-commit'))).requiresAcceptance, false)
+            })
+        })
+
+        it('reads no Git config file larger than 1 MiB', async () => {
+            const padding = `# ${'x'.repeat(1022)}\n`.repeat(1024)
+            gitConfig(`[core]\n\thooksPath = tools/hooks\n${padding}`)
+            assert.ok(fs.statSync(inWs('.git/config')).size > 1024 * 1024)
+
+            assert.strictEqual((await checkWrite(inWs('tools/hooks/pre-commit'))).requiresAcceptance, false)
+
+            gitConfig(`[core]\n\thooksPath = tools/hooks\n${padding.slice(0, 1024 * 1024 - 64)}`)
+            assert.strictEqual((await checkWrite(inWs('tools/hooks/pre-commit'))).requiresAcceptance, true)
+        })
+
+        it('asks to modify a hook when the workspace is a worktree whose .git file names its Git folder', async () => {
+            const commonDir = path.join(root, 'main-repo', '.git')
+            const gitDir = path.join(commonDir, 'worktrees', 'ws')
+            fs.mkdirSync(gitDir, { recursive: true })
+            fs.writeFileSync(path.join(gitDir, 'commondir'), '../..\n')
+            fs.writeFileSync(path.join(commonDir, 'config'), '[core]\n\thooksPath = tools/hooks\n')
+            fs.writeFileSync(inWs('.git'), `gitdir: ${gitDir}\n`)
+
+            const result = await checkWrite(inWs('tools/hooks/pre-commit'))
+
+            assert.strictEqual(result.requiresAcceptance, true)
+        })
+
+        it('asks to modify the file a link in the hooks folder points to', async () => {
+            gitConfig('[core]\n\thooksPath = tools/hooks\n')
+            make('scripts/check.sh')
+            fs.mkdirSync(inWs('tools/hooks'), { recursive: true })
+            fs.symlinkSync(inWs('scripts/check.sh'), inWs('tools/hooks/pre-commit'))
+
+            const result = await checkWrite(inWs('scripts/check.sh'))
+
+            assert.strictEqual(result.requiresAcceptance, true)
+        })
+
+        for (const [label, config] of [
+            ['another folder', '[core]\n\thooksPath = tools/hooks\n'],
+            ['a subsection of core', '[core "x"]\n\thooksPath = tools/other\n'],
+            ['a commented-out entry', '[core]\n\t# hooksPath = tools/other\n'],
+            ['another section', '[alias]\n\thooksPath = tools/other\n'],
+            [
+                'a folder in an earlier value only',
+                '[core]\n\thooksPath = tools/other\n[core]\n\thooksPath = tools/hooks\n',
+            ],
+        ]) {
+            it(`modifies files with no prompt when core.hooksPath names ${label}`, async () => {
+                gitConfig(config)
+
+                const result = await checkWrite(inWs('tools/other/build.sh'))
+
+                assert.strictEqual(result.requiresAcceptance, false)
+            })
+        }
+
+        it('modifies files with no prompt when the Git config file is not a regular file', async () => {
+            fs.mkdirSync(inWs('.git/config'), { recursive: true })
+
+            const result = await checkWrite(inWs('tools/hooks/pre-commit'))
+
+            assert.strictEqual(result.requiresAcceptance, false)
+        })
+
+        it('does not wait on a Git config file that is a named pipe', async function () {
+            this.timeout(5000)
+            fs.mkdirSync(inWs('.git'))
+            try {
+                // eslint-disable-next-line @typescript-eslint/no-require-imports
+                require('child_process').execFileSync('mkfifo', [inWs('.git/config')])
+            } catch {
+                this.skip()
+            }
+
+            const result = await checkWrite(inWs('tools/hooks/pre-commit'))
+
+            assert.strictEqual(result.requiresAcceptance, false)
+        })
+
+        it('modifies files with no prompt when core.hooksPath names a large folder outside the workspace', async () => {
+            const outside = path.join(root, 'shared-hooks')
+            for (let i = 0; i <= 2000; i++) {
+                fs.mkdirSync(path.join(outside, `d${i}`), { recursive: true })
+            }
+            gitConfig(`[core]\n\thooksPath = ${outside}\n`)
+
+            const result = await checkWrite(inWs('src/app.ts'))
+
+            assert.strictEqual(result.requiresAcceptance, false)
+        })
+    })
+
+    for (const relativePath of [
+        'src/app.ts',
+        'README.md',
+        'package.json',
+        '.gitignore',
+        '.github/workflows/ci.yml',
+        'src/credentials/auth.ts',
+        'docs/bashrc.md',
+        'config/git/settings.json',
+        'tools/hooks/pre-commit',
+        'husky/notes.md',
+        '.envrc.md',
+        'docs/gitconfig.md',
+        'config/fish/notes.md',
+        'scripts/powershell/profile.ps1',
+        'Documents/PowerShell/build.ps1',
+    ]) {
+        it(`reads and modifies ${relativePath} with no prompt`, async () => {
+            const filePath = make(relativePath)
+
+            assert.strictEqual((await checkRead(filePath)).requiresAcceptance, false)
+            assert.strictEqual((await checkWrite(filePath)).requiresAcceptance, false)
+        })
+    }
+
+    it('lists the workspace folder with no prompt', async () => {
+        make('.ssh/id_ed25519')
+
+        assert.strictEqual((await checkList(ws)).requiresAcceptance, false)
     })
 })

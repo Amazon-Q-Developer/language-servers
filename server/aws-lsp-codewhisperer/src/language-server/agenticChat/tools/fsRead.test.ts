@@ -248,6 +248,16 @@ describe('FsRead Tool', () => {
             await fs.link(replacement, filePath)
             assert.equal((await readAgain()).requiresAcceptance, true)
         })
+
+        it('keeps the inside-the-workspace wording when every path that asks is in the workspace', async () => {
+            const envFile = path.join(workspaceDir, '.env')
+            await fs.writeFile(envFile, 'synthetic fixture only')
+
+            const result = await makeFsRead().requiresAcceptance({ paths: [envFile, await sharedFile('a.txt')] })
+
+            assert.equal(result.requiresAcceptance, true)
+            assert.equal(result.acceptanceReason, 'exactApprovalPath')
+        })
     })
 
     it('does not ask again for paths the user already approved in a multi-path read', async () => {
