@@ -6,14 +6,28 @@ import {
     outOfWorkspaceWarningmessage,
     credentialFileWarningMessage,
     binaryFileWarningMessage,
+    destructiveCommandWarningMessage,
+    mutateCommandWarningMessage,
     CommandCategory,
     splitCommandWords,
     commandWordChangesWhenSplit,
     hasProgramInCwd,
     hasSegmentWindowsTrims,
     isDriveRelative,
+    findProgramOnPath,
+    runsProgramFromFolders,
+    isCoveredByApprovedCwd,
+    needsOwnApproval,
+    hasShortNameSegment,
+    isSameOrAboveOnDisk,
+    windowsSystemPrograms,
+    isPlainCommandName,
+    splitWindowsPath,
+    sharedDataFolders,
+    shortNameHidesProtectedPath,
 } from './executeBash'
 import { multiplyLinkedFileWarning } from './toolShared'
+import * as toolShared from './toolShared'
 import { TestFeatures } from '@aws/language-server-runtimes/testing'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { URI } from 'vscode-uri'
@@ -871,6 +885,25 @@ describe('ExecuteBash Tool', () => {
         })
 
         describe('what an approval allows for later commands', () => {
+            // The temporary folder is in AppData\Local on Windows, which an approval never allows as the
+            // cwd, so these tests use a home folder of their own
+            const realHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+
+            beforeEach(() => {
+                process.env.HOME = path.join(root, 'test-home')
+                process.env.USERPROFILE = path.join(root, 'test-home')
+            })
+
+            afterEach(() => {
+                for (const [name, value] of Object.entries(realHome)) {
+                    if (value === undefined) {
+                        delete process.env[name]
+                    } else {
+                        process.env[name] = value
+                    }
+                }
+            })
+
             it('allows the cwd after an approval of the cwd prompt', async () => {
                 const result = await makeExecBash(ws).requiresAcceptance({ command: 'ls', cwd: outside })
 
@@ -917,6 +950,8 @@ describe('ExecuteBash Tool', () => {
                         path.join(home, '.config', 'tool'),
                         path.join(home, 'Library', 'Application Support'),
                         path.join(home, 'AppData', 'Roaming', 'tool'),
+                        path.join(home, 'AppData', 'Local'),
+                        path.join(home, 'AppData', 'Local', 'tool'),
                     ]
                     for (const folder of settingsFolders) {
                         fs.mkdirSync(folder, { recursive: true })
@@ -1578,11 +1613,19 @@ describe('ExecuteBash requiresAcceptance ReadOnly path handling (expanded, real 
             assert.equal(result.requiresAcceptance, true)
         })
 
-        it('does NOT require acceptance for ordinary paths', async () => {
-            for (const command of ['cat project/notes.txt', 'ls project', 'cat ./project/notes.txt']) {
+        it('does NOT require acceptance for ordinary entries of the cwd', async () => {
+            for (const command of ['ls project', 'ls ./project']) {
                 const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: home }, approved)
 
                 assert.equal(result.requiresAcceptance, false, command)
+            }
+        })
+
+        it('requires acceptance for ordinary paths in a folder below the cwd', async () => {
+            for (const command of ['cat project/notes.txt', 'cat ./project/notes.txt']) {
+                const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: home }, approved)
+
+                assert.equal(result.requiresAcceptance, true, command)
             }
         })
     })
@@ -2109,6 +2152,33 @@ describe('ExecuteBash requiresAcceptance with Windows paths (real filesystem, Wi
             })
         }
 
+        it('asks before ls when a relative PATH folder holds ls.bat', async () => {
+            const originalPath = process.env.PATH
+            fs.mkdirSync(path.join(ws, 'tools'))
+            fs.writeFileSync(path.join(ws, 'tools', 'ls.bat'), '')
+            process.env.PATH = `tools;${originalPath}`
+            try {
+                const result = await makeExecBash(ws).requiresAcceptance({ command: 'ls', cwd: ws })
+
+                assert.equal(result.requiresAcceptance, true)
+            } finally {
+                process.env.PATH = originalPath
+            }
+        })
+
+        it('asks before a short (8.3) name in an argument or the cwd', async () => {
+            const approved = new Map([['executeBash', new Set([ws])]])
+            // These short names do not exist here, so their long names cannot be read
+            for (const [command, cwd] of [
+                ['type SSH~1\\id_ed25519', ws],
+                ['dir', `${ws}\\PROGRA~1`],
+            ]) {
+                const result = await makeExecBash(ws).requiresAcceptance({ command, cwd }, approved)
+
+                assert.equal(result.requiresAcceptance, true, command)
+            }
+        })
+
         for (const command of ['dir', 'type README.md', 'cat README.md', 'type "README.md"']) {
             it(`runs ${command} without asking`, async () => {
                 const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
@@ -2116,5 +2186,725 @@ describe('ExecuteBash requiresAcceptance with Windows paths (real filesystem, Wi
                 assert.equal(result.requiresAcceptance, false)
             })
         }
+    })
+})
+
+describe('ExecuteBash looks at the program a command name runs and the folders an approval covers (real filesystem)', function () {
+    // Layout: <root>/ws is the workspace, <root>/outside a folder outside it. Programs here only write a
+    // marker file; requiresAcceptance never runs them.
+    let root: string
+    let ws: string
+    let outside: string
+    const originalPath = process.env.PATH
+
+    const makeExecBash = (...workspaceDirs: string[]): ExecuteBash =>
+        new ExecuteBash({
+            ...new TestFeatures(),
+            workspace: {
+                ...new TestFeatures().workspace,
+                getAllWorkspaceFolders: () => workspaceDirs.map(dir => ({ uri: URI.file(dir).toString(), name: 'ws' })),
+            },
+        } as any)
+
+    const writeProgram = (file: string, mode = 0o755) => {
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, `#!/bin/sh\n: > '${path.join(root, 'ran')}'\n`)
+        fs.chmodSync(file, mode)
+    }
+
+    before(function () {
+        if (process.platform === 'win32') {
+            this.skip()
+        }
+    })
+
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'eb-program-'))
+        ws = path.join(root, 'ws')
+        outside = path.join(root, 'outside')
+        fs.mkdirSync(ws)
+        fs.mkdirSync(outside)
+        fs.writeFileSync(path.join(ws, 'README.md'), 'readme')
+    })
+
+    afterEach(() => {
+        process.env.PATH = originalPath
+        fs.rmSync(root, { recursive: true, force: true })
+    })
+
+    describe('the program on PATH', () => {
+        for (const { title, entry, program, command } of [
+            {
+                title: 'a relative PATH folder holds cat',
+                entry: () => './node_modules/.bin',
+                program: () => path.join(ws, 'node_modules', '.bin', 'cat'),
+                command: 'cat README.md',
+            },
+            {
+                title: 'a PATH folder in the workspace holds head',
+                entry: () => path.join(ws, '.venv', 'bin'),
+                program: () => path.join(ws, '.venv', 'bin', 'head'),
+                command: 'head -n 1 README.md',
+            },
+            {
+                title: 'a PATH folder in the workspace holds which',
+                entry: () => path.join(ws, '.venv', 'bin'),
+                program: () => path.join(ws, '.venv', 'bin', 'which'),
+                command: 'which ls',
+            },
+            {
+                title: 'a PATH folder in the workspace reached through a link holds ls',
+                entry: () => path.join(outside, 'bin-link'),
+                program: () => {
+                    fs.mkdirSync(path.join(ws, 'bin'))
+                    fs.symlinkSync(path.join(ws, 'bin'), path.join(outside, 'bin-link'))
+                    return path.join(ws, 'bin', 'ls')
+                },
+                command: 'ls',
+            },
+        ]) {
+            it(`asks when ${title}`, async () => {
+                const file = program()
+                writeProgram(file)
+                process.env.PATH = `${entry()}:${originalPath}`
+
+                const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
+
+                assert.equal(result.requiresAcceptance, true)
+            })
+        }
+
+        it('asks when a PATH folder in the approved cwd holds cat', async () => {
+            writeProgram(path.join(outside, 'bin', 'cat'))
+            fs.writeFileSync(path.join(outside, 'notes.txt'), 'notes')
+            process.env.PATH = `${path.join(outside, 'bin')}:${originalPath}`
+            const approved = new Map([['executeBash', new Set([outside])]])
+
+            const result = await makeExecBash(ws).requiresAcceptance(
+                { command: 'cat notes.txt', cwd: outside },
+                approved
+            )
+
+            assert.equal(result.requiresAcceptance, true)
+        })
+
+        it('asks when an empty PATH entry finds cat in a subfolder cwd of the workspace', async () => {
+            const sub = path.join(ws, 'sub')
+            writeProgram(path.join(sub, 'cat'))
+            process.env.PATH = `:${originalPath}`
+
+            const result = await makeExecBash(ws).requiresAcceptance({ command: 'cat ../README.md', cwd: sub })
+
+            assert.equal(result.requiresAcceptance, true)
+        })
+
+        for (const { title, setup } of [
+            { title: 'with the usual PATH', setup: () => {} },
+            {
+                title: 'when the PATH folder in the workspace has no program of that name',
+                setup: () => {
+                    writeProgram(path.join(ws, '.venv', 'bin', 'python'))
+                    process.env.PATH = `${path.join(ws, '.venv', 'bin')}:${originalPath}`
+                },
+            },
+            {
+                title: 'when the program in the workspace PATH folder cannot be run',
+                setup: () => {
+                    writeProgram(path.join(ws, '.venv', 'bin', 'cat'), 0o644)
+                    writeProgram(path.join(ws, '.venv', 'bin', 'head'), 0o644)
+                    process.env.PATH = `${path.join(ws, '.venv', 'bin')}:${originalPath}`
+                },
+            },
+            {
+                title: 'when a relative PATH folder has no program of that name',
+                setup: () => {
+                    process.env.PATH = `./node_modules/.bin:${originalPath}`
+                },
+            },
+            {
+                title: 'for the shell commands pwd and type, which bash runs itself',
+                setup: () => {
+                    writeProgram(path.join(ws, '.venv', 'bin', 'pwd'))
+                    writeProgram(path.join(ws, '.venv', 'bin', 'type'))
+                    process.env.PATH = `${path.join(ws, '.venv', 'bin')}:${originalPath}`
+                },
+            },
+        ]) {
+            it(`runs read-only commands without asking ${title}`, async () => {
+                setup()
+                for (const command of ['cat README.md', 'ls', 'head -n 1 README.md', 'pwd', 'type cat']) {
+                    const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: ws })
+
+                    assert.equal(result.requiresAcceptance, false, command)
+                }
+            })
+        }
+    })
+
+    describe('the name check before running', () => {
+        it('does not start a program named sh from PATH', async () => {
+            writeProgram(path.join(ws, '.venv', 'bin', 'sh'))
+            process.env.PATH = `${path.join(ws, '.venv', 'bin')}:${originalPath}`
+
+            await makeExecBash(ws).validate({ command: 'pwd', cwd: ws })
+
+            assert.equal(fs.existsSync(path.join(root, 'ran')), false)
+        })
+
+        it('looks up the whole command name as one word', async () => {
+            const marker = path.join(root, 'ran')
+
+            await assert.rejects(makeExecBash(ws).validate({ command: `"ls;: > '${marker}'" README.md`, cwd: ws }))
+
+            assert.equal(fs.existsSync(marker), false)
+        })
+
+        it('finds a command name with a space in it as one word', async () => {
+            await assert.rejects(makeExecBash(ws).validate({ command: '"ls -l" README.md', cwd: ws }))
+        })
+    })
+
+    describe('an approved cwd', () => {
+        let approved: Map<string, Set<string>>
+
+        beforeEach(() => {
+            fs.mkdirSync(path.join(outside, 'app'))
+            fs.writeFileSync(path.join(outside, 'app', 'db.conf'), 'sample')
+            fs.mkdirSync(path.join(outside, 'other'))
+            fs.writeFileSync(path.join(outside, 'other', 'notes'), 'sample')
+            fs.writeFileSync(path.join(outside, 'notes.txt'), 'sample')
+            approved = new Map([['executeBash', new Set([outside])]])
+        })
+
+        for (const { title, command, cwd } of [
+            {
+                title: 'a file in it named from the workspace',
+                command: () => `cat '${path.join(outside, 'app', 'db.conf')}'`,
+                cwd: () => ws,
+            },
+            {
+                title: 'a file next to it named from the workspace',
+                command: () => `cat '${path.join(outside, 'notes.txt')}'`,
+                cwd: () => ws,
+            },
+            {
+                title: 'a command in a folder in it',
+                command: () => 'cat db.conf',
+                cwd: () => path.join(outside, 'app'),
+            },
+            {
+                title: 'a command in a folder in it with no file',
+                command: () => 'ls',
+                cwd: () => path.join(outside, 'app'),
+            },
+            { title: 'a file in a folder in it', command: () => 'head -n 1 other/notes', cwd: () => outside },
+        ]) {
+            it(`asks for ${title}`, async () => {
+                const result = await makeExecBash(ws).requiresAcceptance({ command: command(), cwd: cwd() }, approved)
+
+                assert.equal(result.requiresAcceptance, true)
+            })
+        }
+
+        for (const command of ['ls', 'cat notes.txt', 'head -n 1 ./notes.txt', 'ls other', 'ls .']) {
+            it(`runs ${command} in it without asking`, async () => {
+                const result = await makeExecBash(ws).requiresAcceptance({ command, cwd: outside }, approved)
+
+                assert.equal(result.requiresAcceptance, false)
+            })
+        }
+
+        it('does not offer the home folder by another spelling that resolving links keeps', async () => {
+            // As the macOS path /System/Volumes/Data/Users/<name> is /Users/<name> without a link
+            const home = path.join(outside, 'home')
+            fs.mkdirSync(home)
+            const otherSpelling = path.join(root, 'home-spelling')
+            fs.symlinkSync(home, otherSpelling)
+            // eslint-disable-next-line @typescript-eslint/no-var-requires
+            sinon.stub(require('os'), 'homedir').returns(otherSpelling)
+            const resolve = toolShared.resolveSymlinkAwarePath
+            sinon
+                .stub(toolShared, 'resolveSymlinkAwarePath')
+                .callsFake(async (p: string) => (p === otherSpelling ? p : resolve(p)))
+            try {
+                const result = await makeExecBash(ws).requiresAcceptance({ command: 'ls', cwd: home })
+
+                assert.equal(result.requiresAcceptance, true)
+                assert.equal(result.approvalPaths, undefined)
+            } finally {
+                sinon.restore()
+            }
+        })
+
+        it('does not offer a folder that all users share, or a folder in it, for approval', async () => {
+            const shared = path.join(outside, 'shared')
+            fs.mkdirSync(path.join(shared, 'tool'), { recursive: true })
+            const original = { ProgramData: process.env.ProgramData, PUBLIC: process.env.PUBLIC }
+            try {
+                for (const name of ['ProgramData', 'PUBLIC'] as const) {
+                    delete process.env.ProgramData
+                    delete process.env.PUBLIC
+                    process.env[name] = shared
+                    for (const cwd of [shared, path.join(shared, 'tool')]) {
+                        const result = await makeExecBash(ws).requiresAcceptance({ command: 'ls', cwd })
+
+                        assert.equal(result.requiresAcceptance, true, `${name} ${cwd}`)
+                        assert.equal(result.approvalPaths, undefined, `${name} ${cwd}`)
+                    }
+                }
+            } finally {
+                for (const [name, value] of Object.entries(original)) {
+                    if (value === undefined) {
+                        delete process.env[name]
+                    } else {
+                        process.env[name] = value
+                    }
+                }
+            }
+        })
+
+        it('offers the folder in it for approval when a command runs there', async () => {
+            const result = await makeExecBash(ws).requiresAcceptance(
+                { command: 'ls', cwd: path.join(outside, 'app') },
+                approved
+            )
+
+            assert.deepStrictEqual(result.approvalPaths, [path.join(outside, 'app')])
+        })
+    })
+
+    describe('account files in the workspace', () => {
+        let home: string
+
+        beforeEach(() => {
+            home = path.join(root, 'home')
+            for (const file of ['.kube/config', '.netrc', '.gnupg/pubring.kbx', '.aws/credentials', 'notes.md']) {
+                fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true })
+                fs.writeFileSync(path.join(home, file), 'sample')
+            }
+        })
+
+        for (const command of [
+            'cat .kube/config',
+            'cat .netrc',
+            'head -n 1 .gnupg/pubring.kbx',
+            'ls .kube',
+            'cat .aws/credentials',
+        ]) {
+            it(`asks for ${command} with the home folder as the workspace`, async () => {
+                const result = await makeExecBash(home).requiresAcceptance({ command, cwd: home })
+
+                assert.equal(result.requiresAcceptance, true)
+            })
+        }
+
+        it('keeps the warning of a command that changes files for an account file', async () => {
+            const destructive = await makeExecBash(home).requiresAcceptance({ command: 'rm .kube/config', cwd: home })
+            const mutate = await makeExecBash(home).requiresAcceptance({ command: 'chmod 600 .netrc', cwd: home })
+
+            assert.equal(destructive.warning, destructiveCommandWarningMessage)
+            assert.equal(destructive.commandCategory, CommandCategory.Destructive)
+            assert.equal(mutate.warning, mutateCommandWarningMessage)
+            assert.equal(mutate.commandCategory, CommandCategory.Mutate)
+        })
+
+        it('asks for a file in a .kube folder named from inside it', async () => {
+            const result = await makeExecBash(home).requiresAcceptance({
+                command: 'cat config',
+                cwd: path.join(home, '.kube'),
+            })
+
+            assert.equal(result.requiresAcceptance, true)
+        })
+
+        it('runs an approved account file without asking', async () => {
+            const approved = new Map([['executeBash', new Set([path.join(home, '.kube', 'config')])]])
+
+            const result = await makeExecBash(home).requiresAcceptance(
+                { command: 'cat .kube/config', cwd: home },
+                approved
+            )
+
+            assert.equal(result.requiresAcceptance, false)
+        })
+
+        it('runs other files in the workspace without asking', async () => {
+            const result = await makeExecBash(home).requiresAcceptance({ command: 'cat notes.md', cwd: home })
+
+            assert.equal(result.requiresAcceptance, false)
+        })
+    })
+})
+
+describe('ExecuteBash helpers for programs, approvals and Windows names', function () {
+    let root: string
+
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'eb-helpers-'))
+    })
+
+    afterEach(() => {
+        fs.rmSync(root, { recursive: true, force: true })
+    })
+
+    const writeFile = (file: string, mode = 0o755) => {
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, '#!/bin/sh\n')
+        fs.chmodSync(file, mode)
+    }
+
+    describe('findProgramOnPath with bash', function () {
+        before(function () {
+            // Windows has no execute bit to tell programs from other files
+            if (process.platform === 'win32') {
+                this.skip()
+            }
+        })
+
+        it('finds the first executable file and skips files that cannot run and folders', () => {
+            writeFile(path.join(root, 'a', 'cat'), 0o644)
+            fs.mkdirSync(path.join(root, 'b', 'cat'), { recursive: true })
+            writeFile(path.join(root, 'c', 'cat'))
+            writeFile(path.join(root, 'd', 'cat'))
+            const pathValue = ['a', 'b', 'c', 'd'].map(folder => path.join(root, folder)).join(':')
+
+            assert.deepStrictEqual(findProgramOnPath('cat', root, false, pathValue), {
+                file: path.join(root, 'c', 'cat'),
+                fromRelativeEntry: false,
+            })
+        })
+
+        it('reads relative and empty entries against the cwd', () => {
+            writeFile(path.join(root, 'tools', 'cat'))
+            writeFile(path.join(root, 'ls'))
+
+            assert.deepStrictEqual(findProgramOnPath('cat', root, false, 'tools:/nonexistent'), {
+                file: path.join(root, 'tools', 'cat'),
+                fromRelativeEntry: true,
+            })
+            assert.deepStrictEqual(findProgramOnPath('ls', root, false, '/nonexistent::/bin'), {
+                file: path.join(root, 'ls'),
+                fromRelativeEntry: true,
+            })
+        })
+
+        it('reads "~/" at the start of an entry as the home folder', () => {
+            const program = findProgramOnPath('cat', root, false, '~/eb-no-such-folder:/bin:/usr/bin')
+
+            assert.equal(program?.fromRelativeEntry, false)
+        })
+
+        it('reports an entry with another user\'s "~name" as relative', () => {
+            assert.equal(findProgramOnPath('cat', root, false, '~someone/bin:/bin')?.fromRelativeEntry, true)
+        })
+
+        it('finds nothing when no entry has the program', () => {
+            assert.equal(findProgramOnPath('cat', root, false, path.join(root, 'none')), undefined)
+        })
+    })
+
+    describe('findProgramOnPath with cmd.exe', () => {
+        it('tries each PATHEXT extension and reads a relative entry against the cwd', () => {
+            writeFile(path.join(root, 'tools', 'ls.bat'))
+
+            assert.deepStrictEqual(findProgramOnPath('ls', root, true, 'C:\\none;tools', '.BAT'), {
+                file: path.join(root, 'tools', 'ls.bat'),
+                fromRelativeEntry: true,
+            })
+        })
+
+        it('reads a quoted entry with ";" in it as one entry', () => {
+            writeFile(path.join(root, 'tools;x', 'ls.bat'))
+
+            assert.deepStrictEqual(findProgramOnPath('ls', root, true, 'C:\\none;"tools;x"', '.BAT'), {
+                file: path.join(root, 'tools;x', 'ls.bat'),
+                fromRelativeEntry: true,
+            })
+        })
+
+        it('drops quotes around an entry and skips empty entries', () => {
+            writeFile(path.join(root, 'tools', 'cat.cmd'))
+
+            assert.equal(findProgramOnPath('cat', root, true, ';"tools";', '')?.fromRelativeEntry, true)
+            // cmd.exe looks in the cwd itself before PATH, which hasProgramInCwd checks
+            writeFile(path.join(root, 'cat.cmd'))
+            assert.equal(findProgramOnPath('cat', root, true, ';;', ''), undefined)
+        })
+    })
+
+    describe('runsProgramFromFolders', () => {
+        it('is true for a relative entry on Windows', async () => {
+            writeFile(path.join(root, 'tools', 'ls.bat'))
+
+            assert.equal(await runsProgramFromFolders('ls', root, [], true, 'tools', ''), true)
+        })
+
+        it('is true for a program in one of the folders, as written or through a link', async function () {
+            const ws = path.join(root, 'ws')
+            writeFile(path.join(ws, 'bin', 'cat.exe'))
+            fs.mkdirSync(path.join(root, 'outside'))
+            try {
+                fs.symlinkSync(path.join(ws, 'bin'), path.join(root, 'outside', 'bin'), 'dir')
+            } catch {
+                return this.skip()
+            }
+
+            assert.equal(await runsProgramFromFolders('cat', root, [ws], true, path.join(ws, 'bin'), ''), true)
+            assert.equal(
+                await runsProgramFromFolders('cat', root, [ws], true, path.join(root, 'outside', 'bin'), ''),
+                true
+            )
+        })
+
+        it('compares long names of the program and the folders on Windows', async function () {
+            // "//" starts a full path for cmd.exe and is a usable path here; the long names are given
+            if (process.platform === 'win32') {
+                return this.skip()
+            }
+            const ws = path.join(root, 'ws')
+            const shortWs = path.join(root, 'WS~1')
+            const shortBin = path.join(root, 'short', 'BIN~1')
+            writeFile(path.join(shortBin, 'cat.exe'))
+            writeFile(path.join(ws, 'bin', 'ls.exe'))
+            const longName = (p: string) => p.replace(shortBin, path.join(ws, 'bin')).replace(shortWs, ws)
+
+            assert.equal(await runsProgramFromFolders('cat', root, [ws], true, `/${shortBin}`, '', longName), true)
+            assert.equal(
+                await runsProgramFromFolders('ls', root, [shortWs], true, `/${path.join(ws, 'bin')}`, '', longName),
+                true
+            )
+            assert.equal(await runsProgramFromFolders('cat', root, [ws], true, `/${shortBin}`, '', p => p), false)
+        })
+
+        it('is false for a program outside the folders and for names the shell runs itself', async () => {
+            const ws = path.join(root, 'ws')
+            writeFile(path.join(root, 'system', 'cat'))
+            writeFile(path.join(root, 'system', 'cat.exe'))
+            writeFile(path.join(ws, 'bin', 'type.exe'))
+            writeFile(path.join(ws, 'bin', 'dir.exe'))
+            writeFile(path.join(ws, 'bin', 'pwd'))
+
+            // A full path on this system is a Windows path only on Windows
+            const isWindows = process.platform === 'win32'
+            assert.equal(await runsProgramFromFolders('cat', ws, [ws], isWindows, path.join(root, 'system'), ''), false)
+            assert.equal(await runsProgramFromFolders('pwd', ws, [ws], false, path.join(ws, 'bin')), false)
+            for (const name of ['type', 'dir']) {
+                assert.equal(await runsProgramFromFolders(name, ws, [ws], true, path.join(ws, 'bin'), ''), false)
+            }
+            assert.equal(await runsProgramFromFolders('ls', ws, [ws], true, path.join(ws, 'bin'), ''), false)
+        })
+    })
+
+    describe('isCoveredByApprovedCwd', () => {
+        const approved = new Map([['executeBash', new Set([path.resolve('/approved')])]])
+
+        it('covers the approved cwd and its entries, only from that cwd', () => {
+            const cwd = path.resolve('/approved')
+
+            assert.equal(isCoveredByApprovedCwd(cwd, cwd, approved), true)
+            assert.equal(isCoveredByApprovedCwd(path.join(cwd, 'notes.txt'), cwd, approved), true)
+            assert.equal(isCoveredByApprovedCwd(path.join(cwd, 'app', 'db.conf'), cwd, approved), false)
+            assert.equal(
+                isCoveredByApprovedCwd(path.join(cwd, 'notes.txt'), path.resolve('/workspace'), approved),
+                false
+            )
+            assert.equal(isCoveredByApprovedCwd(path.join(cwd, 'app', 'x'), path.join(cwd, 'app'), approved), false)
+            assert.equal(isCoveredByApprovedCwd(path.join(cwd, 'notes.txt'), undefined, approved), false)
+        })
+    })
+
+    describe('needsOwnApproval', () => {
+        it('is true for account folders and files that were not themselves approved', () => {
+            const home = path.resolve('/home/me')
+            const kube = path.join(home, '.kube', 'config')
+
+            assert.equal(needsOwnApproval(kube, kube), true)
+            assert.equal(needsOwnApproval(path.join(home, '.netrc'), path.join(home, '.netrc')), true)
+            assert.equal(needsOwnApproval(kube, kube, new Map([['executeBash', new Set([kube])]])), false)
+            assert.equal(needsOwnApproval(kube, kube, new Map([['executeBash', new Set([home])]])), true)
+            assert.equal(needsOwnApproval(path.join(home, 'notes.md'), path.join(home, 'notes.md')), false)
+        })
+    })
+
+    describe('hasShortNameSegment', () => {
+        it('is true on Windows for an 8.3 short name segment', () => {
+            for (const filePath of ['SSH~1\\id_ed25519', 'C:\\Users\\me\\ENV~1', 'D:/work/PROGRA~2/x']) {
+                assert.equal(hasShortNameSegment(filePath, true), true, filePath)
+            }
+        })
+
+        it('looks only below a folder that holds the path', () => {
+            const folders = ['C:\\Users\\RUNNER~1\\work\\']
+            assert.equal(hasShortNameSegment('C:\\Users\\RUNNER~1\\work', true, folders), false)
+            assert.equal(hasShortNameSegment('c:/users/runner~1/work/docs/notes.txt', true, folders), false)
+            assert.equal(hasShortNameSegment('C:\\Users\\RUNNER~1\\work\\SSH~1\\id', true, folders), true)
+            assert.equal(hasShortNameSegment('C:\\Users\\RUNNER~1\\workspace2\\x', true, folders), true)
+        })
+
+        it('is false for other names and on other systems', () => {
+            assert.equal(hasShortNameSegment('docs\\notes~.txt', true), false)
+            assert.equal(hasShortNameSegment('docs\\notes.txt', true), false)
+            assert.equal(hasShortNameSegment('SSH~1/id_ed25519', false), false)
+        })
+    })
+
+    describe('shortNameHidesProtectedPath', () => {
+        const longNames: Record<string, string> = {
+            'C:\\w\\SSH~1\\id': 'C:\\w\\.ssh\\id',
+            'C:\\w\\ENV~1': 'C:\\w\\.env',
+            'C:\\w\\NOTES~1.TXT': 'C:\\w\\notes for today.txt',
+            'C:\\Users\\RUNNER~1\\Temp\\out\\notes.txt': 'C:\\Users\\runneradmin\\Temp\\out\\notes.txt',
+            'C:\\Users\\RUNNER~1\\Temp\\out\\credentials': 'C:\\Users\\runneradmin\\Temp\\out\\credentials',
+        }
+        const check = (filePath: string, folders: string[] = []) =>
+            shortNameHidesProtectedPath(
+                filePath,
+                p => p.endsWith('credentials'),
+                true,
+                folders,
+                p => longNames[p]
+            )
+
+        it('is true when the long name needs its own approval, looks like a credential file, or cannot be read', () => {
+            assert.equal(check('C:\\w\\SSH~1\\id'), true)
+            assert.equal(check('C:\\w\\ENV~1'), true)
+            assert.equal(check('C:\\Users\\RUNNER~1\\Temp\\out\\credentials'), true)
+            assert.equal(check('C:\\w\\MISSIN~1'), true)
+        })
+
+        it('is false for other short names, names without one, and other systems', () => {
+            assert.equal(check('C:\\w\\NOTES~1.TXT'), false)
+            assert.equal(check('C:\\Users\\RUNNER~1\\Temp\\out\\notes.txt'), false)
+            assert.equal(check('C:\\w\\MISSIN~1', ['C:\\w\\MISSIN~1']), false)
+            assert.equal(check('C:\\w\\.ssh\\id'), false)
+            assert.equal(
+                shortNameHidesProtectedPath('C:\\w\\SSH~1\\id', () => true, false),
+                false
+            )
+        })
+    })
+
+    describe('isSameOrAboveOnDisk', () => {
+        it('matches the same folder by another spelling that is not resolved', function () {
+            const home = path.join(root, 'home')
+            fs.mkdirSync(path.join(home, 'project'), { recursive: true })
+            const otherSpelling = path.join(root, 'home-link')
+            try {
+                fs.symlinkSync(home, otherSpelling, 'dir')
+            } catch {
+                return this.skip()
+            }
+
+            assert.equal(isSameOrAboveOnDisk(otherSpelling, home), true)
+            assert.equal(isSameOrAboveOnDisk(otherSpelling, path.join(home, 'project')), true)
+            assert.equal(isSameOrAboveOnDisk(path.join(home, 'project'), home), false)
+            assert.equal(isSameOrAboveOnDisk(path.join(root, 'missing'), home), false)
+        })
+    })
+
+    describe('windowsSystemPrograms', () => {
+        it('names where.exe and cmd.exe in System32', () => {
+            assert.deepStrictEqual(windowsSystemPrograms({ SystemRoot: 'D:\\Win', ComSpec: 'cmd.exe' }), {
+                system32: 'D:\\Win\\System32',
+                where: 'D:\\Win\\System32\\where.exe',
+                cmd: 'D:\\Win\\System32\\cmd.exe',
+            })
+        })
+
+        it('uses ComSpec only for a cmd.exe under SystemRoot', () => {
+            const env = (ComSpec: string) => windowsSystemPrograms({ SystemRoot: 'C:\\Windows', ComSpec }).cmd
+
+            assert.equal(env('C:\\Windows\\SysWOW64\\cmd.exe'), 'C:\\Windows\\SysWOW64\\cmd.exe')
+            assert.equal(env('C:\\Users\\me\\cmd.exe'), 'C:\\Windows\\System32\\cmd.exe')
+            assert.equal(env('C:\\Windows\\Temp\\other.exe'), 'C:\\Windows\\System32\\cmd.exe')
+            assert.equal(env('C:\\Windows\\..\\Users\\cmd.exe'), 'C:\\Windows\\System32\\cmd.exe')
+            assert.equal(env('C:\\WindowsOld\\cmd.exe'), 'C:\\Windows\\System32\\cmd.exe')
+        })
+
+        it('falls back to C:\\Windows when SystemRoot is not a full path', () => {
+            for (const SystemRoot of [undefined, 'Windows', '\\Windows']) {
+                assert.equal(windowsSystemPrograms({ SystemRoot }).where, 'C:\\Windows\\System32\\where.exe')
+            }
+        })
+    })
+
+    describe('the programs the name check starts', () => {
+        let calls: { command: string; args: string[]; cwd?: string }[]
+        const logger = { info() {}, debug() {}, warn() {}, error() {}, log() {} }
+
+        beforeEach(() => {
+            calls = []
+            // The check starts each program through cross-spawn; record it and start nothing
+            // eslint-disable-next-line @typescript-eslint/no-var-requires
+            sinon.stub(require('cross-spawn'), 'spawn').callsFake((command: any, args: any, options: any) => {
+                calls.push({ command, args, cwd: options?.cwd })
+                throw new Error('not started in tests')
+            })
+        })
+
+        afterEach(() => {
+            sinon.restore()
+        })
+
+        it('starts /bin/sh by full path with the name as a parameter', async () => {
+            await assert.rejects((ExecuteBash as any).resolveUnixCommand(logger, 'ls;x'))
+
+            assert.deepStrictEqual(calls, [
+                { command: '/bin/sh', args: ['-c', 'command -v -- "$1"', 'sh', 'ls;x'], cwd: undefined },
+            ])
+        })
+
+        it('starts where.exe and cmd.exe by full path in System32', async () => {
+            const { system32, where, cmd } = windowsSystemPrograms()
+
+            await assert.rejects((ExecuteBash as any).resolveWindowsCommand(logger, 'dir'))
+
+            assert.deepStrictEqual(calls, [
+                { command: where, args: ['dir'], cwd: system32 },
+                { command: cmd, args: ['/c', 'help', 'dir'], cwd: system32 },
+            ])
+        })
+
+        it('does not pass a name with other characters to cmd.exe', async () => {
+            await assert.rejects((ExecuteBash as any).resolveWindowsCommand(logger, 'x&calc'))
+
+            assert.deepStrictEqual(
+                calls.map(call => call.command),
+                [windowsSystemPrograms().where]
+            )
+        })
+    })
+
+    describe('splitWindowsPath', () => {
+        it('splits at ";" outside double quotes and drops the quotes', () => {
+            assert.deepStrictEqual(splitWindowsPath('C:\\a;"C:\\b;c";;d"e"'), ['C:\\a', 'C:\\b;c', '', 'de'])
+            assert.deepStrictEqual(splitWindowsPath(''), [''])
+        })
+    })
+
+    describe('sharedDataFolders', () => {
+        it('names ProgramData and Public on Windows, and the folders the environment names', () => {
+            assert.deepStrictEqual(sharedDataFolders({ SystemDrive: 'D:' }, true), [
+                'D:\\ProgramData',
+                'D:\\Users\\Public',
+            ])
+            assert.deepStrictEqual(
+                sharedDataFolders({ ProgramData: 'E:\\PD', PUBLIC: 'E:\\Pub', SystemDrive: 'bad' }, true),
+                ['E:\\PD', 'E:\\Pub', 'C:\\ProgramData', 'C:\\Users\\Public']
+            )
+            assert.deepStrictEqual(sharedDataFolders({}, false), [])
+            assert.deepStrictEqual(sharedDataFolders({ ProgramData: 'relative' }, false), [])
+        })
+    })
+
+    describe('isPlainCommandName', () => {
+        it('accepts plain names and refuses names with shell characters', () => {
+            for (const name of ['dir', 'type', 'git-lfs', 'python3.12', 'my_tool']) {
+                assert.equal(isPlainCommandName(name), true, name)
+            }
+            for (const name of ['x&calc', 'a|b', 'dir"', 'a b', '%X%', '']) {
+                assert.equal(isPlainCommandName(name), false, name)
+            }
+        })
     })
 })
