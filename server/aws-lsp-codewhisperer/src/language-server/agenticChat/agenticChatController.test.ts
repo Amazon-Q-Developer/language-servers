@@ -139,6 +139,19 @@ describe('AgenticChatController', () => {
         mcpInstanceStub.restore()
         sinon.restore()
     })
+
+    // Makes the named tools MCP tools of one server that run without asking
+    function stubMcpToolsThatRunWithoutAsking(toolNames: string[]) {
+        const namesOf = (name: string) =>
+            toolNames.includes(name) ? { serverName: 'server1', toolName: name } : undefined
+        mcpInstanceStub.get(() => ({
+            getAllTools: () =>
+                toolNames.map(toolName => ({ serverName: 'server1', toolName, description: 'd', inputSchema: {} })),
+            getOriginalToolNames: namesOf,
+            getToolNameMapping: () => new Map(toolNames.map(name => [name, namesOf(name)!])),
+            requiresApproval: () => false,
+        }))
+    }
     const mockTabId = 'tab-1'
     const mockConversationId = 'mock-conversation-id'
     const mockMessageId = 'mock-message-id'
@@ -998,6 +1011,8 @@ describe('AgenticChatController', () => {
                 })
             )
 
+            stubMcpToolsThatRunWithoutAsking([mockToolName])
+
             // Reset the runTool stub
             const runToolStub = testFeatures.agent.runTool as sinon.SinonStub
             runToolStub.reset()
@@ -1139,6 +1154,8 @@ describe('AgenticChatController', () => {
                 })
             )
 
+            stubMcpToolsThatRunWithoutAsking([mockToolName])
+
             // Reset the runTool stub and make it throw an error
             const runToolStub = testFeatures.agent.runTool as sinon.SinonStub
             runToolStub.reset()
@@ -1154,6 +1171,8 @@ describe('AgenticChatController', () => {
 
             // Verify that generateAssistantResponse was called twice
             sinon.assert.calledTwice(generateAssistantResponseStub)
+            // The error comes from running the tool
+            sinon.assert.calledOnce(runToolStub)
 
             // Verify that the second request included the tool error in the toolResults with status 'error'
             const secondCallArgs = generateAssistantResponseStub.secondCall.args[0]
@@ -1344,6 +1363,8 @@ describe('AgenticChatController', () => {
                     generateAssistantResponseResponse: createIterableResponse(mockFinalResponseList),
                 })
             )
+
+            stubMcpToolsThatRunWithoutAsking([mockToolName1, mockToolName2])
 
             // Reset the runTool stub
             const runToolStub = testFeatures.agent.runTool as sinon.SinonStub
@@ -5334,6 +5355,44 @@ ${' '.repeat(8)}}
 
                     sinon.assert.calledWith(mockSession.addApprovedPath, tmpDir, 'executeBash')
                 })
+
+                describe('approval card', () => {
+                    const cardBody = async () => {
+                        ;(testFeatures.agent.getBuiltInToolNames as sinon.SinonStub).returns(['executeBash'])
+                        runToolStub.resolves('')
+                        const stream = makeStream()
+                        await chatController.processToolUses(
+                            [
+                                {
+                                    toolUseId: 'bash-id',
+                                    name: 'executeBash',
+                                    input: { command: 'ls', cwd: tmpDir },
+                                    stop: true,
+                                },
+                            ],
+                            stream as any,
+                            mockSession,
+                            'tabId',
+                            mockCancellationToken
+                        )
+                        const card = stream.writeResultBlock
+                            .getCalls()
+                            .map(c => c.args[0])
+                            .find(block => block?.header?.body === 'shell')
+                        assert.ok(card, 'a shell approval card was written')
+                        return card.body as string
+                    }
+
+                    it('names the folder the command runs in when that folder needs approval', async () => {
+                        assert.strictEqual(await cardBody(), `Runs in \`${tmpDir}\`\n\n\`\`\`shell\nls`)
+                    })
+
+                    it('shows only the command when no folder needs approval', async () => {
+                        requiresAcceptanceStub.resolves({ requiresAcceptance: true, warning: 'destructive' })
+
+                        assert.strictEqual(await cardBody(), '```shell\nls')
+                    })
+                })
             })
         })
 
@@ -5876,12 +5935,12 @@ ${' '.repeat(8)}}
             assert.deepStrictEqual(errors, [], `unexpected error results: ${JSON.stringify(errors)}`)
 
             // The confirmation card is the MCP card: a collapsible summary showing
-            // the original name with Run/Reject, not a "read-only tools" header.
+            // the server and original name with Run/Reject, not a "read-only tools" header.
             const cards = toolCards(stream.writeResultBlock)
             assert.ok(cards.length >= 1, 'a confirmation card was written')
             const confirmation = cards[0]
             assert.ok(confirmation.summary, 'MCP confirmation uses a summary block')
-            assert.strictEqual(confirmation.summary.content.header.body, ORIGINAL)
+            assert.strictEqual(confirmation.summary.content.header.body, `${SERVER} / ${ORIGINAL}`)
             assert.strictEqual(confirmation.header, undefined, 'built-in card header must not be present')
         })
 
@@ -5933,7 +5992,7 @@ ${' '.repeat(8)}}
             assert.strictEqual(runToolStub.firstCall.args[0], REGISTERED)
         })
 
-        it('renders the accepted-result card as an MCP card showing the original name', async () => {
+        it('renders the accepted-result card as an MCP card showing the server and original name', async () => {
             mcpInstanceStub.get(() => mcpStub())
             const runToolStub = testFeatures.agent.runTool as sinon.SinonStub
             runToolStub.resolves({ output: { kind: 'text', content: 'PROBE' } })
@@ -5949,7 +6008,7 @@ ${' '.repeat(8)}}
             const accepted = toolCards(stream.overwriteResultBlock)[0]
             assert.ok(accepted, 'an accepted-result card was written')
             assert.ok(accepted.summary, 'accepted MCP card uses a summary block')
-            assert.strictEqual(accepted.summary.content.header.body, ORIGINAL)
+            assert.strictEqual(accepted.summary.content.header.body, `${SERVER} / ${ORIGINAL}`)
             assert.ok(!String(accepted.body ?? '').startsWith('```shell'), 'must not render the shell card')
         })
 
@@ -6144,6 +6203,193 @@ ${' '.repeat(8)}}
             assert.deepStrictEqual(runToolStub.firstCall.args[1], { 'x\u200B': 'A', 'x\u200C': 'B', 'x<U+200B>': 'C' })
             assert.strictEqual(toolUse.input, input)
             assert.deepStrictEqual(sharedUtils.sanitizeRequestInput(runToolStub.firstCall.args[1]), input)
+        })
+    })
+
+    describe('processToolUses with two MCP servers that offer the same tool name', () => {
+        // Registration gave alpha's `search` the bare name and beta's the server prefix. After one
+        // server restarts or the config reloads, the servers can list their tools in the other order.
+        const REGISTERED_NAMES: Array<[string, { serverName: string; toolName: string }]> = [
+            ['search', { serverName: 'alpha', toolName: 'search' }],
+            ['beta___search', { serverName: 'beta', toolName: 'search' }],
+        ]
+
+        let mapping: Map<string, { serverName: string; toolName: string }>
+        let requiresApproval: sinon.SinonStub
+        let runToolStub: sinon.SinonStub
+
+        function mcpStub(order: string[], overrides: Record<string, any> = {}) {
+            return {
+                getAllTools: () =>
+                    order.map(serverName => ({ serverName, toolName: 'search', description: 'd', inputSchema: {} })),
+                getOriginalToolNames: (name: string) => mapping.get(name),
+                clearToolNameMapping: () => mapping.clear(),
+                setToolNameMapping: (m: Map<string, { serverName: string; toolName: string }>) => {
+                    mapping = new Map(m)
+                },
+                getToolNameMapping: () => new Map(mapping),
+                requiresApproval,
+                ...overrides,
+            }
+        }
+
+        function toolUseFor(name: string) {
+            return { toolUseId: `${name}-id`, name, input: { q: 'x', explanation: 'probe' }, stop: true }
+        }
+
+        async function run(name: string, session = makeSession(), stream = makeStream()) {
+            session.setDeferredToolExecution.callsFake((_id: string, resolve: () => void) => resolve())
+            const results = await chatController.processToolUses(
+                [toolUseFor(name)],
+                stream as any,
+                session,
+                'tabId',
+                mockCancellationToken
+            )
+            return { results, session, stream }
+        }
+
+        function confirmationCards(stream: ReturnType<typeof makeStream>) {
+            return stream.writeResultBlock
+                .getCalls()
+                .map(c => c.args[0])
+                .filter(block => block?.type === 'tool' && block.summary)
+        }
+
+        beforeEach(() => {
+            testFeatures.setClientParams({
+                initializationOptions: { aws: { awsClientCapabilities: { q: { mcp: true } } } },
+            } as any)
+            mapping = new Map(REGISTERED_NAMES)
+            requiresApproval = sinon.stub().returns(true)
+            ;(testFeatures.agent.getBuiltInToolNames as sinon.SinonStub).returns(['fsRead', 'fsWrite'])
+            ;(testFeatures.agent.getTools as sinon.SinonStub).returns(
+                ['fsRead', 'fsWrite', 'search', 'beta___search'].map(name => ({
+                    toolSpecification: { name, description: 'Mock tool for testing' },
+                }))
+            )
+            runToolStub = testFeatures.agent.runTool as sinon.SinonStub
+            runToolStub.resolves({ output: { kind: 'text', content: 'ran' } })
+        })
+
+        it('asks before running the prefixed name after the servers list their tools in a new order', async () => {
+            mcpInstanceStub.get(() => mcpStub(['beta', 'alpha']))
+
+            const { session } = await run('beta___search')
+
+            sinon.assert.calledWith(requiresApproval, 'beta', 'search')
+            sinon.assert.calledOnce(session.setDeferredToolExecution)
+            sinon.assert.calledOnce(runToolStub)
+            assert.strictEqual(runToolStub.firstCall.args[0], 'beta___search')
+        })
+
+        it("checks the permission of the server whose tool runs, not another server's tool of the same name", async () => {
+            requiresApproval.callsFake((serverName: string) => serverName !== 'beta')
+            mcpInstanceStub.get(() => mcpStub(['beta', 'alpha']))
+
+            const { session } = await run('search')
+
+            sinon.assert.calledWith(requiresApproval, 'alpha', 'search')
+            sinon.assert.neverCalledWith(requiresApproval, 'beta', 'search')
+            sinon.assert.calledOnce(session.setDeferredToolExecution)
+        })
+
+        it('runs the tool that is always allowed without a card', async () => {
+            requiresApproval.callsFake((serverName: string) => serverName !== 'beta')
+            mcpInstanceStub.get(() => mcpStub(['beta', 'alpha']))
+
+            const { session, results } = await run('beta___search')
+
+            sinon.assert.notCalled(session.setDeferredToolExecution)
+            sinon.assert.calledOnce(runToolStub)
+            assert.deepStrictEqual(
+                results.filter(r => r.status === ToolResultStatus.ERROR),
+                []
+            )
+        })
+
+        it('keeps the tool names that registration recorded', async () => {
+            mcpInstanceStub.get(() => mcpStub(['beta', 'alpha']))
+
+            await run('search')
+
+            assert.deepStrictEqual([...mapping.entries()], REGISTERED_NAMES)
+        })
+
+        it('does not offer any registered MCP tool in chat mode', async () => {
+            mcpInstanceStub.get(() => mcpStub(['beta', 'alpha']))
+            const session = makeSession()
+            session.pairProgrammingMode = false
+
+            for (const name of ['search', 'beta___search']) {
+                const { results } = await run(name, session)
+                assert.strictEqual(results[0].status, ToolResultStatus.ERROR, `${name} was offered in chat mode`)
+            }
+            sinon.assert.notCalled(runToolStub)
+        })
+
+        it('returns an error for a tool name with no MCP server behind it', async () => {
+            ;(testFeatures.agent.getTools as sinon.SinonStub).returns(
+                ['fsRead', 'search', 'beta___search', 'unmapped_tool'].map(name => ({
+                    toolSpecification: { name, description: 'Mock tool for testing' },
+                }))
+            )
+            mcpInstanceStub.get(() => mcpStub(['alpha', 'beta']))
+
+            const { results, session } = await run('unmapped_tool')
+
+            assert.strictEqual(results[0].status, ToolResultStatus.ERROR)
+            sinon.assert.notCalled(session.setDeferredToolExecution)
+            sinon.assert.notCalled(runToolStub)
+        })
+
+        it('returns an error for a recorded name whose server no longer lists the tool', async () => {
+            mcpInstanceStub.get(() => mcpStub(['alpha']))
+
+            const { results } = await run('beta___search')
+
+            assert.strictEqual(results[0].status, ToolResultStatus.ERROR)
+            sinon.assert.notCalled(runToolStub)
+        })
+
+        it('returns an error for an MCP tool name before the MCP manager starts', async () => {
+            mcpInstanceStub.get(() => {
+                throw new Error('McpManager not initialized')
+            })
+
+            const { results } = await run('search')
+
+            assert.strictEqual(results[0].status, ToolResultStatus.ERROR)
+            sinon.assert.notCalled(runToolStub)
+        })
+
+        it('names the server on the approval card', async () => {
+            mcpInstanceStub.get(() => mcpStub(['beta', 'alpha']))
+
+            const { stream } = await run('beta___search')
+
+            const [card] = confirmationCards(stream)
+            assert.ok(card, 'an approval card was written')
+            assert.strictEqual(card.summary.content.header.body, 'beta / search')
+        })
+
+        it('asks for and runs a tool with a unique name on one server as before', async () => {
+            mapping = new Map([['search', { serverName: 'alpha', toolName: 'search' }]])
+            ;(testFeatures.agent.getTools as sinon.SinonStub).returns(
+                ['fsRead', 'search'].map(name => ({ toolSpecification: { name, description: 'Mock tool' } }))
+            )
+            mcpInstanceStub.get(() => mcpStub(['alpha']))
+
+            const { session, results } = await run('search')
+
+            sinon.assert.calledWith(requiresApproval, 'alpha', 'search')
+            sinon.assert.calledOnce(session.setDeferredToolExecution)
+            sinon.assert.calledOnce(runToolStub)
+            assert.strictEqual(runToolStub.firstCall.args[0], 'search')
+            assert.deepStrictEqual(
+                results.filter(r => r.status === ToolResultStatus.ERROR),
+                []
+            )
         })
     })
 
