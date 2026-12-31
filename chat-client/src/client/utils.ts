@@ -287,12 +287,14 @@ export function chatMessageToChatItem(message: ChatMessage, isPairProgrammingMod
  * Why chat does not open a link. Telemetry records this category of a refused link in place of the link.
  * - `empty`: no link, a link of only spaces or control characters, or a link with nothing before its first `?` or `#`
  * - `credentials`: a web link with a user name or password
- * - `backslash`: a web link with a backslash before its first `?` or `#`
+ * - `backslash`: a web link with no user name or password and a backslash before its first `?` or `#`
  * - `network-path`: a path that starts with two slashes or backslashes once decoded, such as `//host`, `\\host` or
  *   `\\.\pipe\x`
- * - `malformed`: a link that reads as http or https, also once decoded, but that URL cannot read, or a link whose part
- *   before its first `?` or `#` cannot be decoded
- * - `unsupported-scheme`: a link with a scheme other than http or https, also once decoded
+ * - `malformed`: a link that reads as http or https, also once decoded or without its leading spaces and control
+ *   characters, but that URL cannot read, or a link other than an http or https URL that URL reads, whose part before
+ *   its first `?` or `#` cannot be decoded
+ * - `unsupported-scheme`: a link with a scheme other than http or https, also once decoded, whose part before its
+ *   first `?` or `#` can be decoded
  * - `local-path`: a local path where only a web link opens, as for a source link (classifyChatLink does not give it)
  */
 export type ChatLinkRefusal =
@@ -324,7 +326,10 @@ function withoutLeadingC0ControlsAndSpaces(href: string): string {
  * URLs that can show one host and open another) is dropped, with the reason. A web link goes to
  * the IDE as `href`: the URL that this check read, in the form of URL.href. An http(s) URL with a
  * user name, a password or a backslash before the first `?` or `#` is dropped: its text can show
- * one host while the URL opens another.
+ * one host while the URL opens another. Any host is accepted, also localhost and IP addresses, so
+ * that an answer can link to an address that the user works with, such as a local server. Source
+ * links come from the service, and the language server keeps only those that also pass its
+ * stricter isSourceLinkUrl.
  */
 export function classifyChatLink(href: string | undefined): ChatLinkTarget {
     href = href?.replace(/[\t\n\r]/g, '')

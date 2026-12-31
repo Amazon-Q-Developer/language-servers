@@ -208,8 +208,8 @@ function restoreImageBytes(images: ImageBlock[]): ImageBlock[] {
 /**
  * The source links to show for a stored answer: the links that isSourceLinkUrl accepts, as for a new answer. An answer
  * stored by an earlier version can hold links that the current rule drops; when it drops any, their number goes to the
- * log, as the event parsers log it for a new answer. When the stored value is not a list, a fixed line goes to the log,
- * without the value. Undefined when no link is left.
+ * log, as the event parsers log it for a new answer. When `relatedContent` is stored but its `content` is not a list, a
+ * fixed line goes to the log, without the value. Undefined when no link is left.
  */
 function restoredRelatedContent(
     relatedContent: Message['relatedContent'],
@@ -235,7 +235,8 @@ function restoredRelatedContent(
 
 /**
  * Converts Message to LSP Protocol ChatMessage. `logging` gets the number of stored source links that are dropped,
- * when there are any, and a fixed line, without the value, when the stored source links are not a list.
+ * when there are any, and a fixed line, without the value, when `relatedContent` is stored but its `content` is not a
+ * list.
  */
 export function messageToChatMessage(msg: Message, logging: Logging): ChatMessage[] {
     const chatMessages: ChatMessage[] = [

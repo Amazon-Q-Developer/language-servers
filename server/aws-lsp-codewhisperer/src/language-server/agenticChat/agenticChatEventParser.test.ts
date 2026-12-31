@@ -407,7 +407,7 @@ describe('AgenticChatEventParser', () => {
             logging = new TestFeatures().logging
         })
 
-        it('keeps only https source links whose host is not an IP address or a localhost name, in order and unchanged', () => {
+        it('keeps only the source links that isSourceLinkUrl accepts, in order and unchanged, and logs how many it drops', () => {
             const chatEventParser = new AgenticChatEventParser(mockMessageId, new Metric<AddMessageEvent>(), logging)
 
             chatEventParser.processPartialEvent({

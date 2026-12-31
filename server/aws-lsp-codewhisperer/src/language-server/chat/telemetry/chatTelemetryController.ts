@@ -29,7 +29,9 @@ export const CONVERSATION_ID_METRIC_KEY = 'cwsprChatConversationId'
 
 /**
  * The form of the category that the chat client sends with a link click that it did not open, such as
- * 'unsupported-scheme'. A value of another form, which could hold a link, is recorded as UNKNOWN_LINK_REFUSAL.
+ * 'unsupported-scheme'. A value of another form, which could hold a link, is recorded as UNKNOWN_LINK_REFUSAL. The
+ * form is checked, not the chat client's list of categories, so that a category that a newer chat client adds is
+ * recorded as it is.
  */
 const LINK_REFUSAL_CATEGORY = /^[a-z][a-z-]{0,31}$/
 
@@ -43,12 +45,16 @@ function linkRefusalReason(refusal: unknown): string {
 
 /**
  * A user name or a password before a host, as the text of a link can show it: two slashes or backslashes, then text
- * without a slash, `?` or `#`, then `@`; or the name http, https, ftp, ws or wss (not after an ASCII letter, digit or
- * `_`), a colon, any slashes or backslashes, then text without a slash, backslash, `?` or `#`, then `@`. The `@` may
+ * without a slash, `?` or `#`, then `@`; or the name http, https, ftp, ws or wss in any case (not after an ASCII
+ * letter, digit or `_`), a colon, any slashes or backslashes, then text without a slash, backslash, `?` or `#`, then
+ * `@`. The `@` may
  * also be written `%40`, which vscode-uri decodes in the authority. The WHATWG URL parser (as in browsers and Node)
  * reads these five schemes also without their slashes and reads a backslash after them as a slash, which ends the
- * host; with another scheme a backslash is part of the user name or the password. Text such as `sftp:user:pw@host`,
- * with another scheme and no two slashes, has no user name or password for URL parsers and is not matched.
+ * host; with another scheme a backslash is part of the user name or the password. `sftp:user:pw@host`, with another
+ * scheme and no two slashes, has no user name or password for URL parsers, and the pattern does not match it. The
+ * pattern matches only text that has two slashes or backslashes in a row, or one of the five names in any case and a
+ * colon (not after an ASCII letter, digit or `_`, so also at the end of `git+https:` or after the dot of
+ * `sftp:user.http:`), before an `@` or `%40`.
  */
 const USERINFO = /(?:[/\\]{2}[^/?#]*|\b(?:https?|ftp|wss?):[/\\]*[^/\\?#]*)(?:@|%40)/i
 
@@ -62,8 +68,9 @@ const MAX_LINK_TARGET_LENGTH = 2048
  * The interaction target to record for a link click event: its link, or none for a refused click, for a value that is
  * not text, for a link longer than MAX_LINK_TARGET_LENGTH, and for a link whose text, without tabs and line breaks
  * (which the WHATWG URL parser removes), has the form of USERINFO anywhere: in its authority, path, query or
- * fragment. The chat client sends no link for a click that it refused; the last two checks also hold for a client that
- * sends one.
+ * fragment. The chat client sends a refusal and no link for a click that it did not open. The length and USERINFO
+ * checks apply to every click without a refusal, so they also cover a chat client that sends the link of such a click
+ * without a refusal.
  */
 function linkClickTarget(link: unknown, refused: boolean): string | undefined {
     if (refused || typeof link !== 'string' || link.length > MAX_LINK_TARGET_LENGTH) {

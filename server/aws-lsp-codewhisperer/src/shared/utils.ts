@@ -1122,17 +1122,30 @@ export function isWebUrl(url: string | undefined): boolean {
 }
 
 /**
- * A host in lower case whose last label is a decimal or 0x number. URL parses a host whose last label, after at most
- * one final dot, is such a number as an IPv4 address, in any form such as 127.1 or 0x7f.1, and rejects the URL if
- * that fails. Only with two or more final dots does it keep the text as a name. So a host that, without its final
+ * A host in lower case whose last label is only digits, or 0x and any hex digits: the forms that URL tries to read as
+ * a number (decimal, octal with a leading 0, or hex). URL parses a host whose last label, after at most one final dot,
+ * is such a number as an IPv4 address, in any form such as 127.1, 0177.0.0.1 or 0x7f.1, and rejects the URL if that
+ * fails. Only with two or more final dots does it keep the text as a name. So a host that, without its final
  * dots, ends in such a label is an IPv4 address in one of its forms, or a text that URL rejects as a host without
  * those dots, such as a.1.
  */
 const NUMERIC_LAST_LABEL = /(^|\.)(\d+|0x[0-9a-f]*)$/
 
+/**
+ * The text without its final dots, in time linear in its length. A host can hold a long run of dots, and a pattern
+ * such as /\.+$/ takes time that grows with the square of the length of a run of dots that does not end the text.
+ */
+function withoutFinalDots(text: string): string {
+    let end = text.length
+    while (end > 0 && text[end - 1] === '.') {
+        end--
+    }
+    return text.slice(0, end)
+}
+
 /** Whether a host name, in any case and with or without final dots, is `localhost` or a name under it (RFC 6761) */
 export function isLocalhostName(host: string): boolean {
-    const name = host.toLowerCase().replace(/\.+$/, '')
+    const name = withoutFinalDots(host.toLowerCase())
     return name === 'localhost' || name.endsWith('.localhost')
 }
 
@@ -1153,7 +1166,7 @@ export function isSourceLinkUrl(url: unknown): boolean {
     // isWebUrl parsed the same text, so this does not throw. URL writes the host in lower case, and an IPv6 address
     // in brackets. It keeps the final dots of a host name, also of a host of only dots.
     const { protocol, hostname } = new URL(url)
-    const host = hostname.replace(/\.+$/, '')
+    const host = withoutFinalDots(hostname)
     return (
         protocol === 'https:' &&
         host !== '' &&

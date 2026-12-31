@@ -9,6 +9,9 @@ import {
     INVOKE_LLM_REASON_INCOMPLETE_TOOL_USE_EXHAUSTED,
     INVOKE_LLM_REASON_INCOMPLETE_TOOL_USE_RETRYING,
 } from '../../agenticChat/constants/constants'
+import { readFileSync } from 'fs'
+import * as path from 'path'
+import { URI } from 'vscode-uri'
 
 describe('TelemetryController', () => {
     const mockTabId = 'mockTabId'
@@ -207,14 +210,14 @@ describe('TelemetryController', () => {
                 )
             })
 
-            // The target is left out even when a link comes with the refusal
+            // The target is left out even when a link comes with the refusal, also a link that an opened click records
             it(`records a refused ${name} with the refusal and without a target`, async () => {
                 await telemetryHandler({
                     name,
                     tabId: mockTabId,
                     messageId: 'message-1',
-                    refusal: 'credentials',
-                    link: 'https://user:secret@example.com/',
+                    refusal: 'unsupported-scheme',
+                    link: 'vscode://settings/x',
                 })
 
                 sinon.assert.calledOnceWithExactly(
@@ -225,7 +228,7 @@ describe('TelemetryController', () => {
                         cwsprChatInteractionTarget: undefined,
                         codewhispererCustomizationArn: undefined,
                     },
-                    { conversationId: mockConversationId, refusal: 'credentials' }
+                    { conversationId: mockConversationId, refusal: 'unsupported-scheme' }
                 )
             })
         }
@@ -246,7 +249,7 @@ describe('TelemetryController', () => {
                     name: ChatUIEventName.LinkClick,
                     tabId: mockTabId,
                     messageId: 'm',
-                    link: 'https://user:secret@example.com/',
+                    link: 'https://example.com/a',
                     refusal,
                 })
 
@@ -258,16 +261,16 @@ describe('TelemetryController', () => {
             })
         }
 
-        // Also from a chat client that sends no refusal, a link with a user name or a password is not recorded
+        // Also from a chat client that sends no refusal, no target is recorded for a link with a user name or a
+        // password, or for a value that is not text
         for (const link of [
             'https://user:secret@example.com/',
             'https://user@example.com/x?y#z',
+            'wss://user@example.com/',
             'https:\\\\user:secret@example.com/',
             '//user:secret@example.com/',
             '\\\\user:secret@example.com/',
             ' \u00a0https://user:secret@example.com/',
-            'https://example.com/a?next=https://user:secret@example.com/',
-            'https://example.com/a#https://user:secret@example.com/',
             // The WHATWG URL parser reads these schemes also with one or no slash, a backslash, or a tab or line break
             // between the slashes
             'https:user:secret@example.com/',
@@ -276,8 +279,10 @@ describe('TelemetryController', () => {
             'https:/\t/user:secret@example.com/',
             'https:/\n/user:secret@example.com/',
             'https:/\r/user@example.com/',
-            'wss://user@example.com/',
             'ftp:user@example.com/',
+            // A link that holds such a URL in its query or fragment
+            'https://example.com/a?next=https://user:secret@example.com/',
+            'https://example.com/a#https://user:secret@example.com/',
             'https://example.com/a?u=https:user:secret@example.com',
             // With another scheme, a backslash is part of the user name or the password
             'smb://CORP\\alice:secret@example.com/share',
@@ -285,6 +290,7 @@ describe('TelemetryController', () => {
             // vscode-uri decodes %40 in the authority into the @ before the host
             'https://user%3Asecret%40example.com/',
             'smb://user%3Asecret%40host/share',
+            // A value that is not text
             42,
             { link: 'https://example.com/' },
         ]) {
@@ -300,8 +306,8 @@ describe('TelemetryController', () => {
         }
 
         // Recorded: no @ or %40 here follows two slashes or backslashes with no slash, ? or # in between, or follows
-        // http, https, ftp, ws or wss (not after an ASCII letter, digit or _), a colon and any slashes or backslashes,
-        // with no slash, backslash, ? or # in between
+        // http, https, ftp, ws or wss in any case (not after an ASCII letter, digit or _), a colon and any slashes or
+        // backslashes, with no slash, backslash, ? or # in between
         for (const link of [
             'https://example.com/path@user',
             'https://www.npmjs.com/package/@aws/name',
@@ -325,6 +331,56 @@ describe('TelemetryController', () => {
                 )
             })
         }
+
+        // The links of the table that the chat client and the language server share: each one that the WHATWG URL
+        // parser or vscode-uri reads with a user name or a password is recorded without a target
+        it('records no target for a link of the shared link table that has a user name or a password', async () => {
+            const cases: { url: string }[] = JSON.parse(
+                readFileSync(
+                    path.join(
+                        __dirname,
+                        '..',
+                        '..',
+                        '..',
+                        '..',
+                        '..',
+                        '..',
+                        'chat-client',
+                        'src',
+                        'client',
+                        'webLinkCases.json'
+                    ),
+                    'utf8'
+                )
+            ).cases
+            const hasUserInfo = (url: string): boolean => {
+                try {
+                    const parsed = new URL(url)
+                    if (parsed.username || parsed.password) {
+                        return true
+                    }
+                } catch {
+                    // Not a URL for the WHATWG parser
+                }
+                try {
+                    return URI.parse(url).authority.includes('@')
+                } catch {
+                    // Not a URI for vscode-uri, such as a link with a scheme that it refuses
+                    return false
+                }
+            }
+            const links = cases.map(({ url }) => url).filter(hasUserInfo)
+            assert.ok(links.length > 0)
+
+            for (const link of links) {
+                await telemetryHandler({ name: ChatUIEventName.LinkClick, tabId: mockTabId, messageId: 'm', link })
+            }
+
+            assert.deepStrictEqual(
+                emitChatInteractWithMessage.args.map(([metric]) => metric.cwsprChatInteractionTarget),
+                links.map(() => undefined)
+            )
+        })
 
         // A link of up to 2048 characters is checked and recorded; a longer one is recorded without a target
         for (const [length, recorded] of [

@@ -100,6 +100,12 @@ describe('ChatDb Utilities', () => {
             logging = new TestFeatures().logging
         })
 
+        // Every log call, at every level, so that a test also fails when a link goes to another level
+        const loggedCalls = () =>
+            (['log', 'info', 'warn', 'error', 'debug'] as const).flatMap(level =>
+                (logging[level] as sinon.SinonStub).args.map(args => [level, ...args])
+            )
+
         it('should convert Message to ChatMessage', () => {
             const message: Message = {
                 body: 'Hello',
@@ -149,7 +155,7 @@ describe('ChatDb Utilities', () => {
                 ],
             })
             // The count only
-            sinon.assert.calledOnceWithExactly(logging.log, 'Source links dropped from a stored answer: 5')
+            assert.deepStrictEqual(loggedCalls(), [['log', 'Source links dropped from a stored answer: 5']])
         })
 
         it('logs nothing when no stored source link is dropped', () => {
@@ -161,7 +167,7 @@ describe('ChatDb Utilities', () => {
 
             messageToChatMessage(message, logging)
 
-            sinon.assert.notCalled(logging.log)
+            assert.deepStrictEqual(loggedCalls(), [])
         })
 
         for (const relatedContent of [undefined, null]) {
@@ -169,7 +175,7 @@ describe('ChatDb Utilities', () => {
                 const message = { body: 'Hello', type: 'answer', relatedContent } as unknown as Message
 
                 assert.strictEqual(messageToChatMessage(message, logging)[0].relatedContent, undefined)
-                sinon.assert.notCalled(logging.log)
+                assert.deepStrictEqual(loggedCalls(), [])
             })
         }
 
@@ -183,7 +189,7 @@ describe('ChatDb Utilities', () => {
             assert.strictEqual(messageToChatMessage(message, logging)[0].relatedContent, undefined)
         })
 
-        // Stored data is read as written, so it can lack the list, hold another value or hold an entry that is not a link
+        // Stored data is read as written, so the list can be missing or be another value
         for (const content of [undefined, { url: 'https://a.example.com/' }, 'https://a.example.com/']) {
             it(`omits relatedContent for the stored list ${JSON.stringify(content)}, and logs that it is not a list`, () => {
                 const message = { body: 'Hello', type: 'answer', relatedContent: { title: 'Sources', content } }
@@ -192,10 +198,9 @@ describe('ChatDb Utilities', () => {
                     messageToChatMessage(message as unknown as Message, logging)[0].relatedContent,
                     undefined
                 )
-                sinon.assert.calledOnceWithExactly(
-                    logging.log,
-                    'Stored source links of an answer are not a list; none are shown'
-                )
+                assert.deepStrictEqual(loggedCalls(), [
+                    ['log', 'Stored source links of an answer are not a list; none are shown'],
+                ])
             })
         }
 
@@ -217,6 +222,7 @@ describe('ChatDb Utilities', () => {
             assert.deepStrictEqual(messageToChatMessage(message, logging)[0].relatedContent, {
                 content: [{ title: 'a', url: 'https://a.example.com/' }],
             })
+            assert.deepStrictEqual(loggedCalls(), [['log', 'Source links dropped from a stored answer: 4']])
         })
 
         it('should omit relatedContent when content array is empty', () => {

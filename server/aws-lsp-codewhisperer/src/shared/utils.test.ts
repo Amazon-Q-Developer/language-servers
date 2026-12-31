@@ -1958,6 +1958,16 @@ describe('isLocalhostName', () => {
             assert.strictEqual(isLocalhostName(host), false)
         })
     }
+
+    // A host from an MCP server's metadata can hold a long run of dots, so removing the final dots takes linear time
+    it('reads a host with a long run of dots in a short time', () => {
+        const start = Date.now()
+
+        assert.strictEqual(isLocalhostName('.'.repeat(100_000) + 'a'), false)
+        assert.strictEqual(isLocalhostName('localhost' + '.'.repeat(100_000)), true)
+
+        assert.ok(Date.now() - start < 1000)
+    })
 })
 
 describe('isSourceLinkUrl', () => {
@@ -2053,6 +2063,17 @@ describe('isSourceLinkUrl', () => {
             assert.strictEqual(isSourceLinkUrl(url), false)
         })
     }
+
+    // URL accepts a host with a long run of dots, so removing the final dots takes linear time
+    it('reads a source link whose host has a long run of dots in a short time', () => {
+        const start = Date.now()
+
+        assert.strictEqual(isSourceLinkUrl('https://' + '.'.repeat(100_000) + 'a/'), true)
+        assert.strictEqual(isSourceLinkUrl('https://a' + '.'.repeat(100_000) + '/'), true)
+        assert.strictEqual(isSourceLinkUrl('https://localhost' + '.'.repeat(100_000) + '/'), false)
+
+        assert.ok(Date.now() - start < 1000)
+    })
 
     it('judges every link of the shared table as its source column says', () => {
         const cases = readWebLinkCases()

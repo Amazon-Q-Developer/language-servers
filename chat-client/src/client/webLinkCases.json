@@ -1,5 +1,5 @@
 {
-    "description": "Links that the chat client (classifyChatLink) and the language server (isWebUrl) must judge the same way. web is true for an http or https link that chat opens. source is true for a link that the language server keeps as a source link of a response (isSourceLinkUrl): a web link with https whose host, read without its final dots, is not empty, localhost or a name under .localhost, not an IPv6 address in brackets, and does not end in a decimal or 0x number label (as an IPv4 address does). Only the language server checks source.",
+    "description": "Links that the chat client (classifyChatLink) and the language server (isWebUrl) must judge the same way. web is true for an http or https link that chat opens. source is true for a link that the language server keeps as a source link of a response (isSourceLinkUrl): a web link with https whose host, read without its final dots, is not empty, localhost or a name under .localhost, not an IPv6 address in brackets, and does not end in a label of only digits or of 0x and any hex digits (as an IPv4 address does). Only the language server checks source.",
     "cases": [
         { "url": "https://example.com", "web": true, "source": true },
         { "url": "http://example.com:8080/x", "web": true, "source": false },
