@@ -354,20 +354,46 @@ describe('CodeReviewUtils git process limits (stand-in git on PATH)', function (
     }
 
     before(function () {
+        // Saved before the skip: mocha still runs after() for a skipped suite, and
+        // assigning undefined to process.env.PATH would set it to the text "undefined"
+        savedPath = process.env.PATH
         if (process.platform === 'win32') {
             this.skip()
         }
         root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cr-git-limits-'))
         fs.mkdirSync(path.join(root, 'bin'))
         fs.mkdirSync(path.join(root, 'work'))
-        savedPath = process.env.PATH
         process.env.PATH = `${path.join(root, 'bin')}${path.delimiter}${savedPath ?? ''}`
     })
 
     after(() => {
-        process.env.PATH = savedPath
+        if (savedPath === undefined) {
+            delete process.env.PATH
+        } else {
+            process.env.PATH = savedPath
+        }
         if (root) {
             fs.rmSync(root, { recursive: true, force: true })
+        }
+    })
+
+    it('looks git up again when the git found before was removed, as by an upgrade', async function () {
+        this.timeout(10_000)
+        const suitePath = process.env.PATH
+        const oldBin = path.join(root, 'old-bin')
+        const newBin = path.join(root, 'new-bin')
+        fs.mkdirSync(oldBin)
+        fs.mkdirSync(newBin)
+        fs.writeFileSync(path.join(oldBin, 'git'), '#!/bin/sh\necho old\n', { mode: 0o755 })
+        fs.writeFileSync(path.join(newBin, 'git'), '#!/bin/sh\necho new\n', { mode: 0o755 })
+        process.env.PATH = `${oldBin}${path.delimiter}${newBin}${path.delimiter}${suitePath ?? ''}`
+        try {
+            const work = path.join(root, 'work')
+            expect(await CodeReviewUtils.executeGitCommand(['diff'], work, 'unstaged', logging)).to.equal('old')
+            fs.unlinkSync(path.join(oldBin, 'git'))
+            expect(await CodeReviewUtils.executeGitCommand(['diff'], work, 'unstaged', logging)).to.equal('new')
+        } finally {
+            process.env.PATH = suitePath
         }
     })
 

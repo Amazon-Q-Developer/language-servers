@@ -449,6 +449,23 @@ describe('CodeReview', () => {
             expect(processArtifactWithDiffStub.called, 'per-file diff must run for a code-diff scan').to.be.true
         })
 
+        it('passes the workspace folders to each per-file diff, for files and folder walks', async () => {
+            await (codeReview as any).prepareFilesAndFoldersForUpload(
+                'Test requirement',
+                [{ path: realFile }],
+                [{ path: realFolder }],
+                [],
+                false
+            )
+
+            // The canonical root, as fs.promises.realpath gives it (on Windows it expands short names)
+            const canonicalRoot = await fs.promises.realpath(wsRoot)
+            expect(processArtifactWithDiffStub.callCount).to.equal(2)
+            for (const call of processArtifactWithDiffStub.getCalls()) {
+                expect(call.args[3]).to.deep.equal([canonicalRoot])
+            }
+        })
+
         it('should handle code diff generation', async () => {
             processArtifactWithDiffStub.resolves('diff content\n')
 
